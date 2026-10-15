@@ -152,7 +152,7 @@ func TestExistingTokensAreNotMasked(t *testing.T) {
 	p, err := NewFactory().CreateLogs(context.Background(), metadatatest.NewSettings(componenttest.NewTelemetry()), createDefaultConfig(), sink)
 	require.NoError(t, err)
 	// A token whose base64url ciphertext contains "-"-delimited card and AWS-key shapes (\\b matches at "-").
-	tok := "tok:card:v1:AAAAAAAAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBB.Ab-4111111111111111-AKIAABCDEFGHIJKLMNOP-Cd"
+	tok := "tok:card:v1:AAAAAAAAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBB.Ab-4111111111111111-AKIAABCDEFGHIJKLMNOP-Cd~"
 	ld := plog.NewLogs()
 	ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("paid with " + tok + " key " + awsKey)
 	require.NoError(t, p.ConsumeLogs(context.Background(), ld))

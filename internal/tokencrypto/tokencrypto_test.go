@@ -122,10 +122,11 @@ func TestTamperDetected(t *testing.T) {
 	s.flush(context.Background())
 	p, _ := Parse(tok)
 	mutations := map[string]string{
-		"class":  strings.Replace(tok, "tok:card:", "tok:ssn:", 1),
-		"index":  strings.Replace(tok, ":"+p.Index+".", ":AAAAAAAAAAAAAAAAAAAAAA.", 1),
-		"ct":     tok[:len(tok)-2] + flip(tok[len(tok)-2:]),
-		"prefix": "x" + tok,
+		"class":         strings.Replace(tok, "tok:card:", "tok:ssn:", 1),
+		"index":         strings.Replace(tok, ":"+p.Index+".", ":AAAAAAAAAAAAAAAAAAAAAA.", 1),
+		"ct":            tok[:len(tok)-3] + flip(tok[len(tok)-3:]),
+		"no-terminator": strings.TrimSuffix(tok, Terminator),
+		"prefix":        "x" + tok,
 	}
 	for name, m := range mutations {
 		if v, _, err := op.Reveal(m, prov.lookup); err == nil {
@@ -247,5 +248,24 @@ func BenchmarkTokenize(b *testing.B) {
 	s := NewSealer(prov, "h", time.Hour)
 	for b.Loop() {
 		s.Tokenize("r", "card", "4111 1111 1111 1111")
+	}
+}
+
+// Text that directly follows a token must not be read as part of it ("-" and "_" are in the
+// base64url alphabet): the terminator makes tokens self-delimiting.
+func TestTokenDelimitedFromFollowingText(t *testing.T) {
+	prov, op := setup(t, "ssn")
+	s := NewSealer(prov, "h", time.Hour)
+	tok, _ := s.Tokenize("r", "ssn", "001-01-0001")
+	s.flush(context.Background())
+	for _, after := range []string{"-", "_", "-x", "abc", "~", ".com", "/path"} {
+		text := "id " + tok + after
+		got := TokenRegexp.FindString(text)
+		if got != tok {
+			t.Fatalf("followed by %q: extracted %q", after, got)
+		}
+		if v, _, err := op.Reveal(got, prov.lookup); err != nil || v != "001-01-0001" {
+			t.Fatalf("followed by %q: reveal %q %v", after, v, err)
+		}
 	}
 }

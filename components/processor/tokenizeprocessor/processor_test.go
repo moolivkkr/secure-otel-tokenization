@@ -96,7 +96,7 @@ func TestLogsRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, p.Start(context.Background(), host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: ke}}))
 
-	existing := "tok:card:v1:AAAAAAAAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBB.Ab-4111111111111111-CdEfGhIjKlMnOpQrStUvWx"
+	existing := "tok:card:v1:AAAAAAAAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBB.Ab-4111111111111111-CdEfGhIjKlMnOpQrStUvWx~"
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()
 	rl.Resource().Attributes().PutStr("owner", "ops@example.com")

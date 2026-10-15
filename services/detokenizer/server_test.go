@@ -126,7 +126,7 @@ func TestRevealFlow(t *testing.T) {
 	other := newEnv(t, 100)
 	unregistered = other.tokenize(t, "card", "4111111111111111")
 
-	tampered := card[:len(card)-3] + "AAA"
+	tampered := card[:len(card)-4] + "AAA~" // alter ciphertext, keep terminator
 	cases := []struct {
 		name, principal, tok, caseID string
 		want                         int

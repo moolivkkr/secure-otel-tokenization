@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // Scope is where in the telemetry a value came from; rules apply only to their scopes.
@@ -72,6 +73,10 @@ type rule struct {
 	id          string
 	re          *regexp.Regexp
 	secretGroup int // capture group index to redact; 0 = whole match
+	// anchored is ^(?:regex), used to retry inside a match its validator rejected (validated
+	// rules only). Without it, "qty 42 4111 1111 1111 1111" could match "42 4111…" as one
+	// candidate, fail Luhn, and leave the real card number in cleartext.
+	anchored    *regexp.Regexp
 	validate    validator
 	action      Action
 	replacement string
@@ -421,6 +426,11 @@ func compileRule(s RuleSpec, maxPattern int) (rule, error) {
 	if r.validate, err = newValidator(s.Validator, s.MinEntropy); err != nil {
 		return r, err
 	}
+	if r.validate != nil {
+		if r.anchored, err = regexp.Compile(`^(?:` + s.Regex + `)`); err != nil {
+			return r, err
+		}
+	}
 	switch s.Action {
 	case "", "mask":
 		r.action = ActionMask
@@ -627,24 +637,63 @@ func (e *Engine) applyRunAndClassFilters(s string, sc *scratch, mask []uint64) {
 // collect appends r's accepted matches within s[lo:hi], as offsets into s.
 func (e *Engine) collect(r *rule, idx uint16, s string, lo, hi int, spans []span) []span {
 	sub := s[lo:hi]
-	if r.secretGroup == 0 {
-		for _, loc := range r.re.FindAllStringIndex(sub, -1) {
-			if e.accept(r, sub[loc[0]:loc[1]]) {
-				spans = append(spans, span{lo + loc[0], lo + loc[1], idx})
-			}
-		}
-		return spans
-	}
 	g := 2 * r.secretGroup
-	for _, loc := range r.re.FindAllStringSubmatchIndex(sub, -1) {
+	var locs [][]int
+	if r.secretGroup == 0 {
+		locs = r.re.FindAllStringIndex(sub, -1)
+	} else {
+		locs = r.re.FindAllStringSubmatchIndex(sub, -1)
+	}
+	for _, loc := range locs {
 		if loc[g] < 0 || loc[g] == loc[g+1] {
 			continue
 		}
 		if e.accept(r, sub[loc[g]:loc[g+1]]) {
 			spans = append(spans, span{lo + loc[g], lo + loc[g+1], idx})
+		} else if r.anchored != nil && !e.allowed(sub[loc[g]:loc[g+1]]) {
+			spans = e.retryInside(r, idx, sub, lo, loc[0], loc[1], spans)
 		}
 	}
 	return spans
+}
+
+// retryInside looks for a validated match starting strictly inside a rejected match [a, b).
+// FindAll resumes after b, so without this a valid value that a longer invalid candidate
+// swallowed would be missed. Only starts preceded by a non-word byte are tried: there, matching
+// ^(?:re) against the rest of sub sees the same \b context as a search over the whole of sub.
+func (e *Engine) retryInside(r *rule, idx uint16, sub string, lo, a, b int, spans []span) []span {
+	g := 2 * r.secretGroup
+	for p := a + 1; p < b; p++ {
+		if isWordByte(sub[p-1]) || !utf8.RuneStart(sub[p]) {
+			continue
+		}
+		loc := r.anchored.FindStringSubmatchIndex(sub[p:])
+		if loc == nil || loc[g] < 0 || loc[g] == loc[g+1] {
+			continue
+		}
+		if m := sub[p+loc[g] : p+loc[g+1]]; e.accept(r, m) {
+			spans = append(spans, span{lo + p + loc[g], lo + p + loc[g+1], idx})
+			p += loc[1] - 1 // continue after this match
+		}
+	}
+	return spans
+}
+
+func isWordByte(b byte) bool {
+	return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+}
+
+// allowed reports whether m is allow-listed (then a retry inside it would be pointless).
+func (e *Engine) allowed(m string) bool {
+	if _, ok := e.allowLiteral[m]; ok {
+		return true
+	}
+	for _, re := range e.allowRegex {
+		if re.MatchString(m) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) accept(r *rule, m string) bool {

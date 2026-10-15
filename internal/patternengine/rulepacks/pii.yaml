@@ -3,9 +3,11 @@
 name: pii
 version: "0.1.0"
 rules:
+  # Separators only between real groupings (4-4-4-4…, 4-6-5, 4-6-4), so adjacent digits such
+  # as a quantity or year cannot attach to the card number.
   - id: payment-card
     class: card
-    regex: '\b(?:[0-9][ -]?){12,18}[0-9]\b'
+    regex: '\b(?:[0-9]{4}[ -]?){3}[0-9]{1,7}\b|\b[0-9]{4}[ -]?[0-9]{6}[ -]?[0-9]{4,5}\b'
     validator: card
     action: tokenize
   - id: us-ssn

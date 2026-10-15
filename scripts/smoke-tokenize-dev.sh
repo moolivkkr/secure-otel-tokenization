@@ -53,7 +53,7 @@ for v in "$card" "$email" "$ssn" "$aws_key"; do
 done
 check "secret masked by patternredact" grep -qF "[REDACTED:aws-access-key-id]" "$out"
 
-tokens=$(grep -oE 'tok:[a-z0-9_-]+:v[0-9]+:[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+' "$out" | sort -u)
+tokens=$(grep -oE 'tok:[a-z0-9_-]+:v[0-9]+:[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+~' "$out" | sort -u)
 card_toks=$(grep '^tok:card:' <<<"$tokens" || true)
 check "3 logs x 3 classes produced 9 distinct tokens" test "$(wc -l <<<"$tokens" | tr -d ' ')" -eq 9
 check "same card -> same index in every token (pivot without reveal)" \

@@ -1,6 +1,6 @@
 // Package tokencrypto implements the two-way PII tokens (D-002/D-003 drafts):
 //
-//		tok:<class>:v<version>:<index>.<dek-id>.<ciphertext>
+//		tok:<class>:v<version>:<index>.<dek-id>.<ciphertext>~
 //
 //	  - ciphertext: AES-256-GCM under a per-machine data key (DEK), random nonce. The additional
 //	    data is everything before the ciphertext, so class, version, index and DEK id are
@@ -8,6 +8,8 @@
 //	  - DEK: random, in memory only, rotated; wrapped with HPKE to the class's reveal public key
 //	    and registered with the detokenization service. Agents can tokenize but cannot reveal
 //	    another machine's tokens; only the reveal private key holder can unwrap.
+//	  - "~" terminates the token. It is outside the base64url alphabet, so text that directly
+//	    follows a token ("-", "_", letters) is never read as part of it.
 //	  - index: truncated HMAC-SHA256 of the normalized value under the class's index key, so equal
 //	    values give equal indexes fleet-wide (pivoting without reveal). Empty when no index key.
 package tokencrypto
@@ -26,6 +28,7 @@ import (
 
 const (
 	Prefix      = "tok:"
+	Terminator  = "~"
 	indexBytes  = 16
 	dekIDBytes  = 12
 	nonceBytes  = 12
@@ -36,7 +39,7 @@ var b64 = base64.RawURLEncoding
 
 // TokenRegexp matches a token anywhere in text. Processors pass it to the engine as a protected
 // pattern so existing tokens are never re-tokenized or masked.
-var TokenRegexp = regexp.MustCompile(`tok:[a-z0-9_-]{1,32}:v[0-9]{1,6}:[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{38,}`)
+var TokenRegexp = regexp.MustCompile(`tok:[a-z0-9_-]{1,32}:v[0-9]{1,6}:[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{38,}~`)
 
 // Parsed is a decoded token.
 type Parsed struct {
@@ -52,10 +55,10 @@ var errMalformed = errors.New("malformed token")
 
 // Parse decodes a token without decrypting it.
 func Parse(tok string) (*Parsed, error) {
-	if !strings.HasPrefix(tok, Prefix) {
+	if !strings.HasPrefix(tok, Prefix) || !strings.HasSuffix(tok, Terminator) {
 		return nil, errMalformed
 	}
-	head, ct, ok := cutLast(tok, '.')
+	head, ct, ok := cutLast(tok[:len(tok)-len(Terminator)], '.')
 	if !ok {
 		return nil, errMalformed
 	}

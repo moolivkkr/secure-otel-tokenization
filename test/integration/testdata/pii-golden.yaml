@@ -1,0 +1,54 @@
+# Golden PII corpus for the tokenize PII pack. Positives must each become exactly one token of
+# their class; negatives must never be tokenized. Values are public test numbers / reserved
+# examples, not real people's data.
+positives:
+  card:
+    - "4111 1111 1111 1111"      # Visa test
+    - "4111-1111-1111-1111"
+    - "4111111111111111"
+    - "5555555555554444"         # Mastercard test
+    - "2223003122003222"         # Mastercard 2-series test
+    - "378282246310005"          # Amex test
+    - "6011111111111117"         # Discover test
+    - "3530111333300000"         # JCB test
+    - "4000056655665556"         # Visa debit test
+  ssn:
+    - "123-45-6789"
+    - "219-09-9999"
+    - "457-55-5462"
+    - "001-01-0001"
+  email:
+    - "alice.smith@example.com"
+    - "Bob_O+tag@sub.example.co.uk"
+    - "x@example.org"
+    - "first.last-99@example.net"
+  iban:
+    - "GB82 WEST 1234 5698 7654 32"
+    - "GB82WEST12345698765432"
+    - "DE89370400440532013000"
+    - "DE89 3704 0044 0532 0130 00"
+    - "FR1420041010050500013M02606"
+    - "NL91ABNA0417164300"
+  phone:
+    - "+14155550123"
+    - "+447911123456"
+    - "+919876543210"
+negatives:
+  - "4111 1111 1111 1112"          # Luhn fails
+  - "1700000000000000008"          # Luhn-valid epoch-ish number, no issuer prefix
+  - "1760515212345"                # epoch ms
+  - "000-12-3456"                  # SSN area 000
+  - "666-12-3456"                  # SSN area 666
+  - "900-12-3456"                  # SSN area 9xx
+  - "123-00-4567"                  # SSN group 00
+  - "123-45-0000"                  # SSN serial 0000
+  - "GB83 WEST 1234 5698 7654 32"  # IBAN bad check digits
+  - "user@localhost"               # no TLD
+  - "550e8400-e29b-41d4-a716-446655440000"
+  - "2026-10-15T08:00:00+05:30"
+  - "4bf92f3577b34da6a3ce929d0e0e4736"
+  - "v1.27.1"
+  - "192.168.10.200"
+  - "+0000"
+  - "+1234"                        # too short for E.164
+  - "order 12345678"

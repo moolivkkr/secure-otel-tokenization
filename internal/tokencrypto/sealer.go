@@ -81,7 +81,7 @@ func (s *Sealer) Tokenize(_, class, value string) (string, error) {
 		return "", err
 	}
 	buf = d.aead.Seal(buf, buf[:nonceBytes], []byte(value), []byte(aad))
-	return aad + "." + b64.EncodeToString(buf), nil
+	return aad + "." + b64.EncodeToString(buf) + Terminator, nil
 }
 
 func (s *Sealer) dekFor(class string) (*dek, error) {
