@@ -1,0 +1,465 @@
+package engine
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"hash"
+	"math/bits"
+	"regexp"
+	"regexp/syntax"
+	"slices"
+	"strings"
+	"sync"
+)
+
+// Scope is where in the telemetry a value came from; rules apply only to their scopes.
+type Scope uint8
+
+const (
+	ScopeAttributes Scope = 1 << iota
+	ScopeLogBody
+	ScopeSpanName
+	ScopeSpanEvents
+	scopeAll = ScopeAttributes | ScopeLogBody | ScopeSpanName | ScopeSpanEvents
+)
+
+var scopeNames = map[string]Scope{
+	"attributes":  ScopeAttributes,
+	"log_body":    ScopeLogBody,
+	"span_name":   ScopeSpanName,
+	"span_events": ScopeSpanEvents,
+}
+
+type Action uint8
+
+const (
+	ActionMask Action = iota
+	ActionHash
+	ActionTokenize
+)
+
+// Tokenizer replaces a matched value with a reversible token (FR-TOKEN, phase 5).
+type Tokenizer interface {
+	Tokenize(ruleID, value string) (string, error)
+}
+
+// Options are runtime inputs that must not come from a rule pack file.
+type Options struct {
+	// HashKey keys the HMAC for action: hash. Held in memory only (NFR-SEC-01). When nil and a rule
+	// uses hash, a random per-process key is generated: hashes are then stable within one process
+	// but not across restarts or agents.
+	HashKey   []byte
+	Tokenizer Tokenizer
+	// MaxRules and MaxPatternLen bound what a rule pack can make the agent compile. Zero = default.
+	MaxRules      int
+	MaxPatternLen int
+}
+
+const (
+	defaultMaxRules      = 1000
+	defaultMaxPatternLen = 4096
+)
+
+type rule struct {
+	id          string
+	re          *regexp.Regexp
+	secretGroup int // capture group index to redact; 0 = whole match
+	validate    validator
+	action      Action
+	replacement string
+	scopes      Scope
+	pf          prefilter
+}
+
+// Engine is immutable after Compile and safe for concurrent use.
+type Engine struct {
+	rules      []rule
+	words      int // uint64 words in a rule bitset
+	scopeMask  map[Scope][]uint64
+	alwaysRun  []uint64 // filterNone rules
+	classRules []uint16
+	foldUnsafe []uint64
+	ac         *acMatcher
+	minLenAny  int
+
+	allowLiteral map[string]struct{}
+	allowRegex   []*regexp.Regexp
+
+	hashPool  sync.Pool
+	tokenizer Tokenizer
+	scratch   sync.Pool
+
+	noPrefilter bool // tests only: run every in-scope rule, to prove the prefilter changes nothing
+}
+
+type span struct {
+	start, end int
+	rule       uint16
+}
+
+type scratch struct {
+	cand  []uint64
+	spans []span
+}
+
+// Stats accumulates per-call counters for metrics (FR-REDACT-04). It never holds matched values.
+// A Stats is not safe for concurrent use; give each goroutine its own and merge.
+type Stats struct {
+	Matches      []uint64 // indexed like RuleIDs()
+	BytesScanned uint64
+	ValuesHit    uint64
+	RegexRuns    uint64 // rules that passed the prefilter and ran their regex
+}
+
+// NewStats returns a Stats sized for e.
+func (e *Engine) NewStats() *Stats { return &Stats{Matches: make([]uint64, len(e.rules))} }
+
+// RuleIDs returns rule ids in index order.
+func (e *Engine) RuleIDs() []string {
+	ids := make([]string, len(e.rules))
+	for i := range e.rules {
+		ids[i] = e.rules[i].id
+	}
+	return ids
+}
+
+// Compile validates and compiles rule packs into an Engine.
+func Compile(packs []*RulePack, opts Options) (*Engine, error) {
+	maxRules := cmpOr(opts.MaxRules, defaultMaxRules)
+	maxPattern := cmpOr(opts.MaxPatternLen, defaultMaxPatternLen)
+
+	e := &Engine{allowLiteral: map[string]struct{}{}, tokenizer: opts.Tokenizer, scopeMask: map[Scope][]uint64{}}
+	seen := map[string]bool{}
+	var errs []error
+	var specs []RuleSpec
+	for _, p := range packs {
+		specs = append(specs, p.Rules...)
+		for _, a := range p.Allow {
+			switch {
+			case a.Literal != "" && a.Regex == "":
+				e.allowLiteral[a.Literal] = struct{}{}
+			case a.Regex != "" && a.Literal == "":
+				re, err := regexp.Compile(`^(?:` + a.Regex + `)$`)
+				if err != nil {
+					errs = append(errs, fmt.Errorf("pack %s: allow regex %q: %w", p.Name, a.Regex, err))
+					continue
+				}
+				e.allowRegex = append(e.allowRegex, re)
+			default:
+				errs = append(errs, fmt.Errorf("pack %s: allow entry needs exactly one of literal or regex", p.Name))
+			}
+		}
+	}
+	if len(specs) == 0 {
+		return nil, errors.New("no rules")
+	}
+	if len(specs) > maxRules {
+		return nil, fmt.Errorf("%d rules exceeds the limit of %d", len(specs), maxRules)
+	}
+
+	needHash := false
+	for _, s := range specs {
+		r, err := compileRule(s, maxPattern)
+		if err == nil && seen[s.ID] {
+			err = errors.New("duplicate rule id")
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("rule %q: %w", s.ID, err))
+			continue
+		}
+		if r.action == ActionTokenize && opts.Tokenizer == nil {
+			errs = append(errs, fmt.Errorf("rule %q: action tokenize needs a tokenizer", s.ID))
+			continue
+		}
+		needHash = needHash || r.action == ActionHash
+		seen[s.ID] = true
+		e.rules = append(e.rules, r)
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+
+	e.words = (len(e.rules) + 63) / 64
+	for sc := Scope(1); sc <= ScopeSpanEvents; sc <<= 1 {
+		e.scopeMask[sc] = make([]uint64, e.words)
+	}
+	e.alwaysRun = make([]uint64, e.words)
+	e.foldUnsafe = make([]uint64, e.words)
+	var lits []string
+	var litRule []uint16
+	e.minLenAny = 1 << 30
+	for i := range e.rules {
+		r := &e.rules[i]
+		for sc := Scope(1); sc <= ScopeSpanEvents; sc <<= 1 {
+			if r.scopes&sc != 0 {
+				setBit(e.scopeMask[sc], i)
+			}
+		}
+		e.minLenAny = min(e.minLenAny, r.pf.minLen)
+		switch r.pf.kind {
+		case filterLiteral:
+			for _, l := range r.pf.literals {
+				lits = append(lits, l)
+				litRule = append(litRule, uint16(i))
+			}
+			if r.pf.foldUnsafe {
+				setBit(e.foldUnsafe, i)
+			}
+		case filterClass:
+			e.classRules = append(e.classRules, uint16(i))
+		default:
+			setBit(e.alwaysRun, i)
+		}
+	}
+	if len(lits) > 0 {
+		e.ac = newACMatcher(lits, litRule)
+	}
+
+	if needHash {
+		key := opts.HashKey
+		if key == nil {
+			key = make([]byte, 32)
+			if _, err := rand.Read(key); err != nil {
+				return nil, fmt.Errorf("generate hash key: %w", err)
+			}
+		} else {
+			key = slices.Clone(key)
+		}
+		e.hashPool.New = func() any { return hmac.New(sha256.New, key) }
+	}
+	words := e.words
+	e.scratch.New = func() any { return &scratch{cand: make([]uint64, words)} }
+	return e, nil
+}
+
+func compileRule(s RuleSpec, maxPattern int) (rule, error) {
+	r := rule{id: s.ID}
+	if s.ID == "" {
+		return r, errors.New("missing id")
+	}
+	if s.Regex == "" {
+		return r, errors.New("missing regex")
+	}
+	if len(s.Regex) > maxPattern {
+		return r, fmt.Errorf("regex is %d bytes, limit %d", len(s.Regex), maxPattern)
+	}
+	var err error
+	if r.re, err = regexp.Compile(s.Regex); err != nil {
+		return r, err
+	}
+	if g := r.re.SubexpIndex("secret"); g > 0 {
+		r.secretGroup = g
+	}
+	ast, err := syntax.Parse(s.Regex, syntax.Perl)
+	if err != nil {
+		return r, err
+	}
+	r.pf = buildPrefilter(ast)
+	if r.pf.minLen == 0 {
+		return r, errors.New("regex can match the empty string")
+	}
+	if r.validate, err = newValidator(s.Validator, s.MinEntropy); err != nil {
+		return r, err
+	}
+	switch s.Action {
+	case "", "mask":
+		r.action = ActionMask
+		r.replacement = s.Replacement
+		if r.replacement == "" {
+			r.replacement = "[REDACTED:" + s.ID + "]"
+		}
+	case "hash":
+		r.action = ActionHash
+	case "tokenize":
+		r.action = ActionTokenize
+	default:
+		return r, fmt.Errorf("unknown action %q", s.Action)
+	}
+	if s.Replacement != "" && r.action != ActionMask {
+		return r, errors.New("replacement only applies to action mask")
+	}
+	if r.scopes, err = parseScopes(s.Scope); err != nil {
+		return r, err
+	}
+	return r, nil
+}
+
+func parseScopes(names []string) (Scope, error) {
+	if len(names) == 0 {
+		return scopeAll, nil
+	}
+	var s Scope
+	for _, n := range names {
+		sc, ok := scopeNames[n]
+		if !ok {
+			return 0, fmt.Errorf("unknown scope %q", n)
+		}
+		s |= sc
+	}
+	return s, nil
+}
+
+func setBit(b []uint64, i int) { b[i>>6] |= 1 << (uint(i) & 63) }
+
+func cmpOr(v, def int) int {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+// Redact returns s with every validated, non-allow-listed match replaced, and whether anything
+// changed. st may be nil.
+func (e *Engine) Redact(s string, scope Scope, st *Stats) (string, bool) {
+	if st != nil {
+		st.BytesScanned += uint64(len(s))
+	}
+	mask := e.scopeMask[scope]
+	if mask == nil || (len(s) < e.minLenAny && !e.noPrefilter) {
+		return s, false
+	}
+	sc := e.scratch.Get().(*scratch)
+	defer e.scratch.Put(sc)
+	cand := sc.cand
+	clear(cand)
+
+	// Stage 1: one pass over the value evaluates every literal prefilter.
+	nonASCII := false
+	if e.ac != nil {
+		nonASCII = e.ac.scan(s, cand)
+	}
+	for w := range cand {
+		cand[w] |= e.alwaysRun[w]
+		if nonASCII {
+			cand[w] |= e.foldUnsafe[w]
+		}
+	}
+	if e.noPrefilter {
+		for w := range cand {
+			cand[w] = ^uint64(0)
+		}
+	} else if len(e.classRules) > 0 {
+		var present byteSet
+		for i := 0; i < len(s); i++ {
+			present.add(s[i])
+		}
+		for _, ri := range e.classRules {
+			if present.intersects(&e.rules[ri].pf.class) {
+				setBit(cand, int(ri))
+			}
+		}
+	}
+
+	// Stage 2: run only the candidate rules' regexes.
+	spans := sc.spans[:0]
+	for w := range cand {
+		word := cand[w] & mask[w]
+		for word != 0 {
+			i := w*64 + bits.TrailingZeros64(word)
+			word &= word - 1
+			r := &e.rules[i]
+			if len(s) < r.pf.minLen && !e.noPrefilter {
+				continue
+			}
+			if st != nil {
+				st.RegexRuns++
+			}
+			spans = e.collect(r, uint16(i), s, spans)
+		}
+	}
+	sc.spans = spans
+	if len(spans) == 0 {
+		return s, false
+	}
+
+	// Stage 3: resolve overlaps (earliest start, then longest, then rule order) and rewrite once.
+	slices.SortFunc(spans, func(a, b span) int {
+		if a.start != b.start {
+			return a.start - b.start
+		}
+		if a.end != b.end {
+			return b.end - a.end
+		}
+		return int(a.rule) - int(b.rule)
+	})
+	var out strings.Builder
+	out.Grow(len(s))
+	prev := 0
+	for _, sp := range spans {
+		if sp.start < prev {
+			continue
+		}
+		out.WriteString(s[prev:sp.start])
+		out.WriteString(e.replace(&e.rules[sp.rule], s[sp.start:sp.end]))
+		prev = sp.end
+		if st != nil {
+			st.Matches[sp.rule]++
+		}
+	}
+	out.WriteString(s[prev:])
+	if st != nil {
+		st.ValuesHit++
+	}
+	return out.String(), true
+}
+
+func (e *Engine) collect(r *rule, idx uint16, s string, spans []span) []span {
+	if r.secretGroup == 0 {
+		for _, loc := range r.re.FindAllStringIndex(s, -1) {
+			if e.accept(r, s[loc[0]:loc[1]]) {
+				spans = append(spans, span{loc[0], loc[1], idx})
+			}
+		}
+		return spans
+	}
+	g := 2 * r.secretGroup
+	for _, loc := range r.re.FindAllStringSubmatchIndex(s, -1) {
+		if loc[g] < 0 || loc[g] == loc[g+1] {
+			continue
+		}
+		if e.accept(r, s[loc[g]:loc[g+1]]) {
+			spans = append(spans, span{loc[g], loc[g+1], idx})
+		}
+	}
+	return spans
+}
+
+func (e *Engine) accept(r *rule, m string) bool {
+	if r.validate != nil && !r.validate(m) {
+		return false
+	}
+	if _, ok := e.allowLiteral[m]; ok {
+		return false
+	}
+	for _, re := range e.allowRegex {
+		if re.MatchString(m) {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) replace(r *rule, m string) string {
+	switch r.action {
+	case ActionHash:
+		h := e.hashPool.Get().(hash.Hash)
+		h.Reset()
+		h.Write([]byte(m))
+		var sum [sha256.Size]byte
+		h.Sum(sum[:0])
+		e.hashPool.Put(h)
+		return "[HMAC:" + r.id + ":" + hex.EncodeToString(sum[:16]) + "]"
+	case ActionTokenize:
+		tok, err := e.tokenizer.Tokenize(r.id, m)
+		if err != nil {
+			// Fail closed: never let the raw value through because tokenization failed.
+			return "[REDACTED:" + r.id + "]"
+		}
+		return tok
+	}
+	return r.replacement
+}

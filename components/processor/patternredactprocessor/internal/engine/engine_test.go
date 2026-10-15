@@ -1,0 +1,383 @@
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"regexp/syntax"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/moolivkkr/opentelemetry-custom/components/processor/patternredactprocessor/rulepacks"
+)
+
+func defaultEngine(t testing.TB, opts Options) *Engine {
+	t.Helper()
+	p, err := ParseRulePack(rulepacks.Default)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := Compile([]*RulePack{p}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func packOf(rules ...RuleSpec) []*RulePack {
+	return []*RulePack{{Name: "t", Version: "1", Rules: rules}}
+}
+
+func TestRequiredLiterals(t *testing.T) {
+	cases := []struct {
+		re         string
+		want       []string // nil = no literal filter
+		foldUnsafe bool
+	}{
+		{`AKIA[0-9A-Z]{16}`, []string{"akia"}, false},
+		{`\bgh[pousr]_[A-Za-z0-9]{36}`, []string{"gh"}, false},
+		{`(?i)password\s*=`, []string{"password"}, true},
+		{`(?i)token=`, []string{"token="}, true},
+		{`(?i)bearer`, []string{"bearer"}, false},
+		{`(?:AKIA|ASIA)[A-Z]{16}`, []string{"kia", "sia"}, false},
+		{`foo|bar`, []string{"foo", "bar"}, false},
+		{`foo|[0-9]+`, nil, false},
+		{`x?abc`, []string{"abc"}, false},
+		{`(?:abc)*d`, []string{"d"}, false},
+		{`(?:abcd){2}`, []string{"abcd"}, false},
+		{`[0-9]{3}-[0-9]{2}`, []string{"-"}, false},
+		{`[0-9]{16}`, nil, false},
+		{`(?i)straße`, nil, false}, // folded non-ASCII literal cannot be matched byte-wise
+	}
+	for _, c := range cases {
+		ast, err := syntax.Parse(c.re, syntax.Perl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, unsafe, ok := requiredLiterals(ast)
+		if !ok {
+			got = nil
+		}
+		slices.Sort(got)
+		want := slices.Clone(c.want)
+		slices.Sort(want)
+		if !slices.Equal(got, want) || unsafe != c.foldUnsafe {
+			t.Errorf("%s: got %q unsafe=%v, want %q unsafe=%v", c.re, got, unsafe, want, c.foldUnsafe)
+		}
+	}
+}
+
+func TestPrefilterKinds(t *testing.T) {
+	e := defaultEngine(t, Options{})
+	kinds := map[filterKind][]string{}
+	for _, r := range e.rules {
+		kinds[r.pf.kind] = append(kinds[r.pf.kind], r.id)
+	}
+	t.Logf("literal-filtered: %d, class-filtered: %v, unfiltered: %v",
+		len(kinds[filterLiteral]), kinds[filterClass], kinds[filterNone])
+	if len(kinds[filterNone]) != 0 {
+		t.Errorf("default pack has rules with no prefilter (they run on every value): %v", kinds[filterNone])
+	}
+}
+
+func TestACMatcher(t *testing.T) {
+	m := newACMatcher([]string{"he", "she", "his", "hers", "akia"}, []uint16{0, 1, 2, 3, 4})
+	cases := map[string][]int{
+		"ushers":         {0, 1, 3},
+		"HIS":            {2},
+		"x AKIA y":       {4},
+		"nothing at all": nil,
+		"hé she":    {1, 0},
+		"":               nil,
+		"aKiAhersheHIS!": {0, 1, 2, 3, 4},
+	}
+	for in, want := range cases {
+		cand := make([]uint64, 1)
+		m.scan(in, cand)
+		var got []int
+		for i := range 5 {
+			if cand[0]&(1<<i) != 0 {
+				got = append(got, i)
+			}
+		}
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Errorf("%q: got %v want %v", in, got, want)
+		}
+	}
+}
+
+func TestValidators(t *testing.T) {
+	cases := []struct {
+		name string
+		v    validator
+		in   string
+		want bool
+	}{
+		{"luhn ok", luhnValid, "79927398713", true},
+		{"luhn bad", luhnValid, "79927398710", false},
+		{"visa", cardValid, "4111 1111 1111 1111", true},
+		{"mastercard", cardValid, "5555-5555-5555-4444", true},
+		{"amex", cardValid, "378282246310005", true},
+		{"luhn-valid timestamp is not a card", cardValid, "1700000000000000008", false},
+		{"bad luhn card", cardValid, "4111111111111112", false},
+		{"iban gb", ibanValid, "GB82 WEST 1234 5698 7654 32", true},
+		{"iban de", ibanValid, "DE89370400440532013000", true},
+		{"iban bad check", ibanValid, "GB83WEST12345698765432", false},
+		{"ssn ok", ssnValid, "123-45-6789", true},
+		{"ssn area 666", ssnValid, "666-45-6789", false},
+		{"ssn group 00", ssnValid, "123-00-6789", false},
+		{"ssn serial 0000", ssnValid, "123-45-0000", false},
+	}
+	for _, c := range cases {
+		if got := c.v(c.in); got != c.want {
+			t.Errorf("%s: %q = %v, want %v", c.name, c.in, got, c.want)
+		}
+	}
+	if h := shannonEntropy("aaaa"); h != 0 {
+		t.Errorf("entropy(aaaa) = %v", h)
+	}
+	if h := shannonEntropy("abcd"); h != 2 {
+		t.Errorf("entropy(abcd) = %v", h)
+	}
+}
+
+func TestRedactBasics(t *testing.T) {
+	e := defaultEngine(t, Options{HashKey: []byte("k")})
+	cases := []struct {
+		in, want string
+	}{
+		{"user login ok", "user login ok"},
+		{"key=AKIAABCDEFGHIJKLMNOP done", "key=[REDACTED:aws-access-key-id] done"},
+		{"docs use AKIAIOSFODNN7EXAMPLE", "docs use AKIAIOSFODNN7EXAMPLE"}, // allow-listed literal
+		{`{"password": "hunter2!!"}`, `{"password": "[REDACTED:password-assignment]"}`},
+		{"password=xxxxxx", "password=xxxxxx"}, // allow-listed regex
+		{"Authorization: Bearer abcdefghijklmnop.qrstuvwx", "Authorization: Bearer [REDACTED:authorization-bearer]"},
+		{"db=postgres://app:s3cr3t@db:5432/x", "db=postgres://app:[REDACTED:url-credentials]@db:5432/x"},
+		{"card 4111 1111 1111 1111 paid", "card [REDACTED:payment-card] paid"},
+		{"ts=1700000000000000008", "ts=1700000000000000008"}, // Luhn-valid but not a card
+		{"ssn 123-45-6789 / 666-45-6789", "ssn [REDACTED:us-ssn] / 666-45-6789"},
+		{"t1 ghp_" + strings.Repeat("a", 36) + " t2 ghp_" + strings.Repeat("b", 36),
+			"t1 [REDACTED:github-token] t2 [REDACTED:github-token]"},
+	}
+	for _, c := range cases {
+		got, changed := e.Redact(c.in, ScopeLogBody, nil)
+		if got != c.want {
+			t.Errorf("Redact(%q)\n got  %q\n want %q", c.in, got, c.want)
+		}
+		if changed != (c.in != c.want) {
+			t.Errorf("Redact(%q) changed=%v", c.in, changed)
+		}
+	}
+}
+
+func TestHashAction(t *testing.T) {
+	e1 := defaultEngine(t, Options{HashKey: []byte("key-1")})
+	e2 := defaultEngine(t, Options{HashKey: []byte("key-2")})
+	a, _ := e1.Redact("from alice@example.com", ScopeAttributes, nil)
+	b, _ := e1.Redact("to alice@example.com", ScopeAttributes, nil)
+	c, _ := e2.Redact("from alice@example.com", ScopeAttributes, nil)
+	if !strings.HasPrefix(a, "from [HMAC:email:") || strings.Contains(a, "alice") {
+		t.Fatalf("unexpected %q", a)
+	}
+	if strings.TrimPrefix(a, "from ") != strings.TrimPrefix(b, "to ") {
+		t.Errorf("same key, same value should hash equal: %q %q", a, b)
+	}
+	if a == c {
+		t.Errorf("different keys must not produce the same hash")
+	}
+}
+
+type fakeTokenizer struct{ fail bool }
+
+func (f fakeTokenizer) Tokenize(id, v string) (string, error) {
+	if f.fail {
+		return "", errors.New("kms down")
+	}
+	return "tok_" + strings.ToUpper(v[:1]), nil
+}
+
+func TestTokenizeAction(t *testing.T) {
+	rule := RuleSpec{ID: "ssn", Regex: `\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b`, Action: "tokenize"}
+	if _, err := Compile(packOf(rule), Options{}); err == nil {
+		t.Fatal("tokenize without a tokenizer must fail to compile")
+	}
+	e, err := Compile(packOf(rule), Options{Tokenizer: fakeTokenizer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.Redact("ssn 123-45-6789", ScopeLogBody, nil); got != "ssn tok_1" {
+		t.Errorf("got %q", got)
+	}
+	e, _ = Compile(packOf(rule), Options{Tokenizer: fakeTokenizer{fail: true}})
+	if got, _ := e.Redact("ssn 123-45-6789", ScopeLogBody, nil); got != "ssn [REDACTED:ssn]" {
+		t.Errorf("tokenizer failure must fail closed, got %q", got)
+	}
+}
+
+func TestScopeAndOverlap(t *testing.T) {
+	e, err := Compile(packOf(
+		RuleSpec{ID: "short", Regex: `abc`},
+		RuleSpec{ID: "long", Regex: `abcdef`},
+		RuleSpec{ID: "bodyonly", Regex: `zzz`, Scope: []string{"log_body"}},
+	), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.Redact("xabcdefx abc", ScopeAttributes, nil); got != "x[REDACTED:long]x [REDACTED:short]" {
+		t.Errorf("overlap: got %q", got)
+	}
+	if got, _ := e.Redact("zzz", ScopeAttributes, nil); got != "zzz" {
+		t.Errorf("out-of-scope rule ran: %q", got)
+	}
+	if got, _ := e.Redact("zzz", ScopeLogBody, nil); got != "[REDACTED:bodyonly]" {
+		t.Errorf("in-scope rule did not run: %q", got)
+	}
+}
+
+func TestStats(t *testing.T) {
+	e := defaultEngine(t, Options{})
+	st := e.NewStats()
+	e.Redact("clean value with nothing", ScopeLogBody, st)
+	e.Redact("a 4111111111111111 b 5555555555554444", ScopeLogBody, st)
+	idx := slices.Index(e.RuleIDs(), "payment-card")
+	if st.Matches[idx] != 2 || st.ValuesHit != 1 {
+		t.Errorf("matches=%d valuesHit=%d", st.Matches[idx], st.ValuesHit)
+	}
+	if st.BytesScanned != uint64(len("clean value with nothing")+len("a 4111111111111111 b 5555555555554444")) {
+		t.Errorf("bytes=%d", st.BytesScanned)
+	}
+}
+
+func TestCompileErrors(t *testing.T) {
+	cases := map[string][]*RulePack{
+		"empty match":      packOf(RuleSpec{ID: "a", Regex: `x*`}),
+		"bad regex":        packOf(RuleSpec{ID: "a", Regex: `(`}),
+		"backreference":    packOf(RuleSpec{ID: "a", Regex: `(a)\1`}),
+		"duplicate id":     packOf(RuleSpec{ID: "a", Regex: `a`}, RuleSpec{ID: "a", Regex: `b`}),
+		"unknown action":   packOf(RuleSpec{ID: "a", Regex: `a`, Action: "drop"}),
+		"unknown scope":    packOf(RuleSpec{ID: "a", Regex: `a`, Scope: []string{"body"}}),
+		"unknown validator": packOf(RuleSpec{ID: "a", Regex: `a`, Validator: "crc"}),
+		"entropy no min":   packOf(RuleSpec{ID: "a", Regex: `a`, Validator: "entropy"}),
+		"missing id":       packOf(RuleSpec{Regex: `a`}),
+		"pattern too long": packOf(RuleSpec{ID: "a", Regex: strings.Repeat("a", 5000)}),
+		"no rules":         {{Name: "t", Version: "1"}},
+	}
+	for name, packs := range cases {
+		if _, err := Compile(packs, Options{}); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
+	many := make([]RuleSpec, 11)
+	for i := range many {
+		many[i] = RuleSpec{ID: fmt.Sprint(i), Regex: "a"}
+	}
+	if _, err := Compile(packOf(many...), Options{MaxRules: 10}); err == nil {
+		t.Error("rule limit not enforced")
+	}
+	if _, err := ParseRulePack([]byte("name: x\nversion: '1'\nrules:\n  - id: a\n    regx: a\n")); err == nil {
+		t.Error("unknown YAML field must be rejected")
+	}
+}
+
+// TestPrefilterSound is the property the whole design rests on: skipping rules via the prefilter
+// must never change the output. It compares against the same engine with the prefilter disabled
+// on generated values seeded with secrets, near-misses, case variants and Unicode folds.
+func TestPrefilterSound(t *testing.T) {
+	e := defaultEngine(t, Options{HashKey: []byte("k")})
+	ref := defaultEngine(t, Options{HashKey: []byte("k")})
+	ref.noPrefilter = true
+	rng := rand.New(rand.NewPCG(1, 2))
+	for i := range 20000 {
+		s := randomValue(rng)
+		for _, sc := range []Scope{ScopeAttributes, ScopeLogBody, ScopeSpanName} {
+			got, _ := e.Redact(s, sc, nil)
+			want, _ := ref.Redact(s, sc, nil)
+			if got != want {
+				t.Fatalf("case %d scope %d: prefilter changed output\n in   %q\n got  %q\n want %q", i, sc, s, got, want)
+			}
+		}
+	}
+}
+
+func FuzzPrefilterSound(f *testing.F) {
+	for _, s := range seedFragments {
+		f.Add(s)
+	}
+	e := defaultEngine(f, Options{HashKey: []byte("k")})
+	ref := defaultEngine(f, Options{HashKey: []byte("k")})
+	ref.noPrefilter = true
+	f.Fuzz(func(t *testing.T, s string) {
+		got, _ := e.Redact(s, ScopeLogBody, nil)
+		want, _ := ref.Redact(s, ScopeLogBody, nil)
+		if got != want {
+			t.Fatalf("prefilter changed output for %q: %q vs %q", s, got, want)
+		}
+	})
+}
+
+var seedFragments = []string{
+	"AKIAABCDEFGHIJKLMNOP", "aws_secret_access_key = " + strings.Repeat("A1/b", 10),
+	"ghp_" + strings.Repeat("Z", 36), "xoxb-1234567890-abcdef", "sk_live_" + strings.Repeat("9", 24),
+	"AIza" + strings.Repeat("q", 35), "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJlMTIz",
+	"-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----",
+	"Authorization: Bearer abcdefghijklmnopqrstu", "PASSWORD: Tr0ub4dor&3", "paſſword=topsecretvalue",
+	"api_key=Key12345", "Key", "https://bob:pw123@example.com/", "bob@example.com",
+	"123-45-6789", "4111-1111-1111-1111", "GB82 WEST 1234 5698 7654 32", "+14155550123",
+	"AccountKey=" + strings.Repeat("a", 86) + "==", "hvs.abcdefghijklmnopqrstuvwxyz", "sk-ant-api03-" + strings.Repeat("x", 40),
+	"SECRET=abc", "Bearer short", "4111 1111", "ssn=000-12-3456", "éè password = cafécafé",
+}
+
+var fillerFragments = []string{
+	"GET /api/v1/users/42 200 ", "level=info ", "msg=\"request completed\" ", "duration_ms=12.5 ",
+	"trace_id=4bf92f3577b34da6a3ce929d0e0e4736 ", "user_agent=\"Mozilla/5.0\" ", "日本語 ",
+	"status=ok ", "count=1234567 ", "ts=2026-10-15T08:00:00Z ", "{\"k\": \"v\"} ", "\n", "  ",
+}
+
+func randomValue(rng *rand.Rand) string {
+	var b strings.Builder
+	for range 1 + rng.IntN(8) {
+		switch rng.IntN(4) {
+		case 0:
+			s := seedFragments[rng.IntN(len(seedFragments))]
+			if rng.IntN(3) == 0 {
+				s = mutate(rng, s)
+			}
+			b.WriteString(s)
+		default:
+			b.WriteString(fillerFragments[rng.IntN(len(fillerFragments))])
+		}
+	}
+	return b.String()
+}
+
+func mutate(rng *rand.Rand, s string) string {
+	r := []rune(s)
+	if len(r) == 0 {
+		return s
+	}
+	i := rng.IntN(len(r))
+	switch rng.IntN(4) {
+	case 0:
+		r = slices.Delete(r, i, i+1)
+	case 1:
+		alphabet := []rune("aZ09_-=:. \u212A\u017F")
+		r[i] = alphabet[rng.IntN(len(alphabet))]
+	case 2:
+		r = append(r[:i:i], r...)
+	default:
+		return strings.ToUpper(s)
+	}
+	return string(r)
+}
+
+// Go's (?i) folds s to U+017F and k to U+212A, so "paſſword" matches (?i)password without
+// containing the ASCII literal. The prefilter must still let the rule run.
+func TestUnicodeFoldBypass(t *testing.T) {
+	e := defaultEngine(t, Options{})
+	got, _ := e.Redact("paſſword=hunter22", ScopeLogBody, nil)
+	if got != "paſſword=[REDACTED:password-assignment]" {
+		t.Errorf("got %q", got)
+	}
+}
