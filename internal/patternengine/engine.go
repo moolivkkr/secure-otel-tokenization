@@ -138,6 +138,8 @@ type Stats struct {
 	BytesScanned uint64
 	ValuesHit    uint64
 	RegexRuns    uint64 // rules that passed the prefilter and ran their regex
+	// TokenizeErrors counts values that were masked because tokenization failed (fail closed).
+	TokenizeErrors uint64
 }
 
 // NewStats returns a Stats sized for e.
@@ -547,7 +549,7 @@ func (e *Engine) Redact(s string, scope Scope, st *Stats) (string, bool) {
 			continue
 		}
 		out.WriteString(s[prev:sp.start])
-		out.WriteString(e.replace(&e.rules[sp.rule], s[sp.start:sp.end]))
+		out.WriteString(e.replace(&e.rules[sp.rule], s[sp.start:sp.end], st))
 		prev = sp.end
 		if st != nil {
 			st.Matches[sp.rule]++
@@ -651,7 +653,7 @@ func (e *Engine) accept(r *rule, m string) bool {
 	return true
 }
 
-func (e *Engine) replace(r *rule, m string) string {
+func (e *Engine) replace(r *rule, m string, st *Stats) string {
 	switch r.action {
 	case ActionHash:
 		h := e.hashPool.Get().(hash.Hash)
@@ -665,6 +667,9 @@ func (e *Engine) replace(r *rule, m string) string {
 		tok, err := e.tokenizer.Tokenize(r.id, r.class, m)
 		if err != nil {
 			// Fail closed: never let the raw value through because tokenization failed.
+			if st != nil {
+				st.TokenizeErrors++
+			}
 			return "[REDACTED:" + r.id + "]"
 		}
 		return tok

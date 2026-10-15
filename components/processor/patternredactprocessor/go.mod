@@ -3,6 +3,8 @@ module github.com/moolivkkr/opentelemetry-custom/components/processor/patternred
 go 1.26.0
 
 require (
+	github.com/moolivkkr/opentelemetry-custom/internal/pdatawalk v0.0.0-00010101000000-000000000000
+	github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto v0.0.0-00010101000000-000000000000
 	github.com/stretchr/testify v1.12.1
 	go.opentelemetry.io/collector/component v1.69.0
 	go.opentelemetry.io/collector/component/componenttest v0.163.0
@@ -86,3 +88,7 @@ require (
 tool go.opentelemetry.io/collector/cmd/mdatagen
 
 replace github.com/moolivkkr/opentelemetry-custom/internal/patternengine => ../../../internal/patternengine
+
+replace github.com/moolivkkr/opentelemetry-custom/internal/pdatawalk => ../../../internal/pdatawalk
+
+replace github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto => ../../../internal/tokencrypto

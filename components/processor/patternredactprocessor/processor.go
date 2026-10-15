@@ -4,7 +4,6 @@ import (
 	"context"
 	"time"
 
-	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
@@ -14,6 +13,8 @@ import (
 
 	"github.com/moolivkkr/opentelemetry-custom/components/processor/patternredactprocessor/internal/metadata"
 	engine "github.com/moolivkkr/opentelemetry-custom/internal/patternengine"
+	"github.com/moolivkkr/opentelemetry-custom/internal/pdatawalk"
+	"github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto"
 )
 
 type redactor struct {
@@ -24,7 +25,8 @@ type redactor struct {
 }
 
 func newRedactor(set processor.Settings, cfg *Config) (*redactor, error) {
-	eng, err := cfg.compile(engine.Options{})
+	// Existing tokens (from the tokenize processor) are protected so they are never masked.
+	eng, err := cfg.compile(engine.Options{Protect: tokencrypto.TokenRegexp})
 	if err != nil {
 		return nil, err
 	}
@@ -44,146 +46,36 @@ func (r *redactor) shutdown(context.Context) error {
 	return nil
 }
 
-// batch carries one batch's stats; one per call keeps processing lock-free.
-type batch struct {
-	r     *redactor
-	stats *engine.Stats
-	start time.Time
-}
-
-func (r *redactor) begin() *batch {
-	return &batch{r: r, stats: r.eng.NewStats(), start: time.Now()}
-}
-
-// end records metrics. Only counts and rule ids are recorded, never matched values (FR-REDACT-04).
-func (b *batch) end(ctx context.Context) {
-	tb := b.r.telemetry
-	tb.ProcessorPatternredactDuration.Record(ctx, float64(time.Since(b.start))/float64(time.Millisecond))
-	tb.ProcessorPatternredactBytesScanned.Add(ctx, int64(b.stats.BytesScanned))
-	for i, n := range b.stats.Matches {
+// run walks one batch with its own Stats (lock-free) and records metrics. Only counts and rule
+// ids are recorded, never matched values (FR-REDACT-04).
+func (r *redactor) run(ctx context.Context, walk func(pdatawalk.Walker)) {
+	start := time.Now()
+	st := r.eng.NewStats()
+	walk(pdatawalk.Walker{
+		ResourceAttributes: r.resource,
+		Fn:                 func(s string, scope engine.Scope) (string, bool) { return r.eng.Redact(s, scope, st) },
+	})
+	tb := r.telemetry
+	tb.ProcessorPatternredactDuration.Record(ctx, float64(time.Since(start))/float64(time.Millisecond))
+	tb.ProcessorPatternredactBytesScanned.Add(ctx, int64(st.BytesScanned))
+	for i, n := range st.Matches {
 		if n > 0 {
-			tb.ProcessorPatternredactMatches.Add(ctx, int64(n), b.r.ruleAttrs[i])
+			tb.ProcessorPatternredactMatches.Add(ctx, int64(n), r.ruleAttrs[i])
 		}
-	}
-}
-
-func (b *batch) str(s string, scope engine.Scope) (string, bool) {
-	return b.r.eng.Redact(s, scope, b.stats)
-}
-
-// value redacts string leaves of v, recursing into maps and slices. Non-string scalars are left
-// as is: rules describe text.
-func (b *batch) value(v pcommon.Value, scope engine.Scope) {
-	switch v.Type() {
-	case pcommon.ValueTypeStr:
-		if out, changed := b.str(v.Str(), scope); changed {
-			v.SetStr(out)
-		}
-	case pcommon.ValueTypeMap:
-		b.attrs(v.Map(), scope)
-	case pcommon.ValueTypeSlice:
-		sl := v.Slice()
-		for i := 0; i < sl.Len(); i++ {
-			b.value(sl.At(i), scope)
-		}
-	}
-}
-
-func (b *batch) attrs(m pcommon.Map, scope engine.Scope) {
-	for _, v := range m.All() {
-		b.value(v, scope)
-	}
-}
-
-func (b *batch) resource(res pcommon.Resource) {
-	if b.r.resource {
-		b.attrs(res.Attributes(), engine.ScopeAttributes)
 	}
 }
 
 func (r *redactor) processLogs(ctx context.Context, ld plog.Logs) (plog.Logs, error) {
-	b := r.begin()
-	for _, rl := range ld.ResourceLogs().All() {
-		b.resource(rl.Resource())
-		for _, sl := range rl.ScopeLogs().All() {
-			b.attrs(sl.Scope().Attributes(), engine.ScopeAttributes)
-			for _, lr := range sl.LogRecords().All() {
-				b.attrs(lr.Attributes(), engine.ScopeAttributes)
-				b.value(lr.Body(), engine.ScopeLogBody)
-			}
-		}
-	}
-	b.end(ctx)
+	r.run(ctx, func(w pdatawalk.Walker) { w.Logs(ld) })
 	return ld, nil
 }
 
 func (r *redactor) processTraces(ctx context.Context, td ptrace.Traces) (ptrace.Traces, error) {
-	b := r.begin()
-	for _, rs := range td.ResourceSpans().All() {
-		b.resource(rs.Resource())
-		for _, ss := range rs.ScopeSpans().All() {
-			b.attrs(ss.Scope().Attributes(), engine.ScopeAttributes)
-			for _, sp := range ss.Spans().All() {
-				if out, changed := b.str(sp.Name(), engine.ScopeSpanName); changed {
-					sp.SetName(out)
-				}
-				b.attrs(sp.Attributes(), engine.ScopeAttributes)
-				// Status messages often carry error text with credentials in it.
-				if out, changed := b.str(sp.Status().Message(), engine.ScopeAttributes); changed {
-					sp.Status().SetMessage(out)
-				}
-				for _, ev := range sp.Events().All() {
-					if out, changed := b.str(ev.Name(), engine.ScopeSpanEvents); changed {
-						ev.SetName(out)
-					}
-					b.attrs(ev.Attributes(), engine.ScopeSpanEvents)
-				}
-				for _, ln := range sp.Links().All() {
-					b.attrs(ln.Attributes(), engine.ScopeAttributes)
-				}
-			}
-		}
-	}
-	b.end(ctx)
+	r.run(ctx, func(w pdatawalk.Walker) { w.Traces(td) })
 	return td, nil
 }
 
 func (r *redactor) processMetrics(ctx context.Context, md pmetric.Metrics) (pmetric.Metrics, error) {
-	b := r.begin()
-	for _, rm := range md.ResourceMetrics().All() {
-		b.resource(rm.Resource())
-		for _, sm := range rm.ScopeMetrics().All() {
-			b.attrs(sm.Scope().Attributes(), engine.ScopeAttributes)
-			for _, m := range sm.Metrics().All() {
-				b.metric(m)
-			}
-		}
-	}
-	b.end(ctx)
+	r.run(ctx, func(w pdatawalk.Walker) { w.Metrics(md) })
 	return md, nil
-}
-
-func (b *batch) metric(m pmetric.Metric) {
-	switch m.Type() {
-	case pmetric.MetricTypeGauge:
-		for _, dp := range m.Gauge().DataPoints().All() {
-			b.attrs(dp.Attributes(), engine.ScopeAttributes)
-		}
-	case pmetric.MetricTypeSum:
-		for _, dp := range m.Sum().DataPoints().All() {
-			b.attrs(dp.Attributes(), engine.ScopeAttributes)
-		}
-	case pmetric.MetricTypeHistogram:
-		for _, dp := range m.Histogram().DataPoints().All() {
-			b.attrs(dp.Attributes(), engine.ScopeAttributes)
-		}
-	case pmetric.MetricTypeExponentialHistogram:
-		for _, dp := range m.ExponentialHistogram().DataPoints().All() {
-			b.attrs(dp.Attributes(), engine.ScopeAttributes)
-		}
-	case pmetric.MetricTypeSummary:
-		for _, dp := range m.Summary().DataPoints().All() {
-			b.attrs(dp.Attributes(), engine.ScopeAttributes)
-		}
-	}
 }
