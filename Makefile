@@ -4,7 +4,7 @@ BUILD         := $(CURDIR)/_build
 REDACT        := components/processor/patternredactprocessor
 ENGINE        := internal/patternengine
 
-.PHONY: test bench perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
+.PHONY: test bench bench-processors perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
 
 test:
 	cd $(ENGINE) && go test -race -cover ./...
@@ -33,3 +33,7 @@ detokenizer:
 
 smoke-tokenize-dev: build-redact-dev telemetrygen detokenizer
 	scripts/smoke-tokenize-dev.sh
+
+# patternredact vs tokenize vs both, on identical 100-record batches of ~1 KiB logs.
+bench-processors:
+	cd test/perf && go test -run '^$$' -bench . -benchmem -benchtime 2s -count 3 .
