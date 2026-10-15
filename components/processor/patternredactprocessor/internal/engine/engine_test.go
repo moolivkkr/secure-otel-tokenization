@@ -71,13 +71,48 @@ func TestRequiredLiterals(t *testing.T) {
 func TestPrefilterKinds(t *testing.T) {
 	e := defaultEngine(t, Options{})
 	kinds := map[filterKind][]string{}
+	var runs []string
 	for _, r := range e.rules {
 		kinds[r.pf.kind] = append(kinds[r.pf.kind], r.id)
+		if r.pf.hasRun {
+			runs = append(runs, r.id)
+		}
 	}
-	t.Logf("literal-filtered: %d, class-filtered: %v, unfiltered: %v",
-		len(kinds[filterLiteral]), kinds[filterClass], kinds[filterNone])
-	if len(kinds[filterNone]) != 0 {
-		t.Errorf("default pack has rules with no prefilter (they run on every value): %v", kinds[filterNone])
+	t.Logf("literal-filtered: %d, class-filtered: %v, run-filtered: %v, unfiltered: %v",
+		len(kinds[filterLiteral]), kinds[filterClass], runs, kinds[filterNone])
+	for _, id := range append(kinds[filterNone], kinds[filterClass]...) {
+		if !slices.Contains(runs, id) {
+			t.Errorf("rule %s has no literal or run filter, so its regex runs on most values", id)
+		}
+	}
+}
+
+func TestRunAlphabet(t *testing.T) {
+	cases := []struct {
+		re     string
+		ok     bool
+		minLen int
+		in     string // bytes that must be in the alphabet
+	}{
+		{`\b(?:[0-9][ -]?){12,18}[0-9]\b`, true, 13, "0123456789 -"},
+		{`[A-Z]{2}[0-9]{2}`, true, 4, "AZ09"},
+		{`(?i)ab`, true, 2, "aAbB"},
+		{`a.b`, false, 3, ""},
+		{`(?s)a[\s\S]b`, true, 3, "ab \n"},
+		{`(?i)[a-z]{4}`, true, 4, "azAZ\xc5\xbf\xe2\x84\xaa"}, // ſ and K, exact bytes
+	}
+	for _, c := range cases {
+		ast, _ := syntax.Parse(c.re, syntax.Perl)
+		set, _, ok := runAlphabet(ast)
+		if ok != c.ok || minLen(ast) != c.minLen {
+			t.Errorf("%s: ok=%v minLen=%d", c.re, ok, minLen(ast))
+			continue
+		}
+		for i := 0; i < len(c.in); i++ {
+			if set[c.in[i]>>6]&(1<<(c.in[i]&63)) == 0 {
+				t.Errorf("%s: alphabet misses %q", c.re, c.in[i])
+			}
+		}
 	}
 }
 
@@ -88,7 +123,7 @@ func TestACMatcher(t *testing.T) {
 		"HIS":            {2},
 		"x AKIA y":       {4},
 		"nothing at all": nil,
-		"hé she":    {1, 0},
+		"hé she":         {1, 0},
 		"":               nil,
 		"aKiAhersheHIS!": {0, 1, 2, 3, 4},
 	}
@@ -252,17 +287,17 @@ func TestStats(t *testing.T) {
 
 func TestCompileErrors(t *testing.T) {
 	cases := map[string][]*RulePack{
-		"empty match":      packOf(RuleSpec{ID: "a", Regex: `x*`}),
-		"bad regex":        packOf(RuleSpec{ID: "a", Regex: `(`}),
-		"backreference":    packOf(RuleSpec{ID: "a", Regex: `(a)\1`}),
-		"duplicate id":     packOf(RuleSpec{ID: "a", Regex: `a`}, RuleSpec{ID: "a", Regex: `b`}),
-		"unknown action":   packOf(RuleSpec{ID: "a", Regex: `a`, Action: "drop"}),
-		"unknown scope":    packOf(RuleSpec{ID: "a", Regex: `a`, Scope: []string{"body"}}),
+		"empty match":       packOf(RuleSpec{ID: "a", Regex: `x*`}),
+		"bad regex":         packOf(RuleSpec{ID: "a", Regex: `(`}),
+		"backreference":     packOf(RuleSpec{ID: "a", Regex: `(a)\1`}),
+		"duplicate id":      packOf(RuleSpec{ID: "a", Regex: `a`}, RuleSpec{ID: "a", Regex: `b`}),
+		"unknown action":    packOf(RuleSpec{ID: "a", Regex: `a`, Action: "drop"}),
+		"unknown scope":     packOf(RuleSpec{ID: "a", Regex: `a`, Scope: []string{"body"}}),
 		"unknown validator": packOf(RuleSpec{ID: "a", Regex: `a`, Validator: "crc"}),
-		"entropy no min":   packOf(RuleSpec{ID: "a", Regex: `a`, Validator: "entropy"}),
-		"missing id":       packOf(RuleSpec{Regex: `a`}),
-		"pattern too long": packOf(RuleSpec{ID: "a", Regex: strings.Repeat("a", 5000)}),
-		"no rules":         {{Name: "t", Version: "1"}},
+		"entropy no min":    packOf(RuleSpec{ID: "a", Regex: `a`, Validator: "entropy"}),
+		"missing id":        packOf(RuleSpec{Regex: `a`}),
+		"pattern too long":  packOf(RuleSpec{ID: "a", Regex: strings.Repeat("a", 5000)}),
+		"no rules":          {{Name: "t", Version: "1"}},
 	}
 	for name, packs := range cases {
 		if _, err := Compile(packs, Options{}); err == nil {
@@ -379,5 +414,28 @@ func TestUnicodeFoldBypass(t *testing.T) {
 	got, _ := e.Redact("paſſword=hunter22", ScopeLogBody, nil)
 	if got != "paſſword=[REDACTED:password-assignment]" {
 		t.Errorf("got %q", got)
+	}
+}
+
+// TestPrefilterSound200 repeats the differential check with the 200-rule benchmark set on the
+// benchmark corpus, so windowing is exercised on every run alphabet in that set.
+func TestPrefilterSound200(t *testing.T) {
+	e, err := Compile(rules200(t), Options{HashKey: []byte("k")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, _ := Compile(rules200(t), Options{HashKey: []byte("k")})
+	ref.noPrefilter = true
+	rng := rand.New(rand.NewPCG(5, 6))
+	vals := corpus(300, 3)
+	for range 300 {
+		vals = append(vals, randomValue(rng))
+	}
+	for i, v := range vals {
+		got, _ := e.Redact(v, ScopeLogBody, nil)
+		want, _ := ref.Redact(v, ScopeLogBody, nil)
+		if got != want {
+			t.Fatalf("value %d: prefilter changed output\n in   %q\n got  %q\n want %q", i, v, got, want)
+		}
 	}
 }

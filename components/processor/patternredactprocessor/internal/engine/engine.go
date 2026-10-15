@@ -73,6 +73,7 @@ type rule struct {
 	replacement string
 	scopes      Scope
 	pf          prefilter
+	runGroup    int // index into Engine.runGroups, -1 if none
 }
 
 // Engine is immutable after Compile and safe for concurrent use.
@@ -80,8 +81,9 @@ type Engine struct {
 	rules      []rule
 	words      int // uint64 words in a rule bitset
 	scopeMask  map[Scope][]uint64
-	alwaysRun  []uint64 // filterNone rules
+	noLiteral  []uint64 // rules not gated by the literal scan
 	classRules []uint16
+	runGroups  []runGroup
 	foldUnsafe []uint64
 	ac         *acMatcher
 	minLenAny  int
@@ -96,6 +98,16 @@ type Engine struct {
 	noPrefilter bool // tests only: run every in-scope rule, to prove the prefilter changes nothing
 }
 
+// runGroup holds rules that share a run alphabet, so one pass finds the runs for all of them.
+type runGroup struct {
+	in      [256]bool
+	rules   []uint16
+	minNeed int // smallest minLen in the group: shorter runs cannot hold any group rule's match
+}
+
+// window is a half-open byte range [start, end) of the value.
+type window struct{ start, end int }
+
 type span struct {
 	start, end int
 	rule       uint16
@@ -104,6 +116,8 @@ type span struct {
 type scratch struct {
 	cand  []uint64
 	spans []span
+	runs  [][]window // per run group, valid when runOK[g]
+	runOK []bool
 }
 
 // Stats accumulates per-call counters for metrics (FR-REDACT-04). It never holds matched values.
@@ -187,7 +201,7 @@ func Compile(packs []*RulePack, opts Options) (*Engine, error) {
 	for sc := Scope(1); sc <= ScopeSpanEvents; sc <<= 1 {
 		e.scopeMask[sc] = make([]uint64, e.words)
 	}
-	e.alwaysRun = make([]uint64, e.words)
+	e.noLiteral = make([]uint64, e.words)
 	e.foldUnsafe = make([]uint64, e.words)
 	var lits []string
 	var litRule []uint16
@@ -210,9 +224,16 @@ func Compile(packs []*RulePack, opts Options) (*Engine, error) {
 				setBit(e.foldUnsafe, i)
 			}
 		case filterClass:
-			e.classRules = append(e.classRules, uint16(i))
+			if !r.pf.hasRun { // a run filter already implies the class condition, more strictly
+				e.classRules = append(e.classRules, uint16(i))
+			}
+			setBit(e.noLiteral, i)
 		default:
-			setBit(e.alwaysRun, i)
+			setBit(e.noLiteral, i)
+		}
+		r.runGroup = -1
+		if r.pf.hasRun {
+			r.runGroup = e.addToRunGroup(r.pf.run, uint16(i), r.pf.minLen)
 		}
 	}
 	if len(lits) > 0 {
@@ -231,9 +252,56 @@ func Compile(packs []*RulePack, opts Options) (*Engine, error) {
 		}
 		e.hashPool.New = func() any { return hmac.New(sha256.New, key) }
 	}
-	words := e.words
-	e.scratch.New = func() any { return &scratch{cand: make([]uint64, words)} }
+	words, groups := e.words, len(e.runGroups)
+	e.scratch.New = func() any {
+		return &scratch{cand: make([]uint64, words), runs: make([][]window, groups), runOK: make([]bool, groups)}
+	}
 	return e, nil
+}
+
+func (e *Engine) addToRunGroup(run byteSet, idx uint16, minLen int) int {
+	var in [256]bool
+	for b := range 256 {
+		in[b] = run[b>>6]&(1<<(b&63)) != 0
+	}
+	for i := range e.runGroups {
+		if g := &e.runGroups[i]; g.in == in {
+			g.rules = append(g.rules, idx)
+			g.minNeed = min(g.minNeed, minLen)
+			return i
+		}
+	}
+	e.runGroups = append(e.runGroups, runGroup{in: in, rules: []uint16{idx}, minNeed: minLen})
+	return len(e.runGroups) - 1
+}
+
+// findRuns appends every maximal run of g's alphabet at least g.minNeed bytes long.
+func (g *runGroup) findRuns(s string, out []window) []window {
+	start := -1
+	for i := 0; i < len(s); i++ {
+		if g.in[s[i]] {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			if i-start >= g.minNeed {
+				out = append(out, window{start, i})
+			}
+			start = -1
+		}
+	}
+	if start >= 0 && len(s)-start >= g.minNeed {
+		out = append(out, window{start, len(s)})
+	}
+	return out
+}
+
+func longestWindow(ws []window) int {
+	n := 0
+	for _, w := range ws {
+		n = max(n, w.end-w.start)
+	}
+	return n
 }
 
 func compileRule(s RuleSpec, maxPattern int) (rule, error) {
@@ -303,7 +371,9 @@ func parseScopes(names []string) (Scope, error) {
 	return s, nil
 }
 
-func setBit(b []uint64, i int) { b[i>>6] |= 1 << (uint(i) & 63) }
+func setBit(b []uint64, i int)       { b[i>>6] |= 1 << (uint(i) & 63) }
+func clearBit(b []uint64, i int)     { b[i>>6] &^= 1 << (uint(i) & 63) }
+func testBit(b []uint64, i int) bool { return b[i>>6]&(1<<(uint(i)&63)) != 0 }
 
 func cmpOr(v, def int) int {
 	if v > 0 {
@@ -333,7 +403,7 @@ func (e *Engine) Redact(s string, scope Scope, st *Stats) (string, bool) {
 		nonASCII = e.ac.scan(s, cand)
 	}
 	for w := range cand {
-		cand[w] |= e.alwaysRun[w]
+		cand[w] |= e.noLiteral[w]
 		if nonASCII {
 			cand[w] |= e.foldUnsafe[w]
 		}
@@ -342,16 +412,8 @@ func (e *Engine) Redact(s string, scope Scope, st *Stats) (string, bool) {
 		for w := range cand {
 			cand[w] = ^uint64(0)
 		}
-	} else if len(e.classRules) > 0 {
-		var present byteSet
-		for i := 0; i < len(s); i++ {
-			present.add(s[i])
-		}
-		for _, ri := range e.classRules {
-			if present.intersects(&e.rules[ri].pf.class) {
-				setBit(cand, int(ri))
-			}
-		}
+	} else {
+		e.applyRunAndClassFilters(s, sc, mask)
 	}
 
 	// Stage 2: run only the candidate rules' regexes.
@@ -368,7 +430,15 @@ func (e *Engine) Redact(s string, scope Scope, st *Stats) (string, bool) {
 			if st != nil {
 				st.RegexRuns++
 			}
-			spans = e.collect(r, uint16(i), s, spans)
+			if !e.noPrefilter && r.pf.windowable() && sc.runOK[r.runGroup] {
+				for _, w := range sc.runs[r.runGroup] {
+					if w.end-w.start >= r.pf.minLen {
+						spans = e.collect(r, uint16(i), s, max(w.start-1, 0), min(w.end+1, len(s)), spans)
+					}
+				}
+			} else {
+				spans = e.collect(r, uint16(i), s, 0, len(s), spans)
+			}
 		}
 	}
 	sc.spans = spans
@@ -407,22 +477,62 @@ func (e *Engine) Redact(s string, scope Scope, st *Stats) (string, bool) {
 	return out.String(), true
 }
 
-func (e *Engine) collect(r *rule, idx uint16, s string, spans []span) []span {
+// applyRunAndClassFilters clears candidates whose run or byte-class condition fails on s.
+func (e *Engine) applyRunAndClassFilters(s string, sc *scratch, mask []uint64) {
+	cand := sc.cand
+	clear(sc.runOK)
+	for gi := range e.runGroups {
+		g := &e.runGroups[gi]
+		live := false
+		for _, ri := range g.rules {
+			if testBit(cand, int(ri)) && testBit(mask, int(ri)) {
+				live = true
+				break
+			}
+		}
+		if !live {
+			continue
+		}
+		sc.runs[gi] = g.findRuns(s, sc.runs[gi][:0])
+		sc.runOK[gi] = true
+		longest := longestWindow(sc.runs[gi])
+		for _, ri := range g.rules {
+			if e.rules[ri].pf.minLen > longest {
+				clearBit(cand, int(ri))
+			}
+		}
+	}
+	if len(e.classRules) > 0 {
+		var present byteSet
+		for i := 0; i < len(s); i++ {
+			present.add(s[i])
+		}
+		for _, ri := range e.classRules {
+			if !present.intersects(&e.rules[ri].pf.class) {
+				clearBit(cand, int(ri))
+			}
+		}
+	}
+}
+
+// collect appends r's accepted matches within s[lo:hi], as offsets into s.
+func (e *Engine) collect(r *rule, idx uint16, s string, lo, hi int, spans []span) []span {
+	sub := s[lo:hi]
 	if r.secretGroup == 0 {
-		for _, loc := range r.re.FindAllStringIndex(s, -1) {
-			if e.accept(r, s[loc[0]:loc[1]]) {
-				spans = append(spans, span{loc[0], loc[1], idx})
+		for _, loc := range r.re.FindAllStringIndex(sub, -1) {
+			if e.accept(r, sub[loc[0]:loc[1]]) {
+				spans = append(spans, span{lo + loc[0], lo + loc[1], idx})
 			}
 		}
 		return spans
 	}
 	g := 2 * r.secretGroup
-	for _, loc := range r.re.FindAllStringSubmatchIndex(s, -1) {
+	for _, loc := range r.re.FindAllStringSubmatchIndex(sub, -1) {
 		if loc[g] < 0 || loc[g] == loc[g+1] {
 			continue
 		}
-		if e.accept(r, s[loc[g]:loc[g+1]]) {
-			spans = append(spans, span{loc[g], loc[g+1], idx})
+		if e.accept(r, sub[loc[g]:loc[g+1]]) {
+			spans = append(spans, span{lo + loc[g], lo + loc[g+1], idx})
 		}
 	}
 	return spans

@@ -21,6 +21,9 @@ const (
 	maxLiteralSet = 64
 	// maxClassBits: a byte class wider than this filters almost nothing, so it is not used.
 	maxClassBits = 24
+	// maxRunBits: a run alphabet wider than this (e.g. [^"]) is not tracked. Wide alphabets
+	// still pay off: the regex then runs on the qualifying runs instead of the whole value.
+	maxRunBits = 96
 )
 
 type filterKind uint8
@@ -34,9 +37,13 @@ const (
 // byteSet is a 256-bit set of byte values.
 type byteSet [4]uint64
 
-func (s *byteSet) add(b byte)                { s[b>>6] |= 1 << (b & 63) }
-func (s *byteSet) addRange(lo, hi int)       { for b := lo; b <= hi; b++ { s.add(byte(b)) } }
-func (s *byteSet) union(o *byteSet)          { s[0] |= o[0]; s[1] |= o[1]; s[2] |= o[2]; s[3] |= o[3] }
+func (s *byteSet) add(b byte) { s[b>>6] |= 1 << (b & 63) }
+func (s *byteSet) addRange(lo, hi int) {
+	for b := lo; b <= hi; b++ {
+		s.add(byte(b))
+	}
+}
+func (s *byteSet) union(o *byteSet)           { s[0] |= o[0]; s[1] |= o[1]; s[2] |= o[2]; s[3] |= o[3] }
 func (s *byteSet) intersects(o *byteSet) bool { return s[0]&o[0]|s[1]&o[1]|s[2]&o[2]|s[3]&o[3] != 0 }
 func (s *byteSet) count() int {
 	return bits.OnesCount64(s[0]) + bits.OnesCount64(s[1]) + bits.OnesCount64(s[2]) + bits.OnesCount64(s[3])
@@ -53,10 +60,30 @@ type prefilter struct {
 	foldUnsafe bool
 	class      byteSet
 	minLen     int // minimum match length in bytes
+	// When hasRun is set, every match is a contiguous run of at least minLen bytes drawn from
+	// run, so a value without such a run cannot match. This is the filter for rules with no
+	// useful literal, such as card numbers ([0-9 -]{13,}) or IBANs. It is ANDed with the others.
+	hasRun bool
+	run    byteSet
+	// runWide: the alphabet took all bytes >= 0x80 for a large non-ASCII range, so a run can hold
+	// arbitrary UTF-8 (including bytes that decode to U+FFFD on a substring); no windowing then.
+	// Small non-ASCII rune sets (e.g. ſ and K added by (?i)) contribute their exact bytes instead.
+	runWide bool
+	// anchored: the regex uses ^ $ \A \z, whose meaning changes if the regex runs on a substring.
+	anchored bool
 }
+
+// windowable reports whether the regex may run on each qualifying run (plus one byte of context
+// on each side, so \b sees the same neighbours) instead of on the whole value. Every match lies
+// inside one run, because every byte of a match is in the run alphabet.
+func (pf *prefilter) windowable() bool { return pf.hasRun && !pf.runWide && !pf.anchored }
 
 func buildPrefilter(re *syntax.Regexp) prefilter {
 	pf := prefilter{minLen: minLen(re)}
+	if run, wide, ok := runAlphabet(re); ok && run.count() <= maxRunBits {
+		pf.hasRun, pf.run, pf.runWide = true, run, wide
+	}
+	pf.anchored = hasTextAnchor(re)
 	if lits, unsafe, ok := requiredLiterals(re); ok {
 		pf.kind, pf.literals, pf.foldUnsafe = filterLiteral, lits, unsafe
 		return pf
@@ -248,4 +275,82 @@ func minLen(re *syntax.Regexp) int {
 		return n
 	}
 	return 0
+}
+
+// runAlphabet returns the set of every byte any match of re can contain. It fails for regexes that
+// can match arbitrary bytes (., (?s).) or use constructs it does not model.
+func runAlphabet(re *syntax.Regexp) (set byteSet, wide, ok bool) {
+	const exactRunes = 16 // non-ASCII ranges up to this many runes add their exact bytes
+	addExact := func(r rune) {
+		if r == utf8.RuneError {
+			wide = true // U+FFFD is also what a cut UTF-8 sequence decodes to
+		}
+		addRuneBytes(&set, r)
+	}
+	switch re.Op {
+	case syntax.OpLiteral:
+		for _, r := range re.Rune {
+			addExact(r)
+			if re.Flags&syntax.FoldCase != 0 {
+				for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+					addExact(f)
+				}
+			}
+		}
+	case syntax.OpCharClass:
+		for i := 0; i+1 < len(re.Rune); i += 2 {
+			lo, hi := re.Rune[i], re.Rune[i+1]
+			if lo < utf8.RuneSelf {
+				set.addRange(int(lo), int(min(hi, utf8.RuneSelf-1)))
+			}
+			if hi < utf8.RuneSelf {
+				continue
+			}
+			if lo = max(lo, utf8.RuneSelf); hi-lo < exactRunes {
+				for r := lo; r <= hi; r++ {
+					addExact(r)
+				}
+			} else {
+				set.addRange(0x80, 0xff)
+				wide = true
+			}
+		}
+	case syntax.OpEmptyMatch, syntax.OpWordBoundary, syntax.OpNoWordBoundary,
+		syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText:
+		// zero-width: contributes no bytes
+	case syntax.OpCapture, syntax.OpStar, syntax.OpPlus, syntax.OpQuest, syntax.OpRepeat,
+		syntax.OpConcat, syntax.OpAlternate:
+		for _, sub := range re.Sub {
+			c, w, sok := runAlphabet(sub)
+			if !sok {
+				return byteSet{}, false, false
+			}
+			set.union(&c)
+			wide = wide || w
+		}
+	default:
+		return byteSet{}, false, false
+	}
+	return set, wide, true
+}
+
+func addRuneBytes(set *byteSet, r rune) {
+	var buf [utf8.UTFMax]byte
+	n := utf8.EncodeRune(buf[:], r)
+	for _, b := range buf[:n] {
+		set.add(b)
+	}
+}
+
+func hasTextAnchor(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText:
+		return true
+	}
+	for _, sub := range re.Sub {
+		if hasTextAnchor(sub) {
+			return true
+		}
+	}
+	return false
 }
