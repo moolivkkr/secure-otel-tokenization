@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/moolivkkr/opentelemetry-custom/components/processor/patternredactprocessor/internal/engine"
-	"github.com/moolivkkr/opentelemetry-custom/components/processor/patternredactprocessor/rulepacks"
+	engine "github.com/moolivkkr/opentelemetry-custom/internal/patternengine"
+	"github.com/moolivkkr/opentelemetry-custom/internal/patternengine/rulepacks"
 )
 
 // Config holds no secrets (NFR-SEC-01): rule packs are patterns, and the hash key and tokenizer

@@ -124,7 +124,10 @@ func TestMetrics(t *testing.T) {
 		var attrs = map[int]func() string{
 			0: func() string { v, _ := m.Sum().DataPoints().At(0).Attributes().Get("k"); return v.Str() },
 			1: func() string { v, _ := m.Histogram().DataPoints().At(0).Attributes().Get("k"); return v.Str() },
-			2: func() string { v, _ := m.ExponentialHistogram().DataPoints().At(0).Attributes().Get("k"); return v.Str() },
+			2: func() string {
+				v, _ := m.ExponentialHistogram().DataPoints().At(0).Attributes().Get("k")
+				return v.Str()
+			},
 			3: func() string { v, _ := m.Summary().DataPoints().At(0).Attributes().Get("k"); return v.Str() },
 		}
 		assert.Equal(t, "[REDACTED:aws-access-key-id]", attrs[i](), m.Type().String())

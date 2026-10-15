@@ -1,4 +1,4 @@
-// Package engine is the one-pass multi-pattern matcher behind the patternredact processor.
+// Package patternengine is the one-pass multi-pattern matcher behind the patternredact processor.
 //
 // Go's regexp package has no lazy DFA, so a single alternation of hundreds of rules runs on the
 // slow NFA and is no faster than looping over the rules. The engine instead derives, from each
@@ -6,7 +6,7 @@
 // length). One Aho-Corasick pass over the value evaluates the literal conditions of every rule at
 // once; only rules whose condition holds run their regex. Most telemetry values contain no secret,
 // so most values never reach a regex at all.
-package engine
+package patternengine
 
 import (
 	"math/bits"

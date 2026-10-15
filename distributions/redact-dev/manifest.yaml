@@ -22,3 +22,4 @@ extensions:
 
 replaces:
   - github.com/moolivkkr/opentelemetry-custom/components/processor/patternredactprocessor => ../../components/processor/patternredactprocessor
+  - github.com/moolivkkr/opentelemetry-custom/internal/patternengine => ../../internal/patternengine

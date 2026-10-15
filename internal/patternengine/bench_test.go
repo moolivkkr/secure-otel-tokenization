@@ -1,4 +1,4 @@
-package engine
+package patternengine
 
 import (
 	"fmt"
@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moolivkkr/opentelemetry-custom/components/processor/patternredactprocessor/rulepacks"
+	"github.com/moolivkkr/opentelemetry-custom/internal/patternengine/rulepacks"
 )
 
 // rules200 is the default pack plus synthetic rules shaped like a large secret-scanning set

@@ -1,4 +1,4 @@
-package engine
+package patternengine
 
 // acMatcher is an Aho-Corasick automaton compiled to a dense DFA over a compressed alphabet.
 // Input bytes are ASCII-lowercased through the class table, so one pass finds every rule literal

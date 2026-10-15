@@ -1,4 +1,4 @@
-package engine
+package patternengine
 
 import (
 	"errors"
@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/moolivkkr/opentelemetry-custom/components/processor/patternredactprocessor/rulepacks"
+	"github.com/moolivkkr/opentelemetry-custom/internal/patternengine/rulepacks"
 )
 
 func defaultEngine(t testing.TB, opts Options) *Engine {

@@ -2,18 +2,20 @@ OCB_VERSION   := v0.163.0
 CONTRIB_VER   := v0.163.0
 BUILD         := $(CURDIR)/_build
 REDACT        := components/processor/patternredactprocessor
+ENGINE        := internal/patternengine
 
 .PHONY: test bench perf-gate build-redact-dev telemetrygen smoke-redact-dev
 
 test:
+	cd $(ENGINE) && go test -race -cover ./...
 	cd $(REDACT) && go test -race -cover ./...
 
 bench:
-	cd $(REDACT) && go test -run '^$$' -bench . -benchmem ./internal/engine
+	cd $(ENGINE) && go test -run '^$$' -bench . -benchmem .
 
 # NFR-PERF-03 latency gate (p99 <= 10us per 1 KiB value, 200 rules); run on the reference host class.
 perf-gate:
-	cd $(REDACT) && PERF_GATE=1 go test -count=1 -run TestNFRPerf03 -v ./internal/engine
+	cd $(ENGINE) && PERF_GATE=1 go test -count=1 -run TestNFRPerf03 -v .
 
 # Dev-only collector: plain OTLP on loopback -> patternredact -> debug. Never shipped (FR-DIST-04).
 build-redact-dev:

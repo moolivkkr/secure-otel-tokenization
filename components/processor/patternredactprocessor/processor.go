@@ -12,8 +12,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
-	"github.com/moolivkkr/opentelemetry-custom/components/processor/patternredactprocessor/internal/engine"
 	"github.com/moolivkkr/opentelemetry-custom/components/processor/patternredactprocessor/internal/metadata"
+	engine "github.com/moolivkkr/opentelemetry-custom/internal/patternengine"
 )
 
 type redactor struct {
