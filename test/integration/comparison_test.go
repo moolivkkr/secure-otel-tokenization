@@ -2,8 +2,12 @@ package integration
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -24,15 +28,31 @@ import (
 	"github.com/moolivkkr/opentelemetry-custom/internal/pdatawalk"
 )
 
-// The four configurations compared on identical input.
+// The configurations compared on identical input. 2-4 run exactly the same five PII rules (the
+// tokenize PII pack): upstream gets its regexes as blocked_values, patternredact gets the pack
+// with action mask, tokenize uses it as is. 5 is patternredact's 28-rule default pack
+// (credentials + PII), shown for reference only: it is not comparable with 2-4.
 const (
-	cfgNone     = "1-none"
-	cfgUpstream = "2-upstream-redaction"
-	cfgPattern  = "3-patternredact"
-	cfgTokenize = "4-tokenize"
+	cfgNone          = "1-none"
+	cfgUpstream      = "2-upstream-redaction"
+	cfgPattern       = "3-patternredact"
+	cfgTokenize      = "4-tokenize"
+	cfgPatternDefPak = "5-patternredact-28rules*"
 )
 
-var configs = []string{cfgNone, cfgUpstream, cfgPattern, cfgTokenize}
+var configs = []string{cfgNone, cfgUpstream, cfgPattern, cfgTokenize, cfgPatternDefPak}
+
+// piiMaskPack writes the PII pack with every rule switched to action mask, so patternredact
+// runs exactly the rules tokenize runs.
+func piiMaskPack(t testing.TB) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "pii-mask.yaml")
+	data := strings.ReplaceAll(string(rulepacks.PII), "action: tokenize", "action: mask")
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
 
 var keysID = component.MustNewID("keys")
 
@@ -85,6 +105,12 @@ func pipeline(t testing.TB, name string, next consumer.Logs) (processor.Logs, *k
 		cfg.Summary = "silent"
 		p, err = f.CreateLogs(ctx, processortest.NewNopSettings(f.Type()), cfg, next)
 	case cfgPattern:
+		f := patternredactprocessor.NewFactory()
+		cfg := f.CreateDefaultConfig().(*patternredactprocessor.Config)
+		cfg.IncludeDefaultPack = false
+		cfg.RulePacks = []string{piiMaskPack(t)}
+		p, err = f.CreateLogs(ctx, processortest.NewNopSettings(f.Type()), cfg, next)
+	case cfgPatternDefPak:
 		f := patternredactprocessor.NewFactory()
 		p, err = f.CreateLogs(ctx, processortest.NewNopSettings(f.Type()), f.CreateDefaultConfig(), next)
 	case cfgTokenize:
@@ -254,12 +280,46 @@ func TestCompareProcessors(t *testing.T) {
 		{"spread batch (500 records)", func() plog.Logs { return spreadBatch(g) }},
 	}
 
+	// Same patterns: upstream's blocked_values, patternredact's rules and tokenize's rules must be
+	// the identical regex list.
+	upstreamRe := piiRegexes(t)
+	maskData, err := os.ReadFile(piiMaskPack(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	maskPack, err := engine.ParseRulePack(maskData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokPack, err := engine.ParseRulePack(rulepacks.PII)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var maskRe, tokRe []string
+	for i := range maskPack.Rules {
+		maskRe = append(maskRe, maskPack.Rules[i].Regex)
+		tokRe = append(tokRe, tokPack.Rules[i].Regex)
+		if maskPack.Rules[i].Action != "mask" || tokPack.Rules[i].Action != "tokenize" ||
+			maskPack.Rules[i].Validator != tokPack.Rules[i].Validator || maskPack.Rules[i].Scope != nil && tokPack.Rules[i].Scope == nil {
+			t.Fatalf("rule %d differs beyond its action", i)
+		}
+	}
+	if strings.Join(upstreamRe, "\n") != strings.Join(maskRe, "\n") || strings.Join(maskRe, "\n") != strings.Join(tokRe, "\n") {
+		t.Fatalf("configurations 2-4 do not use the same patterns")
+	}
+
+	// Same messages: every configuration gets an identical copy of each dataset.
+	fingerprints := map[string]map[string]string{} // dataset -> config -> sha256
 	results := map[string]map[string]*result{}
 	for _, cfg := range configs {
 		results[cfg] = map[string]*result{}
 		for _, ds := range datasets {
 			in := ds.make()
 			inStrings := allStrings(in)
+			if fingerprints[ds.name] == nil {
+				fingerprints[ds.name] = map[string]string{}
+			}
+			fingerprints[ds.name][cfg] = fingerprint(inStrings)
 			copyIn := plog.NewLogs()
 			in.CopyTo(copyIn)
 			start := time.Now()
@@ -295,8 +355,24 @@ func TestCompareProcessors(t *testing.T) {
 		results[cfg]["near-miss negatives"] = fp
 	}
 
+	for ds, byCfg := range fingerprints {
+		for cfg, fp := range byCfg {
+			if fp != byCfg[cfgNone] {
+				t.Fatalf("dataset %q: %s got different input (%s vs %s)", ds, cfg, fp, byCfg[cfgNone])
+			}
+		}
+	}
+
 	// Report.
 	var sb strings.Builder
+	sb.WriteString("\nIdentical input for every configuration (sha256 of all strings, first 16 hex):\n")
+	for _, ds := range datasets {
+		fmt.Fprintf(&sb, "  %-28s %s  (%d records)\n", ds.name, fingerprints[ds.name][cfgNone][:16], ds.make().LogRecordCount())
+	}
+	sb.WriteString("Identical patterns for 2-upstream, 3-patternredact, 4-tokenize:\n")
+	for i, re := range upstreamRe {
+		fmt.Fprintf(&sb, "  %-12s %s\n", tokPack.Rules[i].Class, re)
+	}
 	fmt.Fprintf(&sb, "\n%-24s %-28s %8s %8s %10s %12s\n", "config", "dataset", "planted", "leaked", "us/record", "reversible")
 	for _, cfg := range configs {
 		names := make([]string, 0, len(datasets))
@@ -310,10 +386,11 @@ func TestCompareProcessors(t *testing.T) {
 		fp := results[cfg]["near-miss negatives"]
 		fmt.Fprintf(&sb, "%-24s %-28s %8s %8s %10s   false positives: %d of %d probes altered\n", cfg, "near-miss negatives", "", "", "", fp.fpAltered, fp.fpProbes)
 	}
+	sb.WriteString("* reference only: 28 rules (credentials + PII), not the same rules as 2-4\n")
 	t.Log(sb.String())
 
 	// Requirements on our processors; upstream and none are reported, not asserted.
-	for _, cfg := range []string{cfgPattern, cfgTokenize} {
+	for _, cfg := range []string{cfgPattern, cfgTokenize, cfgPatternDefPak} {
 		for n, r := range results[cfg] {
 			if r.leaked != 0 {
 				t.Errorf("%s / %s: %d of %d PII values leaked", cfg, n, r.leaked, r.planted)
@@ -354,4 +431,13 @@ func BenchmarkCompareProcessors(b *testing.B) {
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*src.LogRecordCount())/1000, "us/record")
 		})
 	}
+}
+
+func fingerprint(ss []string) string {
+	h := sha256.New()
+	for _, s := range ss {
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

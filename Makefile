@@ -42,8 +42,8 @@ bench-processors:
 test-integration:
 	cd test/integration && go test -race -count=1 -v -run 'Golden|Long|Dense|Property|Deterministic' .
 
-# None vs upstream redactionprocessor vs patternredact vs tokenize on identical logs:
+# None vs upstream redactionprocessor vs patternredact vs tokenize, same 5 PII rules, identical logs:
 # PII leaked, near-miss false positives, reversibility, then throughput.
 compare:
 	cd test/integration && go test -count=1 -v -run TestCompareProcessors .
-	cd test/integration && go test -run '^$$' -bench 'CompareProcessors/[234]' -benchmem -benchtime 300x -count 3 .
+	cd test/integration && go test -run '^$$' -bench 'CompareProcessors/[2345]' -benchmem -benchtime 300x -count 3 .
