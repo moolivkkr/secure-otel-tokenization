@@ -11,6 +11,7 @@ package patternengine
 import (
 	"math/bits"
 	"regexp/syntax"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -115,6 +116,14 @@ func requiredLiterals(re *syntax.Regexp) (lits []string, foldUnsafe, ok bool) {
 			l, u, sok := requiredLiterals(sub)
 			if sok && (!ok || moreSelective(l, lits)) {
 				lits, foldUnsafe, ok = l, u, true
+			}
+		}
+		// Adjacent children with small finite languages match one of their concatenations, so a
+		// run of them gives longer, rarer literals: client[_-]?secret -> client_secret,
+		// client-secret, clientsecret (instead of just "client").
+		for _, run := range exactRuns(re.Sub) {
+			if sok := len(run.set) > 0 && !slices.Contains(run.set, ""); sok && (!ok || moreSelective(run.set, lits)) {
+				lits, foldUnsafe, ok = run.set, run.unsafe, true
 			}
 		}
 		return lits, foldUnsafe, ok
@@ -353,4 +362,114 @@ func hasTextAnchor(re *syntax.Regexp) bool {
 		}
 	}
 	return false
+}
+
+type exactRun struct {
+	set    []string
+	unsafe bool
+}
+
+// exactRuns returns the cross products of maximal runs of adjacent children whose languages are
+// small finite sets (see exactSet), in the scan alphabet.
+func exactRuns(subs []*syntax.Regexp) []exactRun {
+	var runs []exactRun
+	cur := exactRun{set: []string{""}}
+	n := 0
+	flush := func() {
+		if n > 1 {
+			runs = append(runs, cur)
+		}
+		cur, n = exactRun{set: []string{""}}, 0
+	}
+	for _, sub := range subs {
+		set, unsafe, ok := exactSet(sub)
+		if ok {
+			if prod := product(cur.set, set); len(prod) <= maxLiteralSet {
+				cur.set, cur.unsafe = prod, cur.unsafe || unsafe
+				n++
+				continue
+			}
+		}
+		flush()
+		if ok {
+			cur.set, cur.unsafe, n = set, unsafe, 1
+		}
+	}
+	flush()
+	return runs
+}
+
+func product(a, b []string) []string {
+	out := make([]string, 0, len(a)*len(b))
+	for _, x := range a {
+		for _, y := range b {
+			out = append(out, x+y)
+		}
+	}
+	return dedupe(out)
+}
+
+// exactSet returns every string re can match (ASCII-lowercased) when that set is small, treating
+// zero-width assertions as matching "" (a superset, so still a sound necessary condition).
+func exactSet(re *syntax.Regexp) (set []string, foldUnsafe, ok bool) {
+	switch re.Op {
+	case syntax.OpLiteral:
+		s, u, ok := literalString(re)
+		return []string{s}, u, ok
+	case syntax.OpEmptyMatch, syntax.OpWordBoundary, syntax.OpNoWordBoundary,
+		syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText:
+		return []string{""}, false, true
+	case syntax.OpCharClass:
+		const maxRunes = 8
+		count := 0
+		for i := 0; i+1 < len(re.Rune); i += 2 {
+			if re.Rune[i+1] >= utf8.RuneSelf {
+				return nil, false, false
+			}
+			count += int(re.Rune[i+1]-re.Rune[i]) + 1
+		}
+		if count > maxRunes {
+			return nil, false, false
+		}
+		for i := 0; i+1 < len(re.Rune); i += 2 {
+			for r := re.Rune[i]; r <= re.Rune[i+1]; r++ {
+				set = append(set, string(rune(lowerASCII(byte(r)))))
+			}
+		}
+		return dedupe(set), false, true
+	case syntax.OpCapture:
+		return exactSet(re.Sub[0])
+	case syntax.OpQuest:
+		s, u, ok := exactSet(re.Sub[0])
+		if !ok {
+			return nil, false, false
+		}
+		return dedupe(append([]string{""}, s...)), u, true
+	case syntax.OpAlternate:
+		for _, sub := range re.Sub {
+			s, u, ok := exactSet(sub)
+			if !ok {
+				return nil, false, false
+			}
+			set, foldUnsafe = append(set, s...), foldUnsafe || u
+		}
+		if set = dedupe(set); len(set) > maxLiteralSet {
+			return nil, false, false
+		}
+		return set, foldUnsafe, true
+	case syntax.OpConcat:
+		set = []string{""}
+		for _, sub := range re.Sub {
+			s, u, ok := exactSet(sub)
+			if !ok {
+				return nil, false, false
+			}
+			if set = product(set, s); len(set) > maxLiteralSet {
+				return nil, false, false
+			}
+			foldUnsafe = foldUnsafe || u
+		}
+		return set, foldUnsafe, true
+	}
+	return nil, false, false
 }

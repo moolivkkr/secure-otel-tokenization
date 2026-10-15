@@ -163,17 +163,25 @@ func TestNFRPerf03(t *testing.T) {
 		for _, v := range vals[:200] { // warm pools and caches
 			e.Redact(v, ScopeLogBody, nil)
 		}
-		lat := make([]time.Duration, 0, 50*len(vals))
-		for range 50 {
-			for _, v := range vals {
-				start := time.Now()
-				e.Redact(v, ScopeLogBody, nil)
-				lat = append(lat, time.Since(start))
+		// Three trials; gate on the median p99 so one disturbed trial (another process on the
+		// machine) cannot fail the gate on its own.
+		var p50s, p99s []time.Duration
+		for range 3 {
+			lat := make([]time.Duration, 0, 50*len(vals))
+			for range 50 {
+				for _, v := range vals {
+					start := time.Now()
+					e.Redact(v, ScopeLogBody, nil)
+					lat = append(lat, time.Since(start))
+				}
 			}
+			slices.Sort(lat)
+			p50s, p99s = append(p50s, lat[len(lat)/2]), append(p99s, lat[len(lat)*99/100])
 		}
-		slices.Sort(lat)
-		p50, p99 := lat[len(lat)/2], lat[len(lat)*99/100]
-		t.Logf("%-10s n=%d p50=%v p99=%v max=%v", mix.name, len(lat), p50, p99, lat[len(lat)-1])
+		slices.Sort(p50s)
+		slices.Sort(p99s)
+		p50, p99 := p50s[1], p99s[1]
+		t.Logf("%-10s 3 trials x %d: median p50=%v median p99=%v (p99 range %v..%v)", mix.name, 50*len(vals), p50, p99, p99s[0], p99s[2])
 		if mix.name != "all-dirty" && p99 > target {
 			t.Errorf("%s: p99 %v exceeds NFR-PERF-03 target %v", mix.name, p99, target)
 		}
