@@ -1,0 +1,134 @@
+package tokenizeprocessor // import "github.com/moolivkkr/opentelemetry-custom/components/processor/tokenizeprocessor"
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.opentelemetry.io/collector/processor"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	"go.uber.org/zap"
+
+	"github.com/moolivkkr/opentelemetry-custom/components/processor/tokenizeprocessor/internal/metadata"
+	engine "github.com/moolivkkr/opentelemetry-custom/internal/patternengine"
+	"github.com/moolivkkr/opentelemetry-custom/internal/pdatawalk"
+	"github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto"
+)
+
+type tokenizer struct {
+	cfg       *Config
+	logger    *zap.Logger
+	telemetry *metadata.TelemetryBuilder
+
+	// Set in start: the key provider is an extension, only reachable through the host.
+	eng        *engine.Engine
+	sealer     *tokencrypto.Sealer
+	ruleClass  []int                      // rule index -> index into classAttrs
+	classAttrs []metric.MeasurementOption // class attribute sets
+}
+
+func newTokenizer(set processor.Settings, cfg *Config) (*tokenizer, error) {
+	tb, err := metadata.NewTelemetryBuilder(set.TelemetrySettings)
+	if err != nil {
+		return nil, err
+	}
+	return &tokenizer{cfg: cfg, logger: set.Logger, telemetry: tb}, nil
+}
+
+func (t *tokenizer) start(ctx context.Context, host component.Host) error {
+	ext, ok := host.GetExtensions()[t.cfg.KeyProvider]
+	if !ok {
+		return fmt.Errorf("key_provider %s: extension not found (is it listed under service.extensions?)", t.cfg.KeyProvider)
+	}
+	kp, ok := ext.(tokencrypto.KeyProvider)
+	if !ok {
+		return fmt.Errorf("key_provider %s is not a token key provider", t.cfg.KeyProvider)
+	}
+	packs, classes, err := t.cfg.loadPacks()
+	if err != nil {
+		return err
+	}
+	// Fail at startup, not by masking at runtime, when a class has no keys.
+	for _, c := range classes {
+		if _, err := kp.ClassKeys(ctx, c); err != nil {
+			return fmt.Errorf("class %s: %w", c, err)
+		}
+	}
+	t.sealer = tokencrypto.NewSealer(kp, t.cfg.Producer, t.cfg.RotationInterval)
+	t.eng, err = engine.Compile(packs, engine.Options{
+		Tokenizer:     t.sealer,
+		Protect:       tokencrypto.TokenRegexp, // never re-tokenize an existing token
+		MaxRules:      t.cfg.MaxRules,
+		MaxPatternLen: t.cfg.MaxPatternLength,
+	})
+	if err != nil {
+		return err
+	}
+	idx := map[string]int{}
+	for _, c := range t.eng.RuleClasses() {
+		i, ok := idx[c]
+		if !ok {
+			i = len(t.classAttrs)
+			idx[c] = i
+			t.classAttrs = append(t.classAttrs, metric.WithAttributeSet(attribute.NewSet(attribute.String("class", c))))
+		}
+		t.ruleClass = append(t.ruleClass, i)
+	}
+	t.sealer.Start()
+	return nil
+}
+
+func (t *tokenizer) shutdown(ctx context.Context) error {
+	if t.sealer != nil {
+		if err := t.sealer.Close(ctx); err != nil {
+			t.logger.Error("data keys not registered at shutdown", zap.Error(err))
+		}
+	}
+	t.telemetry.Shutdown()
+	return nil
+}
+
+// run walks one batch with its own Stats and records metrics: counts and classes only.
+func (t *tokenizer) run(ctx context.Context, walk func(pdatawalk.Walker)) {
+	start := time.Now()
+	st := t.eng.NewStats()
+	walk(pdatawalk.Walker{
+		ResourceAttributes: t.cfg.ResourceAttributes,
+		Fn:                 func(s string, scope engine.Scope) (string, bool) { return t.eng.Redact(s, scope, st) },
+	})
+	tb := t.telemetry
+	tb.ProcessorTokenizeDuration.Record(ctx, float64(time.Since(start))/float64(time.Millisecond))
+	tb.ProcessorTokenizeBytesScanned.Add(ctx, int64(st.BytesScanned))
+	if st.TokenizeErrors > 0 {
+		tb.ProcessorTokenizeFailures.Add(ctx, int64(st.TokenizeErrors))
+	}
+	perClass := make([]int64, len(t.classAttrs))
+	for i, n := range st.Matches {
+		perClass[t.ruleClass[i]] += int64(n)
+	}
+	for c, n := range perClass {
+		if n > 0 {
+			tb.ProcessorTokenizeTokens.Add(ctx, n, t.classAttrs[c])
+		}
+	}
+}
+
+func (t *tokenizer) processLogs(ctx context.Context, ld plog.Logs) (plog.Logs, error) {
+	t.run(ctx, func(w pdatawalk.Walker) { w.Logs(ld) })
+	return ld, nil
+}
+
+func (t *tokenizer) processTraces(ctx context.Context, td ptrace.Traces) (ptrace.Traces, error) {
+	t.run(ctx, func(w pdatawalk.Walker) { w.Traces(td) })
+	return td, nil
+}
+
+func (t *tokenizer) processMetrics(ctx context.Context, md pmetric.Metrics) (pmetric.Metrics, error) {
+	t.run(ctx, func(w pdatawalk.Walker) { w.Metrics(md) })
+	return md, nil
+}

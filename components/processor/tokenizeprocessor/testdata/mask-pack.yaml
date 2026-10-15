@@ -1,0 +1,5 @@
+name: masky
+version: "1"
+rules:
+  - id: thing
+    regex: 'secret-[0-9]+'

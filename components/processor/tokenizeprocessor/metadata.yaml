@@ -1,0 +1,53 @@
+display_name: Tokenize Processor
+type: tokenize
+
+description: |
+  Replaces PII with two-way tokens at the agent (FR-TOKEN): matches every rule of a rule pack in
+  one pass, encrypts each match under a per-machine data key wrapped to the class reveal key, and
+  adds a deterministic index for pivoting. Only the detokenization service can reveal.
+
+status:
+  class: processor
+  stability:
+    development: [logs, traces, metrics]
+  distributions: []
+
+tests:
+  config:
+  # Start needs a key provider extension; covered by processor_test.go.
+  skip_lifecycle: true
+
+telemetry:
+  metrics:
+    processor_tokenize_bytes_scanned:
+      enabled: true
+      description: Bytes of string values scanned.
+      unit: By
+      sum:
+        value_type: int
+        monotonic: true
+      stability: development
+    processor_tokenize_duration:
+      enabled: true
+      description: Time spent tokenizing one batch.
+      unit: ms
+      histogram:
+        value_type: double
+        bucket_boundaries: [0.01, 0.05, 0.1, 0.5, 1, 5, 10, 50, 100, 500]
+      stability: development
+    processor_tokenize_failures:
+      enabled: true
+      description: Values masked instead of tokenized because tokenization failed (fail closed).
+      unit: "{value}"
+      sum:
+        value_type: int
+        monotonic: true
+      stability: development
+    processor_tokenize_tokens:
+      enabled: true
+      description: Tokens issued, per data class (attribute class). Values are never recorded.
+      unit: "{token}"
+      sum:
+        value_type: int
+        monotonic: true
+      stability: development

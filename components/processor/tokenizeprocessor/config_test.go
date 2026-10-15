@@ -1,0 +1,59 @@
+package tokenizeprocessor
+
+import (
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/confmap"
+	"go.opentelemetry.io/collector/confmap/confmaptest"
+
+	"github.com/moolivkkr/opentelemetry-custom/components/processor/tokenizeprocessor/internal/metadata"
+)
+
+func TestLoadConfig(t *testing.T) {
+	cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config.yaml"))
+	require.NoError(t, err)
+	def := createDefaultConfig().(*Config)
+	cases := []struct {
+		name    string
+		check   func(t *testing.T, c *Config)
+		wantErr string
+	}{
+		{name: "", check: func(t *testing.T, c *Config) {
+			assert.Equal(t, component.MustNewID("devtokenkeys"), c.KeyProvider)
+			assert.Equal(t, 4*time.Hour, c.RotationInterval)
+			assert.Equal(t, def.Producer, c.Producer)
+		}},
+		{name: "custom", check: func(t *testing.T, c *Config) {
+			assert.Equal(t, component.MustNewIDWithName("devtokenkeys", "a"), c.KeyProvider)
+			assert.Equal(t, 30*time.Minute, c.RotationInterval)
+			assert.False(t, c.IncludePIIPack)
+			assert.Equal(t, "host-1", c.Producer)
+			_, classes, err := c.loadPacks()
+			require.NoError(t, err)
+			assert.Equal(t, []string{"employee"}, classes)
+		}},
+		{name: "nokey", wantErr: "key_provider is required"},
+		{name: "fastrotate", wantErr: "rotation_interval"},
+		{name: "maskrule", wantErr: "only action: tokenize"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := createDefaultConfig()
+			sub, err := cm.Sub(component.NewIDWithName(metadata.Type, c.name).String())
+			require.NoError(t, err)
+			require.NoError(t, sub.Unmarshal(cfg))
+			err = confmap.Validate(cfg)
+			if c.wantErr != "" {
+				assert.ErrorContains(t, err, c.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			c.check(t, cfg.(*Config))
+		})
+	}
+}

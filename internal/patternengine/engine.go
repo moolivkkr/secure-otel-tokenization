@@ -154,6 +154,15 @@ func (e *Engine) RuleIDs() []string {
 	return ids
 }
 
+// RuleClasses returns each rule's data class in index order.
+func (e *Engine) RuleClasses() []string {
+	cs := make([]string, len(e.rules))
+	for i := range e.rules {
+		cs[i] = e.rules[i].class
+	}
+	return cs
+}
+
 // Compile validates and compiles rule packs into an Engine.
 func Compile(packs []*RulePack, opts Options) (*Engine, error) {
 	maxRules := cmpOr(opts.MaxRules, defaultMaxRules)
