@@ -1,0 +1,46 @@
+# Plain OTLP on loopback only: no TLS, no auth. For local testing of patternredact.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+      http:
+        endpoint: 127.0.0.1:4318
+
+processors:
+  patternredact:
+    include_default_pack: true
+  batch:
+
+exporters:
+  debug:
+    verbosity: detailed
+
+extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      level: detailed
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [patternredact, batch]
+      exporters: [debug]
+    traces:
+      receivers: [otlp]
+      processors: [patternredact, batch]
+      exporters: [debug]
+    metrics:
+      receivers: [otlp]
+      processors: [patternredact, batch]
+      exporters: [debug]

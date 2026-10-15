@@ -1,0 +1,24 @@
+# Development-only distribution for exercising patternredact on localhost without authentication.
+# Includes the debug exporter, so it must never ship (FR-DIST-04).
+dist:
+  module: github.com/moolivkkr/opentelemetry-custom/distributions/redact-dev
+  name: otelcol-redact-dev
+  description: Dev collector - plain OTLP in, patternredact, debug out. Not for production.
+  version: 0.0.0-dev
+  output_path: ../../_build/redact-dev  # resolved from this directory: run the builder here
+
+receivers:
+  - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.163.0
+
+processors:
+  - gomod: github.com/moolivkkr/opentelemetry-custom/components/processor/patternredactprocessor v0.0.0
+  - gomod: go.opentelemetry.io/collector/processor/batchprocessor v0.163.0
+
+exporters:
+  - gomod: go.opentelemetry.io/collector/exporter/debugexporter v0.163.0
+
+extensions:
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/healthcheckextension v0.163.0
+
+replaces:
+  - github.com/moolivkkr/opentelemetry-custom/components/processor/patternredactprocessor => ../../components/processor/patternredactprocessor
