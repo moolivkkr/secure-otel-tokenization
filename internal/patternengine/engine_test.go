@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"regexp"
 	"regexp/syntax"
 	"slices"
 	"strings"
@@ -226,11 +227,11 @@ func TestHashAction(t *testing.T) {
 
 type fakeTokenizer struct{ fail bool }
 
-func (f fakeTokenizer) Tokenize(id, v string) (string, error) {
+func (f fakeTokenizer) Tokenize(id, class, v string) (string, error) {
 	if f.fail {
 		return "", errors.New("kms down")
 	}
-	return "tok_" + strings.ToUpper(v[:1]), nil
+	return "tok_" + class + "_" + strings.ToUpper(v[:1]), nil
 }
 
 func TestTokenizeAction(t *testing.T) {
@@ -242,7 +243,7 @@ func TestTokenizeAction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := e.Redact("ssn 123-45-6789", ScopeLogBody, nil); got != "ssn tok_1" {
+	if got, _ := e.Redact("ssn 123-45-6789", ScopeLogBody, nil); got != "ssn tok_ssn_1" {
 		t.Errorf("got %q", got)
 	}
 	e, _ = Compile(packOf(rule), Options{Tokenizer: fakeTokenizer{fail: true}})
@@ -437,5 +438,39 @@ func TestPrefilterSound200(t *testing.T) {
 		if got != want {
 			t.Fatalf("value %d: prefilter changed output\n in   %q\n got  %q\n want %q", i, v, got, want)
 		}
+	}
+}
+
+func TestProtectedSpans(t *testing.T) {
+	protect := regexp.MustCompile(`tok:[a-z]+:[A-Za-z0-9_-]+`)
+	e, err := Compile(packOf(
+		RuleSpec{ID: "card", Regex: `\b[0-9]{16}\b`, Class: "card", Action: "tokenize"},
+		RuleSpec{ID: "digits", Regex: `[0-9]{4,}`}, // same span as card: earlier rule wins the tie
+	), Options{Protect: protect, Tokenizer: fakeTokenizer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := "keep tok:card:AAAA1234567890123456 but mask 98765 and tokenize 4111111111111111"
+	want := "keep tok:card:AAAA1234567890123456 but mask [REDACTED:digits] and tokenize tok_card_4"
+	if got, _ := e.Redact(in, ScopeLogBody, nil); got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	if _, err := Compile(packOf(RuleSpec{ID: "x", Regex: "a", Class: "Bad Class"}), Options{}); err == nil {
+		t.Error("invalid class accepted")
+	}
+}
+
+func TestPIIPackCompiles(t *testing.T) {
+	p, err := ParseRulePack(rulepacks.PII)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := Compile([]*RulePack{p}, Options{Tokenizer: fakeTokenizer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := e.Redact("card 4111 1111 1111 1111 mail bob@example.com", ScopeLogBody, nil)
+	if got != "card tok_card_4 mail tok_email_B" {
+		t.Errorf("got %q", got)
 	}
 }

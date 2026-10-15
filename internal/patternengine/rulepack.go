@@ -26,6 +26,7 @@ type RuleSpec struct {
 	Action      string   `yaml:"action"`      // mask (default) | hash | tokenize
 	Replacement string   `yaml:"replacement"` // mask text; default "[REDACTED:<id>]"
 	Scope       []string `yaml:"scope"`       // default: all scopes
+	Class       string   `yaml:"class"`       // data class for tokenize keys; default: the id
 }
 
 // AllowSpec exempts matched text from redaction: an exact Literal, or a Regex that must match the

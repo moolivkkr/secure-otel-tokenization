@@ -42,9 +42,10 @@ const (
 	ActionTokenize
 )
 
-// Tokenizer replaces a matched value with a reversible token (FR-TOKEN, phase 5).
+// Tokenizer replaces a matched value with a reversible token (FR-TOKEN). class is the rule's
+// data class (RuleSpec.Class, defaulting to the rule id); it selects the keys.
 type Tokenizer interface {
-	Tokenize(ruleID, value string) (string, error)
+	Tokenize(ruleID, class, value string) (string, error)
 }
 
 // Options are runtime inputs that must not come from a rule pack file.
@@ -57,6 +58,9 @@ type Options struct {
 	// MaxRules and MaxPatternLen bound what a rule pack can make the agent compile. Zero = default.
 	MaxRules      int
 	MaxPatternLen int
+	// Protect, when set, marks spans no rule may touch: matches overlapping a Protect match are
+	// dropped. Used to leave existing tokens alone, so a value is never tokenized or masked twice.
+	Protect *regexp.Regexp
 }
 
 const (
@@ -71,6 +75,7 @@ type rule struct {
 	validate    validator
 	action      Action
 	replacement string
+	class       string
 	scopes      Scope
 	pf          prefilter
 	runGroup    int // index into Engine.runGroups, -1 if none
@@ -97,6 +102,9 @@ type Engine struct {
 	hashPool  sync.Pool
 	tokenizer Tokenizer
 	scratch   sync.Pool
+
+	protect     *regexp.Regexp
+	protectLits []string // necessary literals of protect; nil = always evaluate
 
 	noPrefilter bool // tests only: run every in-scope rule, to prove the prefilter changes nothing
 }
@@ -150,6 +158,14 @@ func Compile(packs []*RulePack, opts Options) (*Engine, error) {
 	maxPattern := cmpOr(opts.MaxPatternLen, defaultMaxPatternLen)
 
 	e := &Engine{allowLiteral: map[string]struct{}{}, tokenizer: opts.Tokenizer, scopeMask: map[Scope][]uint64{}}
+	if opts.Protect != nil {
+		e.protect = opts.Protect
+		if ast, err := syntax.Parse(opts.Protect.String(), syntax.Perl); err == nil {
+			if lits, unsafe, ok := requiredLiterals(ast); ok && !unsafe {
+				e.protectLits = lits
+			}
+		}
+	}
 	seen := map[string]bool{}
 	var errs []error
 	var specs []RuleSpec
@@ -360,7 +376,13 @@ func longestWindow(ws []window) int {
 }
 
 func compileRule(s RuleSpec, maxPattern int) (rule, error) {
-	r := rule{id: s.ID}
+	r := rule{id: s.ID, class: s.Class}
+	if r.class == "" {
+		r.class = s.ID
+	}
+	if !validClass(r.class) {
+		return r, fmt.Errorf("class %q: use 1-32 of [a-z0-9_-]", r.class)
+	}
 	if s.ID == "" {
 		return r, errors.New("missing id")
 	}
@@ -498,6 +520,9 @@ func (e *Engine) Redact(s string, scope Scope, st *Stats) (string, bool) {
 				spans = e.collect(r, uint16(i), s, 0, len(s), spans)
 			}
 		}
+	}
+	if len(spans) > 0 && e.protect != nil {
+		spans = e.dropProtected(s, spans)
 	}
 	sc.spans = spans
 	if len(spans) == 0 {
@@ -637,7 +662,7 @@ func (e *Engine) replace(r *rule, m string) string {
 		e.hashPool.Put(h)
 		return "[HMAC:" + r.id + ":" + hex.EncodeToString(sum[:16]) + "]"
 	case ActionTokenize:
-		tok, err := e.tokenizer.Tokenize(r.id, m)
+		tok, err := e.tokenizer.Tokenize(r.id, r.class, m)
 		if err != nil {
 			// Fail closed: never let the raw value through because tokenization failed.
 			return "[REDACTED:" + r.id + "]"
@@ -645,4 +670,41 @@ func (e *Engine) replace(r *rule, m string) string {
 		return tok
 	}
 	return r.replacement
+}
+
+func validClass(c string) bool {
+	if len(c) == 0 || len(c) > 32 {
+		return false
+	}
+	for i := 0; i < len(c); i++ {
+		if b := c[i]; !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// dropProtected removes spans that overlap a protected span (e.g. an existing token).
+func (e *Engine) dropProtected(s string, spans []span) []span {
+	if e.protectLits != nil && !containsAnyFold(s, e.protectLits) {
+		return spans
+	}
+	prot := e.protect.FindAllStringIndex(s, -1)
+	if len(prot) == 0 {
+		return spans
+	}
+	out := spans[:0]
+	for _, sp := range spans {
+		overlaps := false
+		for _, p := range prot {
+			if sp.start < p[1] && p[0] < sp.end {
+				overlaps = true
+				break
+			}
+		}
+		if !overlaps {
+			out = append(out, sp)
+		}
+	}
+	return out
 }
