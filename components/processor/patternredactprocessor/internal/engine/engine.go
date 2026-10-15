@@ -84,6 +84,9 @@ type Engine struct {
 	noLiteral  []uint64 // rules not gated by the literal scan
 	classRules []uint16
 	runGroups  []runGroup
+	// groupMask[b] has bit g set when byte b is in run group g's alphabet (groups 0..63), so one
+	// pass over the value tracks the runs of up to 64 alphabets at once.
+	groupMask  [256]uint64
 	foldUnsafe []uint64
 	ac         *acMatcher
 	minLenAny  int
@@ -252,6 +255,13 @@ func Compile(packs []*RulePack, opts Options) (*Engine, error) {
 		}
 		e.hashPool.New = func() any { return hmac.New(sha256.New, key) }
 	}
+	for gi := range min(len(e.runGroups), 64) {
+		for b := range 256 {
+			if e.runGroups[gi].in[b] {
+				e.groupMask[b] |= 1 << gi
+			}
+		}
+	}
 	words, groups := e.words, len(e.runGroups)
 	e.scratch.New = func() any {
 		return &scratch{cand: make([]uint64, words), runs: make([][]window, groups), runOK: make([]bool, groups)}
@@ -294,6 +304,51 @@ func (g *runGroup) findRuns(s string, out []window) []window {
 		out = append(out, window{start, len(s)})
 	}
 	return out
+}
+
+// findRunsMulti is findRuns for every group in live at once. Per byte it does one table load and
+// one compare; only bytes where some group's run starts or ends take the slow path.
+func (e *Engine) findRunsMulti(s string, live uint64, runs [][]window) {
+	var start [64]int32
+	var prev uint64
+	for i := 0; i < len(s); i++ {
+		cur := e.groupMask[s[i]] & live
+		if cur == prev {
+			continue
+		}
+		for began := cur &^ prev; began != 0; began &= began - 1 {
+			start[bits.TrailingZeros64(began)] = int32(i)
+		}
+		for ended := prev &^ cur; ended != 0; ended &= ended - 1 {
+			g := bits.TrailingZeros64(ended)
+			if i-int(start[g]) >= e.runGroups[g].minNeed {
+				runs[g] = append(runs[g], window{int(start[g]), i})
+			}
+		}
+		prev = cur
+	}
+	for ; prev != 0; prev &= prev - 1 {
+		g := bits.TrailingZeros64(prev)
+		if len(s)-int(start[g]) >= e.runGroups[g].minNeed {
+			runs[g] = append(runs[g], window{int(start[g]), len(s)})
+		}
+	}
+}
+
+// containsAnyFold reports whether w contains one of lits (ASCII-lowercased) ignoring ASCII case.
+func containsAnyFold(w string, lits []string) bool {
+	for _, l := range lits {
+		for i := 0; i+len(l) <= len(w); i++ {
+			j := 0
+			for j < len(l) && lowerASCII(w[i+j]) == l[j] {
+				j++
+			}
+			if j == len(l) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func longestWindow(ws []window) int {
@@ -431,8 +486,11 @@ func (e *Engine) Redact(s string, scope Scope, st *Stats) (string, bool) {
 				st.RegexRuns++
 			}
 			if !e.noPrefilter && r.pf.windowable() && sc.runOK[r.runGroup] {
+				// A match lies in one window and contains one of the rule's literals, so a window
+				// without a literal cannot match (fold-unsafe rules on non-ASCII values excepted).
+				litCheck := r.pf.kind == filterLiteral && !(r.pf.foldUnsafe && nonASCII)
 				for _, w := range sc.runs[r.runGroup] {
-					if w.end-w.start >= r.pf.minLen {
+					if w.end-w.start >= r.pf.minLen && (!litCheck || containsAnyFold(s[w.start:w.end], r.pf.literals)) {
 						spans = e.collect(r, uint16(i), s, max(w.start-1, 0), min(w.end+1, len(s)), spans)
 					}
 				}
@@ -481,20 +539,35 @@ func (e *Engine) Redact(s string, scope Scope, st *Stats) (string, bool) {
 func (e *Engine) applyRunAndClassFilters(s string, sc *scratch, mask []uint64) {
 	cand := sc.cand
 	clear(sc.runOK)
+	var live uint64 // groups 0..63 that need runs, found together in one pass
 	for gi := range e.runGroups {
 		g := &e.runGroups[gi]
-		live := false
+		isLive := false
 		for _, ri := range g.rules {
 			if testBit(cand, int(ri)) && testBit(mask, int(ri)) {
-				live = true
+				isLive = true
 				break
 			}
 		}
-		if !live {
+		if !isLive {
 			continue
 		}
-		sc.runs[gi] = g.findRuns(s, sc.runs[gi][:0])
+		sc.runs[gi] = sc.runs[gi][:0]
 		sc.runOK[gi] = true
+		if gi < 64 {
+			live |= 1 << gi
+		} else {
+			sc.runs[gi] = g.findRuns(s, sc.runs[gi])
+		}
+	}
+	if live != 0 {
+		e.findRunsMulti(s, live, sc.runs)
+	}
+	for gi := range e.runGroups {
+		if !sc.runOK[gi] {
+			continue
+		}
+		g := &e.runGroups[gi]
 		longest := longestWindow(sc.runs[gi])
 		for _, ri := range g.rules {
 			if e.rules[ri].pf.minLen > longest {

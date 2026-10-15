@@ -7,8 +7,9 @@ package engine
 type acMatcher struct {
 	classOf [256]uint8
 	nclass  int
-	// delta[state*nclass+class] is the next state; it is stored as ^state (negative) when that
-	// state emits at least one rule, so the hot loop tests for output with a sign check.
+	// delta[base(state)+class] is base(next), where base(state) = state*nclass, premultiplied so
+	// the per-byte dependency chain is load+add+load. It is stored as ^base (negative) when the
+	// next state emits at least one rule, so the hot loop tests for output with a sign check.
 	delta []int32
 	out   [][]uint16 // rule indexes emitted by each state, including its fail chain
 }
@@ -91,9 +92,11 @@ func newACMatcher(literals []string, ruleOf []uint16) *acMatcher {
 		}
 	}
 	for i, nx := range m.delta {
+		base := nx * int32(m.nclass)
 		if len(m.out[nx]) > 0 {
-			m.delta[i] = ^nx
+			base = ^base
 		}
+		m.delta[i] = base
 	}
 	return m
 }
@@ -120,16 +123,16 @@ func mergeRules(a, b []uint16) []uint16 {
 
 // scan marks in cand every rule whose literal occurs in s and reports whether s has a non-ASCII byte.
 func (m *acMatcher) scan(s string, cand []uint64) (nonASCII bool) {
-	var st int32
+	var st int32 // premultiplied state base
 	var or byte
 	delta, nclass := m.delta, int32(m.nclass)
 	for i := 0; i < len(s); i++ {
 		b := s[i]
 		or |= b
-		st = delta[st*nclass+int32(m.classOf[b])]
+		st = delta[st+int32(m.classOf[b])]
 		if st < 0 {
 			st = ^st
-			for _, r := range m.out[st] {
+			for _, r := range m.out[st/nclass] {
 				cand[r>>6] |= 1 << (r & 63)
 			}
 		}
