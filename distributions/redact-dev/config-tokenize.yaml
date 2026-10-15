@@ -1,0 +1,50 @@
+# Logs: tokenize PII (two-way), then mask secrets. Traces/metrics: mask secrets only.
+# Plain OTLP on loopback, no TLS/auth; static dev keys from DEV_AGENT_KEYSET. Dev only.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+
+processors:
+  tokenize:
+    key_provider: devtokenkeys
+    rotation_interval: 4h
+  patternredact:
+  batch:
+
+exporters:
+  debug:
+    verbosity: detailed
+
+extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  devtokenkeys:
+    agent_keyset: ${env:DEV_AGENT_KEYSET}
+    registry_endpoint: http://127.0.0.1:8480/v1/deks
+
+service:
+  extensions: [health_check, devtokenkeys]
+  telemetry:
+    metrics:
+      level: detailed
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [tokenize, patternredact, batch]
+      exporters: [debug]
+    traces:
+      receivers: [otlp]
+      processors: [patternredact, batch]
+      exporters: [debug]
+    metrics:
+      receivers: [otlp]
+      processors: [patternredact, batch]
+      exporters: [debug]

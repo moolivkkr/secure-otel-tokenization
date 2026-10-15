@@ -4,7 +4,7 @@ BUILD         := $(CURDIR)/_build
 REDACT        := components/processor/patternredactprocessor
 ENGINE        := internal/patternengine
 
-.PHONY: test bench perf-gate build-redact-dev telemetrygen smoke-redact-dev
+.PHONY: test bench perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
 
 test:
 	cd $(ENGINE) && go test -race -cover ./...
@@ -27,3 +27,9 @@ telemetrygen:
 
 smoke-redact-dev: build-redact-dev telemetrygen
 	scripts/smoke-redact-dev.sh
+
+detokenizer:
+	cd services/detokenizer && go build -o $(BUILD)/detokenizer .
+
+smoke-tokenize-dev: build-redact-dev telemetrygen detokenizer
+	scripts/smoke-tokenize-dev.sh
