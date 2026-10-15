@@ -1,0 +1,10 @@
+patternredact:
+patternredact/custom:
+  include_default_pack: false
+  resource_attributes: false
+  rule_packs: [testdata/extra-pack.yaml]
+  max_rules: 50
+patternredact/norules:
+  include_default_pack: false
+patternredact/badpack:
+  rule_packs: [testdata/bad-pack.yaml]

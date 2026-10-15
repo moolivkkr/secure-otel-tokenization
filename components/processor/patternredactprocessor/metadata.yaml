@@ -1,0 +1,42 @@
+display_name: Pattern Redaction Processor
+type: patternredact
+
+description: |
+  Masks, hashes or tokenizes secrets and PII in attribute values, log bodies, span names and
+  span events, matching every rule of a rule pack in one pass.
+
+status:
+  class: processor
+  stability:
+    development: [logs, traces, metrics]
+  distributions: []
+
+tests:
+  config:
+
+telemetry:
+  metrics:
+    processor_patternredact_bytes_scanned:
+      enabled: true
+      description: Bytes of string values scanned.
+      unit: By
+      sum:
+        value_type: int
+        monotonic: true
+      stability: development
+    processor_patternredact_duration:
+      enabled: true
+      description: Time spent redacting one batch.
+      unit: ms
+      histogram:
+        value_type: double
+        bucket_boundaries: [0.01, 0.05, 0.1, 0.5, 1, 5, 10, 50, 100, 500]
+      stability: development
+    processor_patternredact_matches:
+      enabled: true
+      description: Values redacted, per rule (attribute rule_id). Matched values are never recorded.
+      unit: "{match}"
+      sum:
+        value_type: int
+        monotonic: true
+      stability: development

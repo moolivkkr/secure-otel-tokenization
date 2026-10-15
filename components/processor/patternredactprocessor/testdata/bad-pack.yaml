@@ -1,0 +1,5 @@
+name: bad
+version: "1"
+rules:
+  - id: broken
+    regex: '(unclosed'
