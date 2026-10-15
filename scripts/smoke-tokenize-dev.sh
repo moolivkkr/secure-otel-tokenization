@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end two-way tokenization on localhost with static dev keys (no Athenz/Vault yet):
-# keygen -> detokenizer -> collector (tokenize + patternredact on logs) -> telemetrygen logs with
+# keygen -> detokenizer -> collector (one tokenize pass on logs) -> telemetrygen logs with
 # PII and a secret -> assert PII left only as tokens, secret masked, analysts can reveal, others
 # cannot, audit log holds no cleartext.
 set -euo pipefail
@@ -51,7 +51,7 @@ absent() { ! grep -qF -- "$1" "$2"; }
 for v in "$card" "$email" "$ssn" "$aws_key"; do
   check "cleartext absent from exported logs: ${v:0:8}..." absent "$v" "$out"
 done
-check "secret masked by patternredact" grep -qF "[REDACTED:aws-access-key-id]" "$out"
+check "secret masked by tokenize (credentials pack, same pass)" grep -qF "[REDACTED:aws-access-key-id]" "$out"
 
 tokens=$(grep -oE 'tok:[a-z0-9_-]+:v[0-9]+:[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]+~' "$out" | sort -u)
 card_toks=$(grep '^tok:card:' <<<"$tokens" || true)
@@ -85,5 +85,6 @@ check "registry holds only wrapped keys (no cleartext)" absent "$card" "$keys/re
 
 metrics=$(curl -fs http://127.0.0.1:8888/metrics)
 check "tokens-per-class metric exported" grep -q 'otelcol_processor_tokenize_tokens{.*class="card"' <<<"$metrics"
+check "masked-per-rule metric exported" grep -q 'otelcol_processor_tokenize_masked{.*rule_id="aws-access-key-id"' <<<"$metrics"
 grep -E 'processor_tokenize_tokens\{' <<<"$metrics" | sed 's/^/  /'
 exit $fail

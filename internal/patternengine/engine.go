@@ -159,6 +159,15 @@ func (e *Engine) RuleIDs() []string {
 	return ids
 }
 
+// RuleActions returns each rule's action in index order.
+func (e *Engine) RuleActions() []Action {
+	as := make([]Action, len(e.rules))
+	for i := range e.rules {
+		as[i] = e.rules[i].action
+	}
+	return as
+}
+
 // RuleClasses returns each rule's data class in index order.
 func (e *Engine) RuleClasses() []string {
 	cs := make([]string, len(e.rules))

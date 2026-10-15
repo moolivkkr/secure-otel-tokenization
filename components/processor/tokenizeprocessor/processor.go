@@ -26,8 +26,9 @@ type tokenizer struct {
 	// Set in start: the key provider is an extension, only reachable through the host.
 	eng        *engine.Engine
 	sealer     *tokencrypto.Sealer
-	ruleClass  []int                      // rule index -> index into classAttrs
+	ruleClass  []int                      // rule index -> index into classAttrs; -1 for mask rules
 	classAttrs []metric.MeasurementOption // class attribute sets
+	ruleAttrs  []metric.MeasurementOption // rule index -> rule_id attribute set (mask rules)
 }
 
 func newTokenizer(set processor.Settings, cfg *Config) (*tokenizer, error) {
@@ -68,7 +69,13 @@ func (t *tokenizer) start(ctx context.Context, host component.Host) error {
 		return err
 	}
 	idx := map[string]int{}
-	for _, c := range t.eng.RuleClasses() {
+	actions, ids := t.eng.RuleActions(), t.eng.RuleIDs()
+	for r, c := range t.eng.RuleClasses() {
+		t.ruleAttrs = append(t.ruleAttrs, metric.WithAttributeSet(attribute.NewSet(attribute.String("rule_id", ids[r]))))
+		if actions[r] != engine.ActionTokenize {
+			t.ruleClass = append(t.ruleClass, -1)
+			continue
+		}
 		i, ok := idx[c]
 		if !ok {
 			i = len(t.classAttrs)
@@ -107,7 +114,13 @@ func (t *tokenizer) run(ctx context.Context, walk func(pdatawalk.Walker)) {
 	}
 	perClass := make([]int64, len(t.classAttrs))
 	for i, n := range st.Matches {
-		perClass[t.ruleClass[i]] += int64(n)
+		switch {
+		case n == 0:
+		case t.ruleClass[i] >= 0:
+			perClass[t.ruleClass[i]] += int64(n)
+		default:
+			tb.ProcessorTokenizeMasked.Add(ctx, int64(n), t.ruleAttrs[i])
+		}
 	}
 	for c, n := range perClass {
 		if n > 0 {

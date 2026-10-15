@@ -30,6 +30,14 @@ Values masked instead of tokenized because tokenization failed (fail closed).
 | ---- | ----------- | ---------- | --------- | --------- |
 | {value} | Sum | Int | true | Development |
 
+### otelcol_processor_tokenize_masked
+
+Values masked by mask rules, per rule (attribute rule_id). Values are never recorded.
+
+| Unit | Metric Type | Value Type | Monotonic | Stability |
+| ---- | ----------- | ---------- | --------- | --------- |
+| {value} | Sum | Int | true | Development |
+
 ### otelcol_processor_tokenize_tokens
 
 Tokens issued, per data class (attribute class). Values are never recorded.

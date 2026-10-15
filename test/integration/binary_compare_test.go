@@ -273,7 +273,7 @@ func startCollector(t *testing.T, bin, cfg string, sinkPort int, reg *dekRegistr
 		procYAML = fmt.Sprintf("patternredact:\n        include_default_pack: false\n        rule_packs: ['%s']", piiMaskPack(t))
 	case cfgTokenize:
 		procs = "tokenize"
-		procYAML = "tokenize:\n        key_provider: devtokenkeys"
+		procYAML = "tokenize:\n        key_provider: devtokenkeys\n        include_credentials_pack: false"
 		exts += ", devtokenkeys"
 		extYAML = fmt.Sprintf("devtokenkeys:\n        agent_keyset: '%s'\n        registry_endpoint: '%s'", reg.agentKey, reg.url)
 	}

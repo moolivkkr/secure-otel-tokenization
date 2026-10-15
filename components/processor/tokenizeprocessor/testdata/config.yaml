@@ -14,3 +14,13 @@ tokenize/fastrotate:
 tokenize/maskrule:
   key_provider: devtokenkeys
   rule_packs: [testdata/mask-pack.yaml]
+tokenize/hashrule:
+  key_provider: devtokenkeys
+  rule_packs: [testdata/hash-pack.yaml]
+tokenize/nocreds:
+  key_provider: devtokenkeys
+  include_credentials_pack: false
+tokenize/norules:
+  key_provider: devtokenkeys
+  include_pii_pack: false
+  include_credentials_pack: false

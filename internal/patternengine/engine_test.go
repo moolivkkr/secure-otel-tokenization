@@ -37,11 +37,11 @@ func TestRequiredLiterals(t *testing.T) {
 		foldUnsafe bool
 	}{
 		{`AKIA[0-9A-Z]{16}`, []string{"akia"}, false},
-		{`\bgh[pousr]_[A-Za-z0-9]{36}`, []string{"gh"}, false},
+		{`\bgh[pousr]_[A-Za-z0-9]{36}`, []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_"}, false},
 		{`(?i)password\s*=`, []string{"password"}, true},
 		{`(?i)token=`, []string{"token="}, true},
 		{`(?i)bearer`, []string{"bearer"}, false},
-		{`(?:AKIA|ASIA)[A-Z]{16}`, []string{"kia", "sia"}, false},
+		{`(?:AKIA|ASIA)[A-Z]{16}`, []string{"akia", "asia"}, false},
 		{`foo|bar`, []string{"foo", "bar"}, false},
 		{`foo|[0-9]+`, nil, false},
 		{`x?abc`, []string{"abc"}, false},
@@ -50,6 +50,9 @@ func TestRequiredLiterals(t *testing.T) {
 		{`[0-9]{3}-[0-9]{2}`, []string{"-"}, false},
 		{`[0-9]{16}`, nil, false},
 		{`(?i)straße`, nil, false}, // folded non-ASCII literal cannot be matched byte-wise
+		{`(?i)client[_-]?secret\s*=`, []string{"client_secret", "client-secret", "clientsecret"}, true},
+		{`api[_-]?key`, []string{"api_key", "api-key", "apikey"}, false},
+		{`\bAKIA[0-9]`, []string{"akia"}, false}, // [0-9] is above the 8-rune expansion limit
 	}
 	for _, c := range cases {
 		ast, err := syntax.Parse(c.re, syntax.Perl)
@@ -491,5 +494,36 @@ func TestCardNextToDigits(t *testing.T) {
 		if got, _ := e.Redact(in, ScopeLogBody, nil); got != want {
 			t.Errorf("Redact(%q)\n got  %q\n want %q", in, got, want)
 		}
+	}
+}
+
+// The credentials pack must stay identical to the credential rules of the default pack.
+func TestCredentialsPackMatchesDefault(t *testing.T) {
+	def, err := ParseRulePack(rulepacks.Default)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred, err := ParseRulePack(rulepacks.Credentials)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]RuleSpec{}
+	for _, r := range def.Rules {
+		byID[r.ID] = r
+	}
+	for _, r := range cred.Rules {
+		d, ok := byID[r.ID]
+		if !ok || d.Regex != r.Regex || d.Validator != r.Validator {
+			t.Errorf("credentials rule %s differs from default.yaml", r.ID)
+		}
+		if r.Action != "" && r.Action != "mask" {
+			t.Errorf("credentials rule %s must mask, has action %q", r.ID, r.Action)
+		}
+	}
+	if len(cred.Rules) != 23 || len(cred.Allow) != len(def.Allow) {
+		t.Errorf("credentials pack: %d rules, %d allow entries", len(cred.Rules), len(cred.Allow))
+	}
+	if _, err := Compile([]*RulePack{cred}, Options{}); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -26,6 +26,8 @@ func TestLoadConfig(t *testing.T) {
 		{name: "", check: func(t *testing.T, c *Config) {
 			assert.Equal(t, component.MustNewID("devtokenkeys"), c.KeyProvider)
 			assert.Equal(t, 4*time.Hour, c.RotationInterval)
+			assert.True(t, c.IncludePIIPack)
+			assert.True(t, c.IncludeCredentialsPack)
 			assert.Equal(t, def.Producer, c.Producer)
 		}},
 		{name: "custom", check: func(t *testing.T, c *Config) {
@@ -39,7 +41,20 @@ func TestLoadConfig(t *testing.T) {
 		}},
 		{name: "nokey", wantErr: "key_provider is required"},
 		{name: "fastrotate", wantErr: "rotation_interval"},
-		{name: "maskrule", wantErr: "only action: tokenize"},
+		{name: "maskrule", check: func(t *testing.T, c *Config) {
+			packs, classes, err := c.loadPacks()
+			require.NoError(t, err)
+			assert.Len(t, packs, 3, "pii + credentials + custom")
+			assert.Equal(t, []string{"card", "ssn", "email", "iban", "phone"}, classes, "mask rules need no keys")
+		}},
+		{name: "hashrule", wantErr: `action "hash" not supported`},
+		{name: "nocreds", check: func(t *testing.T, c *Config) {
+			assert.False(t, c.IncludeCredentialsPack)
+			packs, _, err := c.loadPacks()
+			require.NoError(t, err)
+			assert.Len(t, packs, 1)
+		}},
+		{name: "norules", wantErr: "no rules"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

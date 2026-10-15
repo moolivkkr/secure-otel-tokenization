@@ -144,6 +144,7 @@ func tokenize(b *testing.B) stage {
 	return func(next consumer.Logs) processor.Logs {
 		cfg := f.CreateDefaultConfig().(*tokenizeprocessor.Config)
 		cfg.KeyProvider = keysID
+		cfg.IncludeCredentialsPack = false // PII rules only, as in the original comparison
 		p, err := f.CreateLogs(context.Background(), processortest.NewNopSettings(f.Type()), cfg, next)
 		if err != nil {
 			b.Fatal(err)

@@ -119,6 +119,7 @@ func pipeline(t testing.TB, name string, next consumer.Logs) (processor.Logs, *k
 		f := tokenizeprocessor.NewFactory()
 		cfg := f.CreateDefaultConfig().(*tokenizeprocessor.Config)
 		cfg.KeyProvider = keysID
+		cfg.IncludeCredentialsPack = false // same five PII rules as 2 and 3
 		p, err = f.CreateLogs(ctx, processortest.NewNopSettings(f.Type()), cfg, next)
 	}
 	if err != nil {

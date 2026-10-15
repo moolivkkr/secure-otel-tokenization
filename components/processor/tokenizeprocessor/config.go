@@ -17,10 +17,16 @@ type Config struct {
 	// KeyProvider names the extension that supplies class keys and registers data keys
 	// (devtokenkeys for now; the Vault + Athenz source later).
 	KeyProvider component.ID `mapstructure:"key_provider"`
-	// RulePacks are YAML rule pack files; every rule must use action: tokenize.
+	// RulePacks are YAML rule pack files. Each rule's action decides what happens to a match:
+	// tokenize (two-way, revealable by authorized analysts) or mask (one-way, never revealable).
 	RulePacks []string `mapstructure:"rule_packs"`
-	// IncludePIIPack adds the embedded PII pack (card, ssn, email, iban, phone). Default true.
+	// IncludePIIPack adds the embedded PII pack (card, ssn, email, iban, phone; tokenize).
+	// Default true.
 	IncludePIIPack bool `mapstructure:"include_pii_pack"`
+	// IncludeCredentialsPack adds the embedded credentials pack (cloud/SaaS keys, tokens,
+	// passwords, private keys, credentials in URLs; mask). Default true, so secrets in logs are
+	// masked in the same pass even when only PII tokenization was intended.
+	IncludeCredentialsPack bool `mapstructure:"include_credentials_pack"`
 	// ResourceAttributes also scans resource attribute values. Default true.
 	ResourceAttributes bool `mapstructure:"resource_attributes"`
 	// RotationInterval is the data key lifetime; a new key is also created on every restart.
@@ -38,8 +44,8 @@ func (c *Config) Validate() error {
 	if c.KeyProvider.Type().String() == "" {
 		return errors.New("key_provider is required")
 	}
-	if !c.IncludePIIPack && len(c.RulePacks) == 0 {
-		return errors.New("no rules: set rule_packs or include_pii_pack")
+	if !c.IncludePIIPack && !c.IncludeCredentialsPack && len(c.RulePacks) == 0 {
+		return errors.New("no rules: set rule_packs, include_pii_pack or include_credentials_pack")
 	}
 	if c.RotationInterval < minRotation {
 		return fmt.Errorf("rotation_interval must be at least %v", minRotation)
@@ -48,13 +54,21 @@ func (c *Config) Validate() error {
 	return err
 }
 
-// loadPacks returns the packs and the data classes they tokenize.
+// loadPacks returns the packs and the data classes their tokenize rules use (mask rules need no
+// keys).
 func (c *Config) loadPacks() ([]*engine.RulePack, []string, error) {
 	var packs []*engine.RulePack
-	if c.IncludePIIPack {
-		p, err := engine.ParseRulePack(rulepacks.PII)
+	for _, b := range []struct {
+		on   bool
+		name string
+		data []byte
+	}{{c.IncludePIIPack, "pii", rulepacks.PII}, {c.IncludeCredentialsPack, "credentials", rulepacks.Credentials}} {
+		if !b.on {
+			continue
+		}
+		p, err := engine.ParseRulePack(b.data)
 		if err != nil {
-			return nil, nil, fmt.Errorf("pii rule pack: %w", err)
+			return nil, nil, fmt.Errorf("%s rule pack: %w", b.name, err)
 		}
 		packs = append(packs, p)
 	}
@@ -73,8 +87,14 @@ func (c *Config) loadPacks() ([]*engine.RulePack, []string, error) {
 	var classes []string
 	for _, p := range packs {
 		for _, r := range p.Rules {
-			if r.Action != "tokenize" {
-				return nil, nil, fmt.Errorf("rule pack %s, rule %q: tokenize accepts only action: tokenize (use patternredact for %q)", p.Name, r.ID, r.Action)
+			switch r.Action {
+			case "tokenize":
+			case "", "mask":
+				continue // masked: no keys needed
+			default:
+				// hash would need a shared key from KMS; until then it is per-process and
+				// misleading, so it stays a patternredact-only action.
+				return nil, nil, fmt.Errorf("rule pack %s, rule %q: action %q not supported here (use tokenize or mask)", p.Name, r.ID, r.Action)
 			}
 			class := r.Class
 			if class == "" {

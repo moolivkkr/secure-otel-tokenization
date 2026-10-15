@@ -4,7 +4,7 @@ BUILD         := $(CURDIR)/_build
 REDACT        := components/processor/patternredactprocessor
 ENGINE        := internal/patternengine
 
-.PHONY: test bench bench-processors test-integration compare compare-binary perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
+.PHONY: test bench bench-processors test-integration compare compare-binary compare-onepass perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
 
 test:
 	cd $(ENGINE) && go test -race -cover ./...
@@ -51,3 +51,8 @@ compare:
 # Same comparison through the real collector binary: OTLP/gRPC in -> processors -> otlp_grpc out.
 compare-binary: build-redact-dev
 	cd test/integration && COLLECTOR_BIN=$(BUILD)/redact-dev/otelcol-redact-dev go test -count=1 -v -run TestBinaryCompare .
+
+# One tokenize pass (PII tokenize + credentials mask) vs tokenize -> patternredact, same rules and messages.
+compare-onepass:
+	cd test/integration && go test -count=1 -v -run TestOnePassVsChain .
+	cd test/integration && go test -run '^$$' -bench OnePassVsChain -benchtime 300x -count 3 .

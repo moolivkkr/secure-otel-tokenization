@@ -1,0 +1,6 @@
+name: hashy
+version: "1"
+rules:
+  - id: thing
+    regex: 'secret-[0-9]+'
+    action: hash

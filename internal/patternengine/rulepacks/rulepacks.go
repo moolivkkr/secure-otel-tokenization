@@ -8,6 +8,12 @@ import _ "embed"
 //go:embed default.yaml
 var Default []byte
 
+// Credentials is the secrets/credentials pack (YAML, every rule masks) used by the tokenize
+// processor next to PII.
+//
+//go:embed credentials.yaml
+var Credentials []byte
+
 // PII is the tokenization rule pack (YAML) used by the tokenize processor.
 //
 //go:embed pii.yaml

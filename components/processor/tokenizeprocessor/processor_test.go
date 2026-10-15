@@ -170,3 +170,64 @@ func TestStartFailures(t *testing.T) {
 		assert.ErrorContains(t, p.Start(context.Background(), h), want)
 	}
 }
+
+// One pass, two actions: PII is tokenized (revealable), secrets are masked (never revealable).
+func TestMaskAndTokenizeInOnePass(t *testing.T) {
+	ke := newKeyExt(t, allClasses...)
+	tt := componenttest.NewTelemetry()
+	t.Cleanup(func() { require.NoError(t, tt.Shutdown(context.Background())) })
+	sink := new(consumertest.LogsSink)
+	p, err := NewFactory().CreateLogs(context.Background(), metadatatest.NewSettings(tt), cfgWith(keysID), sink)
+	require.NoError(t, err)
+	require.NoError(t, p.Start(context.Background(), host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: ke}}))
+
+	const (
+		aws    = "AKIAABCDEFGHIJKLMNOP"
+		gh     = "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		bearer = "abcdefghijklmnopqrstuv0123"
+	)
+	ld := plog.NewLogs()
+	lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.Body().SetStr("refund 4111 1111 1111 1111 to bob@example.com using key " + aws +
+		" and Authorization: Bearer " + bearer + " db=postgres://app:s3cr3tpw@db/x")
+	lr.Attributes().PutStr("deploy.token", gh)
+	require.NoError(t, p.ConsumeLogs(context.Background(), ld))
+	require.NoError(t, p.Shutdown(context.Background()))
+
+	out := sink.AllLogs()[0].ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+	body := out.Body().Str()
+	for _, raw := range []string{"4111 1111 1111 1111", "bob@example.com", aws, bearer, "s3cr3tpw"} {
+		assert.NotContains(t, body, raw)
+	}
+	assert.Contains(t, body, "[REDACTED:aws-access-key-id]")
+	assert.Contains(t, body, "Bearer [REDACTED:authorization-bearer]")
+	assert.Contains(t, body, "postgres://app:[REDACTED:url-credentials]@db/x")
+	toks := tokencrypto.TokenRegexp.FindAllString(body, -1)
+	require.Len(t, toks, 2, "only PII becomes tokens")
+	assert.Equal(t, "4111 1111 1111 1111", ke.reveal(t, toks[0]))
+	assert.Equal(t, "bob@example.com", ke.reveal(t, toks[1]))
+	tok, _ := out.Attributes().Get("deploy.token")
+	assert.Equal(t, "[REDACTED:github-token]", tok.Str())
+
+	ruleDP := func(id string) metricdata.DataPoint[int64] {
+		return metricdata.DataPoint[int64]{Value: 1, Attributes: attribute.NewSet(attribute.String("rule_id", id))}
+	}
+	metadatatest.AssertEqualProcessorTokenizeMasked(t, tt, []metricdata.DataPoint[int64]{
+		ruleDP("aws-access-key-id"), ruleDP("github-token"), ruleDP("authorization-bearer"), ruleDP("url-credentials"),
+	}, metricdatatest.IgnoreTimestamp())
+}
+
+func TestCredentialsPackOff(t *testing.T) {
+	ke := newKeyExt(t, allClasses...)
+	sink := new(consumertest.LogsSink)
+	cfg := cfgWith(keysID)
+	cfg.IncludeCredentialsPack = false
+	p, err := NewFactory().CreateLogs(context.Background(), metadatatest.NewSettings(componenttest.NewTelemetry()), cfg, sink)
+	require.NoError(t, err)
+	require.NoError(t, p.Start(context.Background(), host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: ke}}))
+	ld := plog.NewLogs()
+	ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("key AKIAABCDEFGHIJKLMNOP")
+	require.NoError(t, p.ConsumeLogs(context.Background(), ld))
+	require.NoError(t, p.Shutdown(context.Background()))
+	assert.Equal(t, "key AKIAABCDEFGHIJKLMNOP", sink.AllLogs()[0].ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Str())
+}

@@ -2,7 +2,8 @@ display_name: Tokenize Processor
 type: tokenize
 
 description: |
-  Logs only. Replaces PII with two-way tokens at the agent (FR-TOKEN): matches every rule of a rule pack in
+  Logs only. Masks secrets and replaces PII with two-way tokens at the agent (FR-REDACT, FR-TOKEN),
+  each rule's action deciding which: matches every rule of a rule pack in
   one pass, encrypts each match under a per-machine data key wrapped to the class reveal key, and
   adds a deterministic index for pivoting. Only the detokenization service can reveal.
 
@@ -38,6 +39,14 @@ telemetry:
     processor_tokenize_failures:
       enabled: true
       description: Values masked instead of tokenized because tokenization failed (fail closed).
+      unit: "{value}"
+      sum:
+        value_type: int
+        monotonic: true
+      stability: development
+    processor_tokenize_masked:
+      enabled: true
+      description: Values masked by mask rules, per rule (attribute rule_id). Values are never recorded.
       unit: "{value}"
       sum:
         value_type: int
