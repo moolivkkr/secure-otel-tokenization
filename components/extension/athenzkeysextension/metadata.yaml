@@ -1,0 +1,19 @@
+display_name: Athenz Token Keys Extension
+type: athenzkeys
+
+description: |
+  Key provider for the tokenize processor using the agent's Athenz workload identity: fetches the
+  tenant's per-class reveal public key and index key from the detokenizer and registers wrapped
+  data keys, over mTLS with a certificate-bound ZTS access token. The workload certificate is read
+  from files written by the identity agent (reloaded on change). Nothing secret is written to disk.
+
+status:
+  class: extension
+  stability:
+    development: [extension]
+  distributions: []
+
+tests:
+  config:
+  # Start needs a certificate, ZTS and a detokenizer; covered by extension_test.go.
+  skip_lifecycle: true

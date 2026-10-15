@@ -5,6 +5,7 @@ import (
 	"crypto/ecdh"
 	"crypto/hpke"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,6 +50,13 @@ type WrappedDEK struct {
 type KeyProvider interface {
 	ClassKeys(ctx context.Context, class string) (*ClassKeys, error)
 	RegisterDEK(ctx context.Context, w WrappedDEK) error
+}
+
+// ProducerSource is implemented by key providers that know the agent's verified identity. Its
+// value labels every registered DEK, and the detokenizer checks it against the caller, so it must
+// be exactly what the caller authenticates as (Athenz: "<principal>/<instance-id>").
+type ProducerSource interface {
+	Producer() string
 }
 
 // --- Static dev keysets -------------------------------------------------------------------
@@ -167,4 +175,28 @@ func LoadServiceKeys(path string) (*Opener, error) {
 		o.AddKey(k.Class, k.Version, priv)
 	}
 	return o, nil
+}
+
+// ParseClassKeys builds ClassKeys from their wire form (base64 public key and index key), as
+// served by the detokenizer's GET /v1/keys/{class}.
+func ParseClassKeys(class string, version int, kemID uint16, revealPublicB64, indexKeyB64 string) (*ClassKeys, error) {
+	kem, err := hpke.NewKEM(kemID)
+	if err != nil {
+		return nil, fmt.Errorf("class %s: %w", class, err)
+	}
+	pubBytes, err := base64.StdEncoding.DecodeString(revealPublicB64)
+	if err != nil {
+		return nil, fmt.Errorf("class %s public key: %w", class, err)
+	}
+	pub, err := kem.NewPublicKey(pubBytes)
+	if err != nil {
+		return nil, fmt.Errorf("class %s public key: %w", class, err)
+	}
+	var idx []byte
+	if indexKeyB64 != "" {
+		if idx, err = base64.StdEncoding.DecodeString(indexKeyB64); err != nil || len(idx) < 32 {
+			return nil, fmt.Errorf("class %s: index key must be at least 32 bytes", class)
+		}
+	}
+	return &ClassKeys{Class: class, Version: version, RevealPublic: pub, IndexKey: idx}, nil
 }

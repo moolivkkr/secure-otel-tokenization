@@ -58,7 +58,11 @@ func (t *tokenizer) start(ctx context.Context, host component.Host) error {
 			return fmt.Errorf("class %s: %w", c, err)
 		}
 	}
-	t.sealer = tokencrypto.NewSealer(kp, t.cfg.Producer, t.cfg.RotationInterval)
+	producer := t.cfg.Producer
+	if ps, ok := kp.(tokencrypto.ProducerSource); ok {
+		producer = ps.Producer() // the verified identity wins over the configured label
+	}
+	t.sealer = tokencrypto.NewSealer(kp, producer, t.cfg.RotationInterval)
 	t.eng, err = engine.Compile(packs, engine.Options{
 		Tokenizer:     t.sealer,
 		Protect:       tokencrypto.TokenRegexp, // never re-tokenize an existing token
