@@ -474,3 +474,22 @@ func TestPIIPackCompiles(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+// A valid card next to other digits must still be found: either the grouping-aware card regex
+// keeps the neighbour out, or the validator-rejection retry finds the card inside the rejected
+// candidate.
+func TestCardNextToDigits(t *testing.T) {
+	e := defaultEngine(t, Options{})
+	cases := map[string]string{
+		"qty 42 4111 1111 1111 1111 ok":    "qty 42 [REDACTED:payment-card] ok",
+		"year 2024 4111 1111 1111 1111":    "year 2024 [REDACTED:payment-card]",
+		"ids 1234-4111-1111-1111-1111":     "ids 1234-[REDACTED:payment-card]",
+		"7 3782 822463 10005 amex":         "7 [REDACTED:payment-card] amex",
+		"x4111111111111111 glued, no card": "x4111111111111111 glued, no card",
+	}
+	for in, want := range cases {
+		if got, _ := e.Redact(in, ScopeLogBody, nil); got != want {
+			t.Errorf("Redact(%q)\n got  %q\n want %q", in, got, want)
+		}
+	}
+}
