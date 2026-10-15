@@ -1,0 +1,18 @@
+display_name: Dev Token Keys Extension
+type: devtokenkeys
+
+description: |
+  DEV ONLY. Supplies tokenize keys from a static keyset file and registers data keys with a
+  loopback detokenizer. Stands in for the Vault + Athenz key source until the identity platform
+  exists. Static key files violate NFR-SEC-01; never include this in a production manifest.
+
+status:
+  class: extension
+  stability:
+    development: [extension]
+  distributions: []
+
+tests:
+  config:
+  # Lifecycle needs a generated keyset; covered by TestLifecycleAndRegistration (no key files committed).
+  skip_lifecycle: true
