@@ -7,8 +7,6 @@ import (
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/pdata/plog"
-	"go.opentelemetry.io/collector/pdata/pmetric"
-	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/processor"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -121,14 +119,4 @@ func (t *tokenizer) run(ctx context.Context, walk func(pdatawalk.Walker)) {
 func (t *tokenizer) processLogs(ctx context.Context, ld plog.Logs) (plog.Logs, error) {
 	t.run(ctx, func(w pdatawalk.Walker) { w.Logs(ld) })
 	return ld, nil
-}
-
-func (t *tokenizer) processTraces(ctx context.Context, td ptrace.Traces) (ptrace.Traces, error) {
-	t.run(ctx, func(w pdatawalk.Walker) { w.Traces(td) })
-	return td, nil
-}
-
-func (t *tokenizer) processMetrics(ctx context.Context, md pmetric.Metrics) (pmetric.Metrics, error) {
-	t.run(ctx, func(w pdatawalk.Walker) { w.Metrics(md) })
-	return md, nil
 }

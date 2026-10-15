@@ -2,14 +2,14 @@ display_name: Tokenize Processor
 type: tokenize
 
 description: |
-  Replaces PII with two-way tokens at the agent (FR-TOKEN): matches every rule of a rule pack in
+  Logs only. Replaces PII with two-way tokens at the agent (FR-TOKEN): matches every rule of a rule pack in
   one pass, encrypts each match under a per-machine data key wrapped to the class reveal key, and
   adds a deterministic index for pivoting. Only the detokenization service can reveal.
 
 status:
   class: processor
   stability:
-    development: [logs, traces, metrics]
+    development: [logs]
   distributions: []
 
 tests:

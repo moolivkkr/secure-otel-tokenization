@@ -22,9 +22,9 @@ func NewFactory() processor.Factory {
 	return processor.NewFactory(
 		metadata.Type,
 		createDefaultConfig,
+		// Logs only, by requirement: placing tokenize in a traces or metrics pipeline is a
+		// configuration error the collector reports at startup.
 		processor.WithLogs(createLogs, metadata.LogsStability),
-		processor.WithTraces(createTraces, metadata.TracesStability),
-		processor.WithMetrics(createMetrics, metadata.MetricsStability),
 	)
 }
 
@@ -39,23 +39,5 @@ func createLogs(ctx context.Context, set processor.Settings, cfg component.Confi
 		return nil, err
 	}
 	return processorhelper.NewLogs(ctx, set, cfg, next, t.processLogs,
-		processorhelper.WithCapabilities(processorCapabilities), processorhelper.WithStart(t.start), processorhelper.WithShutdown(t.shutdown))
-}
-
-func createTraces(ctx context.Context, set processor.Settings, cfg component.Config, next consumer.Traces) (processor.Traces, error) {
-	t, err := newTokenizer(set, cfg.(*Config))
-	if err != nil {
-		return nil, err
-	}
-	return processorhelper.NewTraces(ctx, set, cfg, next, t.processTraces,
-		processorhelper.WithCapabilities(processorCapabilities), processorhelper.WithStart(t.start), processorhelper.WithShutdown(t.shutdown))
-}
-
-func createMetrics(ctx context.Context, set processor.Settings, cfg component.Config, next consumer.Metrics) (processor.Metrics, error) {
-	t, err := newTokenizer(set, cfg.(*Config))
-	if err != nil {
-		return nil, err
-	}
-	return processorhelper.NewMetrics(ctx, set, cfg, next, t.processMetrics,
 		processorhelper.WithCapabilities(processorCapabilities), processorhelper.WithStart(t.start), processorhelper.WithShutdown(t.shutdown))
 }

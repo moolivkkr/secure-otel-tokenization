@@ -14,8 +14,6 @@ import (
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/plog"
-	"go.opentelemetry.io/collector/pdata/pmetric"
-	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
@@ -131,45 +129,40 @@ func TestLogsRoundTrip(t *testing.T) {
 	}, metricdatatest.IgnoreTimestamp())
 }
 
-func TestTracesAndMetrics(t *testing.T) {
+func TestLogsOnly(t *testing.T) {
+	f := NewFactory()
+	_, err := f.CreateTraces(context.Background(), metadatatest.NewSettings(componenttest.NewTelemetry()), cfgWith(keysID), new(consumertest.TracesSink))
+	assert.Error(t, err, "tokenize must not accept traces")
+	_, err = f.CreateMetrics(context.Background(), metadatatest.NewSettings(componenttest.NewTelemetry()), cfgWith(keysID), new(consumertest.MetricsSink))
+	assert.Error(t, err, "tokenize must not accept metrics")
+}
+
+func TestStructuredBodyAndIBAN(t *testing.T) {
 	ke := newKeyExt(t, allClasses...)
-	h := host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: ke}}
-	set := metadatatest.NewSettings(componenttest.NewTelemetry())
-
-	ts := new(consumertest.TracesSink)
-	tp, err := NewFactory().CreateTraces(context.Background(), set, cfgWith(keysID), ts)
+	sink := new(consumertest.LogsSink)
+	p, err := NewFactory().CreateLogs(context.Background(), metadatatest.NewSettings(componenttest.NewTelemetry()), cfgWith(keysID), sink)
 	require.NoError(t, err)
-	require.NoError(t, tp.Start(context.Background(), h))
-	td := ptrace.NewTraces()
-	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
-	sp.SetName("lookup bob@example.com")
-	sp.Events().AppendEmpty().Attributes().PutStr("iban", "GB82 WEST 1234 5698 7654 32")
-	require.NoError(t, tp.ConsumeTraces(context.Background(), td))
-	require.NoError(t, tp.Shutdown(context.Background()))
-	got := ts.AllTraces()[0].ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
-	assert.True(t, strings.HasPrefix(got.Name(), "lookup tok:email:v1:"), got.Name())
-	iban, _ := got.Events().At(0).Attributes().Get("iban")
+	require.NoError(t, p.Start(context.Background(), host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: ke}}))
+	ld := plog.NewLogs()
+	body := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetEmptyMap()
+	body.PutStr("iban", "GB82 WEST 1234 5698 7654 32")
+	body.PutEmptySlice("callers").AppendEmpty().SetStr("+14155550123")
+	require.NoError(t, p.ConsumeLogs(context.Background(), ld))
+	require.NoError(t, p.Shutdown(context.Background()))
+	out := sink.AllLogs()[0].ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Map()
+	iban, _ := out.Get("iban")
+	assert.True(t, strings.HasPrefix(iban.Str(), "tok:iban:v1:"))
 	assert.Equal(t, "GB82 WEST 1234 5698 7654 32", ke.reveal(t, iban.Str()))
-
-	ms := new(consumertest.MetricsSink)
-	mp, err := NewFactory().CreateMetrics(context.Background(), set, cfgWith(keysID), ms)
-	require.NoError(t, err)
-	require.NoError(t, mp.Start(context.Background(), h))
-	md := pmetric.NewMetrics()
-	md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty().
-		SetEmptySum().DataPoints().AppendEmpty().Attributes().PutStr("caller", "+14155550123")
-	require.NoError(t, mp.ConsumeMetrics(context.Background(), md))
-	require.NoError(t, mp.Shutdown(context.Background()))
-	v, _ := ms.AllMetrics()[0].ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Sum().DataPoints().At(0).Attributes().Get("caller")
-	assert.Equal(t, "+14155550123", ke.reveal(t, v.Str()))
+	callers, _ := out.Get("callers")
+	assert.Equal(t, "+14155550123", ke.reveal(t, callers.Slice().At(0).Str()))
 }
 
 func TestStartFailures(t *testing.T) {
 	set := metadatatest.NewSettings(componenttest.NewTelemetry())
 	cases := map[string]component.Host{
-		"extension not found":          componenttest.NewNopHost(),
-		"is not a token key provider":  host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: componenttest.NewNopHost().GetExtensions()[keysID]}},
-		"class ssn":                    host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: newKeyExt(t, "card", "email", "iban", "phone")}},
+		"extension not found":         componenttest.NewNopHost(),
+		"is not a token key provider": host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: componenttest.NewNopHost().GetExtensions()[keysID]}},
+		"class ssn":                   host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: newKeyExt(t, "card", "email", "iban", "phone")}},
 	}
 	for want, h := range cases {
 		p, err := NewFactory().CreateLogs(context.Background(), set, cfgWith(keysID), new(consumertest.LogsSink))
