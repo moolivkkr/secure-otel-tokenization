@@ -8,12 +8,6 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// Authorizer decides whether principal may perform action on a data class. Dev: a static
-// policy file. Later: Athenz policy (role cyber-analyst, action reveal, resource pii.<class>).
-type Authorizer interface {
-	Allowed(principal, action, class string) bool
-}
-
 // Policy is the dev authorizer: groups of principals and grants to groups.
 type Policy struct {
 	Groups map[string][]string `yaml:"groups"`
@@ -44,7 +38,10 @@ func LoadPolicy(path string) (*Policy, error) {
 	return &p, nil
 }
 
-func (p *Policy) Allowed(principal, action, class string) bool {
+// Allowed implements Authorizer for dev mode: the dev principal must be in a group granted the
+// action on the class.
+func (p *Policy) Allowed(c *Caller, action, class string) bool {
+	principal := c.Principal
 	if principal == "" {
 		return false
 	}

@@ -13,7 +13,9 @@ import (
 // (only its SHA-256), so the audit log is not a second copy of the PII.
 type AuditRecord struct {
 	Time        time.Time `json:"time"`
+	Tenant      string    `json:"tenant,omitempty"`
 	Principal   string    `json:"principal"`
+	AuthMethod  string    `json:"auth_method,omitempty"`
 	CaseID      string    `json:"case_id,omitempty"`
 	Class       string    `json:"class,omitempty"`
 	KeyVersion  int       `json:"key_version,omitempty"`

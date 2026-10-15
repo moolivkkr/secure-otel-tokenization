@@ -9,6 +9,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,6 +23,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/vertix/identity-platform/identity/athenz"
+	"github.com/vertix/identity-platform/identity/registry"
 
 	"github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto"
 )
@@ -66,30 +71,25 @@ func keygen(args []string) error {
 
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	listen := fs.String("listen", "127.0.0.1:8480", "listen address (loopback only)")
-	keys := fs.String("keys", "", "service keyset (reveal private keys)")
-	policyPath := fs.String("policy", "", "dev authorization policy (groups + grants)")
-	registryPath := fs.String("registry", "", "append-only wrapped data key registry (JSONL); empty = memory only")
+	mode := fs.String("mode", "dev", "dev (static keys, header identity, loopback) | athenz (mTLS + bound tokens, per-tenant)")
+	listen := fs.String("listen", "127.0.0.1:8480", "listen address (dev: loopback only)")
+	// dev
+	keys := fs.String("keys", "", "dev: service keyset (reveal private keys)")
+	agentKeys := fs.String("agent-keys", "", "dev: optional agent keyset, served by GET /v1/keys")
+	policyPath := fs.String("policy", "", "dev: authorization policy (groups + grants)")
+	registryPath := fs.String("registry", "", "dev: append-only wrapped data key registry (JSONL); empty = memory only")
+	// athenz
+	tenantsDir := fs.String("tenants-dir", "", "athenz: one directory per tenant with service.json, agent.json, registry.jsonl")
+	tlsCert := fs.String("tls-cert", "", "athenz: server certificate chain (PEM)")
+	tlsKey := fs.String("tls-key", "", "athenz: server private key (PEM)")
+	idRegistry := fs.String("identity-registry", "", "athenz: identity registry JSON (tenants, ZTS issuers, CA bundles)")
+	ztsCA := fs.String("zts-ca", "", "athenz: CA bundle trusted when fetching ZTS JWKS")
+	namespace := fs.String("namespace", "dev", "athenz: SPIFFE namespace of callers")
+	// both
 	auditPath := fs.String("audit", "", "audit log (JSONL); empty = stdout")
 	rate := fs.Int("rate", 30, "reveals per minute per principal")
 	_ = fs.Parse(args)
 
-	if err := requireLoopback(*listen); err != nil {
-		return err
-	}
-	opener, err := tokencrypto.LoadServiceKeys(*keys)
-	if err != nil {
-		return err
-	}
-	policy, err := LoadPolicy(*policyPath)
-	if err != nil {
-		return err
-	}
-	reg, err := OpenRegistry(*registryPath)
-	if err != nil {
-		return err
-	}
-	defer reg.Close()
 	var auditOut io.Writer = os.Stdout
 	if *auditPath != "" {
 		f, err := os.OpenFile(*auditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -99,9 +99,67 @@ func serve(args []string) error {
 		defer f.Close()
 		auditOut = f
 	}
-	srv := &Server{opener: opener, registry: reg, authz: policy, audit: NewAuditor(auditOut), limiter: NewRateLimiter(*rate)}
-	hs := &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	audit, limiter := NewAuditor(auditOut), NewRateLimiter(*rate)
 
+	var (
+		srv       *Server
+		tlsConfig *tls.Config
+		banner    string
+	)
+	switch *mode {
+	case "dev":
+		if err := requireLoopback(*listen); err != nil {
+			return err
+		}
+		opener, err := tokencrypto.LoadServiceKeys(*keys)
+		if err != nil {
+			return err
+		}
+		policy, err := LoadPolicy(*policyPath)
+		if err != nil {
+			return err
+		}
+		reg, err := OpenRegistry(*registryPath)
+		if err != nil {
+			return err
+		}
+		defer reg.Close()
+		t := &Tenant{Opener: opener, Registry: reg, Agent: map[string]tokencrypto.AgentClassKey{}}
+		if *agentKeys != "" {
+			if err := loadAgentInto(t, *agentKeys); err != nil {
+				return err
+			}
+		}
+		srv = NewDevServer(t, policy, audit, limiter)
+		banner = "DEV detokenizer (static keys, header identity: not for production)"
+	case "athenz":
+		tenants, err := LoadTenants(*tenantsDir)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			for _, t := range tenants {
+				_ = t.Close()
+			}
+		}()
+		auth, err := newAthenzAuth(*idRegistry, *ztsCA, *namespace)
+		if err != nil {
+			return err
+		}
+		cert, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey)
+		if err != nil {
+			return fmt.Errorf("server certificate: %w", err)
+		}
+		// The handshake only requires a client certificate; athenz.Verifier verifies the chain
+		// against the caller's tenant bundle, together with the bound token, on every request.
+		tlsConfig = &tls.Config{Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAnyClientCert, MinVersion: tls.VersionTLS12}
+		srv = NewAthenzServer(tenants, auth, RoleAuthorizer{Roles: DefaultRoles}, audit, limiter)
+		banner = fmt.Sprintf("detokenizer (athenz mode, %d tenants)", len(tenants))
+	default:
+		return fmt.Errorf("unknown -mode %q", *mode)
+	}
+
+	hs := &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second, TLSConfig: tlsConfig}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
@@ -110,11 +168,60 @@ func serve(args []string) error {
 		defer cancel()
 		_ = hs.Shutdown(sctx)
 	}()
-	log.Printf("DEV detokenizer listening on %s (static keys, header identity: not for production)", *listen)
-	if err := hs.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+	log.Printf("%s listening on %s", banner, *listen)
+	var err error
+	if tlsConfig != nil {
+		err = hs.ListenAndServeTLS("", "")
+	} else {
+		err = hs.ListenAndServe()
+	}
+	if !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+func loadAgentInto(t *Tenant, path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var ks tokencrypto.AgentKeyset
+	if err := json.Unmarshal(data, &ks); err != nil {
+		return err
+	}
+	for _, k := range ks.Classes {
+		if cur, ok := t.Agent[k.Class]; !ok || k.Version > cur.Version {
+			t.Agent[k.Class] = k
+		}
+	}
+	return nil
+}
+
+// newAthenzAuth builds the verifier from the identity registry (tenants, ZTS issuer, JWKS, CA
+// bundles) and the CA used to fetch JWKS from ZTS.
+func newAthenzAuth(registryPath, ztsCAPath, namespace string) (Authenticator, error) {
+	reg, err := registry.LoadFile(registryPath, registry.ProviderCapabilities{athenz.ProviderName: athenz.Capabilities})
+	if err != nil {
+		return nil, fmt.Errorf("identity registry: %w", err)
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	if ztsCAPath != "" {
+		pem, err := os.ReadFile(ztsCAPath)
+		if err != nil {
+			return nil, err
+		}
+		pool, _, err := registry.ParsePEMBundle(pem)
+		if err != nil {
+			return nil, fmt.Errorf("zts ca: %w", err)
+		}
+		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}
+	}
+	v, err := athenz.NewVerifier(athenz.VerifierConfig{Registry: reg, HTTPClient: client, Namespace: namespace})
+	if err != nil {
+		return nil, err
+	}
+	return athenzAuth{v: v}, nil
 }
 
 func requireLoopback(addr string) error {

@@ -82,7 +82,7 @@ func newEnv(t *testing.T, rate int) *env {
 		Grants: append(DefaultGrants, Grant{Group: "fraud", Action: "reveal", Classes: []string{"card"}}),
 	}
 	audit := &bytes.Buffer{}
-	srv := httptest.NewServer((&Server{opener: opener, registry: reg, authz: policy, audit: NewAuditor(audit), limiter: NewRateLimiter(rate)}).Handler())
+	srv := httptest.NewServer(NewDevServer(&Tenant{Opener: opener, Registry: reg}, policy, NewAuditor(audit), NewRateLimiter(rate)).Handler())
 	t.Cleanup(srv.Close)
 	keys, _ := tokencrypto.LoadAgentKeys(ap)
 	sealer := tokencrypto.NewSealer(&httpKeys{keys: keys, url: srv.URL}, "host-a", time.Hour)
@@ -248,7 +248,7 @@ func TestLoadPolicyDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.Allowed("alice", "reveal", "ssn") || p.Allowed("bob", "reveal", "ssn") || p.Allowed("alice", "export", "ssn") {
+	if !p.Allowed(&Caller{Principal: "alice"}, "reveal", "ssn") || p.Allowed(&Caller{Principal: "bob"}, "reveal", "ssn") || p.Allowed(&Caller{Principal: "alice"}, "export", "ssn") {
 		t.Fatal("default grant: cyber-analyst may reveal every class, nothing else")
 	}
 }
