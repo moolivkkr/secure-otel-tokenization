@@ -4,7 +4,7 @@ BUILD         := $(CURDIR)/_build
 REDACT        := components/processor/patternredactprocessor
 ENGINE        := internal/patternengine
 
-.PHONY: test bench bench-processors perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
+.PHONY: test bench bench-processors test-integration compare perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
 
 test:
 	cd $(ENGINE) && go test -race -cover ./...
@@ -37,3 +37,13 @@ smoke-tokenize-dev: build-redact-dev telemetrygen detokenizer
 # patternredact vs tokenize vs both, on identical 100-record batches of ~1 KiB logs.
 bench-processors:
 	cd test/perf && go test -run '^$$' -bench . -benchmem -benchtime 2s -count 3 .
+
+# Exhaustive tokenize/redact suite: golden corpus, long and dense messages, round-trip property.
+test-integration:
+	cd test/integration && go test -race -count=1 -v -run 'Golden|Long|Dense|Property|Deterministic' .
+
+# None vs upstream redactionprocessor vs patternredact vs tokenize on identical logs:
+# PII leaked, near-miss false positives, reversibility, then throughput.
+compare:
+	cd test/integration && go test -count=1 -v -run TestCompareProcessors .
+	cd test/integration && go test -run '^$$' -bench 'CompareProcessors/[234]' -benchmem -benchtime 300x -count 3 .

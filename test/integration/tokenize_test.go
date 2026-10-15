@@ -31,7 +31,7 @@ func TestGoldenCorpus(t *testing.T) {
 	z := newTokenizer(t)
 	type pending struct {
 		class, value, out string
-		want               int
+		want              int
 	}
 	var all []pending
 	for class, values := range g.Positives {
