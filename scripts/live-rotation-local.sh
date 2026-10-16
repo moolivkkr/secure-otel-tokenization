@@ -7,8 +7,10 @@
 # Timing contract (identity-platform workloadauth README), fast variant:
 #   cert 6m, refresh-before 4m (rotates every ~2m); exporter tls.reload_interval 30s;
 #   gateway max_connection_age 60s + grace 10s; workloadauth previous_cert_window 2m30s.
-# The requested lifetime is capped by the CLM policy; if the lab issues longer certificates, keep
-# the ~2m cadence with REFRESH_BEFORE = lifetime - 2m (e.g. 58m for 60-minute certificates).
+# The CLM clamps the requested lifetime into the tenant's cyber-otel policy window (seeded default:
+# min 60 min, max 24 h), so a 6-minute request returns a 60-minute certificate. Keep the ~2m cadence
+# with REFRESH_BEFORE = lifetime - 2m (58m for 60-minute certificates), or lower the test tenant's
+# policy minimum (tenant admin: PUT /api/v1/policies/{id}, then publish).
 REFRESH_BEFORE="${REFRESH_BEFORE:-4m}"
 set -euo pipefail
 
