@@ -6,7 +6,7 @@
 #
 # Timing contract (identity-platform workloadauth README), fast variant:
 #   cert 6m, refresh-before 4m (rotates every ~2m); exporter tls.reload_interval 30s;
-#   gateway max_connection_age 60s + grace 10s; workloadauth cert_switch_delay 2m30s.
+#   gateway max_connection_age 60s + grace 10s; workloadauth previous_cert_window 2m30s.
 # The requested lifetime is capped by the CLM policy.
 set -euo pipefail
 
@@ -116,7 +116,7 @@ extensions:
     cert_file: $L/id-cyber-otel/cert.pem
     key_file: $L/id-cyber-otel/key.pem
     scope: $TENANT:role.otel-producers
-    cert_switch_delay: 2m30s
+    previous_cert_window: 2m30s
 service:
   extensions: [health_check, athenzkeys, workloadauth/client]
   telemetry:
