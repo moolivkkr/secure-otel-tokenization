@@ -32,7 +32,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: detokenizer keygen|serve [flags]")
+		fmt.Fprintln(os.Stderr, "usage: detokenizer keygen|serve|reveal [flags]")
 		os.Exit(2)
 	}
 	var err error
@@ -41,6 +41,8 @@ func main() {
 		err = keygen(os.Args[2:])
 	case "serve":
 		err = serve(os.Args[2:])
+	case "reveal":
+		err = revealCmd(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}

@@ -4,7 +4,7 @@ BUILD         := $(CURDIR)/_build
 REDACT        := components/processor/patternredactprocessor
 ENGINE        := internal/patternengine
 
-.PHONY: test bench bench-processors test-integration compare compare-binary compare-onepass perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
+.PHONY: test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev identity-agent live-athenz perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
 
 test:
 	cd $(ENGINE) && go test -race -cover ./...
@@ -56,3 +56,16 @@ compare-binary: build-redact-dev
 compare-onepass:
 	cd test/integration && go test -count=1 -v -run TestOnePassVsChain .
 	cd test/integration && go test -run '^$$' -bench OnePassVsChain -benchtime 300x -count 3 .
+
+# cyber-otel agent dev build (both key providers + debug; never shipped).
+build-cyber-otel-dev:
+	mkdir -p $(BUILD)
+	cd distributions/cyber-otel-dev && go run go.opentelemetry.io/collector/cmd/builder@$(OCB_VERSION) --config manifest.yaml
+
+IDENTITY_PLATFORM ?= $(HOME)/development/identity-platform/identity
+identity-agent:
+	cd $(IDENTITY_PLATFORM) && go build -o $(BUILD)/identity-agent ./cmd/identity-agent
+
+# Live e2e against the dev Athenz (needs a dev-agent.sh tenant; reaches *.vertix.internal).
+live-athenz: build-cyber-otel-dev identity-agent detokenizer telemetrygen
+	scripts/live-athenz-local.sh
