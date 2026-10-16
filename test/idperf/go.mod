@@ -1,0 +1,17 @@
+module github.com/moolivkkr/opentelemetry-custom/test/idperf
+
+go 1.26
+
+require (
+	github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto v0.0.0
+	github.com/vertix/identity-platform/identity v0.0.0
+)
+
+require (
+	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
+	golang.org/x/crypto v0.53.0 // indirect
+)
+
+replace github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto => ../../internal/tokencrypto
+
+replace github.com/vertix/identity-platform/identity => /Users/kishoremooli/development/identity-platform/identity

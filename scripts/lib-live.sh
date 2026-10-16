@@ -60,7 +60,7 @@ start_detokenizer() {
   identity_registry "$D/identity-registry.json"
   "$b/detokenizer" serve -mode athenz -listen 127.0.0.1:8443 -tenants-dir "$D/tenants" -tls-cert "$D/server.pem" \
     -tls-key "$D/server.key" -identity-registry "$D/identity-registry.json" -zts-ca "$ZTS_CA" -namespace "$NAMESPACE" \
-    -audit "$D/audit.jsonl" >"$D/detokenizer.log" 2>&1 &
+    -audit "$D/audit.jsonl" -rate "${DETOK_RATE:-30}" >"$D/detokenizer.log" 2>&1 &
   pids+=($!)
 }
 
