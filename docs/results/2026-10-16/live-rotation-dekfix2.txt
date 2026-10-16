@@ -1,0 +1,14 @@
+agent accepted=15002 sent=15002 send_failed=0 | gateway accepted=15002 refused=0 | cert rotations=2
+PASS: load generated (>= 90% of 50/s x 5m)
+PASS: at least 2 certificate rotations during the load
+PASS: agent sent everything it accepted
+PASS: no failed sends
+PASS: gateway accepted every record (zero loss)
+PASS: gateway refused nothing
+PASS: no cleartext reached the gateway: 4111 111...
+PASS: no cleartext reached the gateway: alice.sm...
+PASS: no cleartext reached the gateway: AKIAABCD...
+PASS: gateway saw tokens
+PASS: athenzkeys registered data keys across rotations (>= 6, got 18)
+PASS: every registered DEK names this agent instance
+PASS: no PII fell back to masking (tokenize failures = 0)

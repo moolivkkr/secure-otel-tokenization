@@ -1,0 +1,11 @@
+detokenization service stopped at 50s for 130s
+detokenization service restarted
+agent accepted=12002 sent=12002 tokenize_failures=0 rotation_warnings=110 data_keys_used=4 registered=12
+PASS: load generated
+PASS: agent sent everything it accepted
+PASS: outage seen by the agent (rotation warnings logged)
+PASS: nothing masked during the outage (tokenize failures = 0)
+PASS: every token's data key is registered (all revealable)
+PASS: rotation resumed after recovery (>= 2 card data keys used)
+PASS: no cleartext in the agent output: 4111 111...
+PASS: no cleartext in the agent output: alice.sm...

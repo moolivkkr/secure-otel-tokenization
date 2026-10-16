@@ -1,0 +1,11 @@
+PASS: cleartext absent from cyber-otel output: 4111 111...
+PASS: cleartext absent from cyber-otel output: alice.sm...
+PASS: cleartext absent from cyber-otel output: AKIAABCD...
+PASS: AWS key masked
+PASS: card token produced
+PASS: DEK registered with producer = dev1792103150.cyber-otel/studio256-d0fff701cff9
+PASS: analyst reveals the card via a real cert-bound ZTS token
+PASS: agent identity cannot reveal (403)
+PASS: agent cannot even get a cyber-analyst token
+PASS: audit: analyst reveal recorded with tenant + bound-token
+PASS: audit free of the value

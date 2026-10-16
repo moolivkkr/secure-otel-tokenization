@@ -46,6 +46,13 @@ stat_line "identity-agent process: launch -> ready (bootstrap + bundle + files)"
 start_identity cyber-otel; wait_ready cyber-otel
 DEV="$L/devdetok"; mkdir -p "$DEV"
 "$b/detokenizer" keygen -agent "$DEV/agent.json" -service "$DEV/service.json"
+# devtokenkeys registers data keys at start (tokenize registers one per class before any record),
+# so its registry must be up, as in production.
+printf 'groups:\n  cyber-analyst: [analyst]\n' >"$DEV/policy.yaml"
+"$b/detokenizer" serve -mode dev -listen 127.0.0.1:8480 -keys "$DEV/service.json" -policy "$DEV/policy.yaml" \
+  -registry "$DEV/registry.jsonl" -audit "$DEV/audit.jsonl" >"$DEV/detokenizer.log" 2>&1 &
+pids+=($!)
+for _ in $(seq 1 50); do curl -fs http://127.0.0.1:8480/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 for kp in devtokenkeys athenzkeys; do
   if [ $kp = devtokenkeys ]; then
     ext="  devtokenkeys:
@@ -94,7 +101,10 @@ EOF2
     t0=$(python3 -c 'import time;print(time.time())')
     "$b/cyber-otel-dev/cyber-otel" --config "$L/agent-$kp.yaml" >"$L/agent-$kp-$i.out" 2>&1 &
     p=$!
-    until curl -fs http://127.0.0.1:13133/ >/dev/null 2>&1; do sleep 0.01; done
+    until curl -fs http://127.0.0.1:13133/ >/dev/null 2>&1; do
+      kill -0 $p 2>/dev/null || { echo "FAIL: cyber-otel ($kp) exited:"; tail -2 "$L/agent-$kp-$i.out"; exit 1; }
+      sleep 0.01
+    done
     vals+=("$(ms_since "$t0")")
     kill $p; wait $p 2>/dev/null || true
   done

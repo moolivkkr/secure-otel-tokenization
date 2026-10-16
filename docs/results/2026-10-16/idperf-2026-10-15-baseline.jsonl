@@ -1,0 +1,14 @@
+{"Name":"identity bootstrap (register: attest + CSR + ZTS + CLM sign)","N":10,"P50ms":16.377,"P95ms":30.53,"Maxms":30.53,"Meanms":17.834,"Note":"new instance each sample"}
+{"Name":"identity refresh (mTLS re-attest, new key + cert)","N":10,"P50ms":29.784,"P95ms":47.543,"Maxms":47.543,"Meanms":30.961}
+{"Name":"ZTS access token fetch only, cold","N":10,"P50ms":16.092,"P95ms":45.344,"Maxms":45.344,"Meanms":19.108,"Note":"token request alone, fresh cert"}
+{"Name":"access token, cached","N":1000,"P50ms":0.001,"P95ms":0.001,"Maxms":0.007,"Meanms":0.001,"Note":"in-memory cache hit"}
+{"Name":"token + mTLS chain verification, first (JWKS fetch)","N":1,"P50ms":6.457,"P95ms":6.457,"Maxms":6.457,"Meanms":6.457}
+{"Name":"token + mTLS chain verification, warm","N":1000,"P50ms":0.705,"P95ms":0.987,"Maxms":1.528,"Meanms":0.741,"Note":"per request at gateway/detokenizer"}
+{"Name":"class keys fetch GET /v1/keys/card (mTLS + bound token, warm conn)","N":100,"P50ms":0.904,"P95ms":1.181,"Maxms":9.343,"Meanms":1.007}
+{"Name":"data key create (AES-256 key + HPKE wrap to class reveal key)","N":200,"P50ms":0.046,"P95ms":0.065,"Maxms":0.245,"Meanms":0.049,"Note":"local CPU"}
+{"Name":"data key registration POST /v1/deks (detokenizer unwrap-checks it)","N":100,"P50ms":0.838,"P95ms":1.197,"Maxms":1.38,"Meanms":0.884}
+{"Name":"analyst reveal POST /v1/reveal, first (token fetch + unwrap DEK + decrypt)","N":1,"P50ms":19.806,"P95ms":19.806,"Maxms":19.806,"Meanms":19.806}
+{"Name":"analyst reveal POST /v1/reveal, warm (token cached, DEK cached)","N":100,"P50ms":0.832,"P95ms":1.339,"Maxms":4.587,"Meanms":0.976,"Note":"rate limit raised for the test"}
+{"Name": "identity-agent process: launch -> ready (bootstrap + bundle + files)", "N": 10, "P50ms": 105.1, "P95ms": 130.4, "Maxms": 130.4, "Meanms": 98.7}
+{"Name": "cyber-otel launch -> healthy, key provider devtokenkeys", "N": 10, "P50ms": 48.5, "P95ms": 51.3, "Maxms": 51.3, "Meanms": 48.6}
+{"Name": "cyber-otel launch -> healthy, key provider athenzkeys", "N": 10, "P50ms": 68.5, "P95ms": 70.8, "Maxms": 70.8, "Meanms": 59.8}
