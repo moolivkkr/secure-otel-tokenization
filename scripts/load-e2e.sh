@@ -9,7 +9,8 @@
 #   tok-mtls      agent tokenize + devtokenkeys; mTLS agent->gateway (Athenz cert, no token)
 #   tok-fullauth  agent tokenize + athenzkeys; mTLS + cert-bound token (workloadauth)
 # Matrix: SIZES x PIIS x CONFIGS, each DURATION at RATE records/s, configs interleaved per cell.
-# Output: _build/load-e2e/results.jsonl (one line per run) + summary table.
+# Output: _build/load-e2e/results.jsonl (one line per run), <run>.sample.jsonl (first SAMPLE_N
+# records as received at the sink, i.e. what landed after the gateway).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -200,7 +201,7 @@ for size in $SIZES; do
       wait_health 13134 "$L/$run.gateway.out"
       start_timed "$run.agent" "$b/cyber-otel-dev/cyber-otel" --config "$L/$run.agent.yaml"; ag=$TIMED_PID
       wait_health 13133 "$L/$run.agent.out"
-      out=$("$b/loadgen" -target 127.0.0.1:4317 -sink 127.0.0.1:4330 -rate "$RATE" -duration "$DURATION" -size "$size" -pii "$npii")
+      out=$("$b/loadgen" -target 127.0.0.1:4317 -sink 127.0.0.1:4330 -rate "$RATE" -duration "$DURATION" -size "$size" -pii "$npii" -sample-out "$L/$run.sample.jsonl" -sample-n "${SAMPLE_N:-20}")
       stop_timed "$ag"; stop_timed "$gw"
       agent_cpu=$(cpu_s "$L/$run.agent.time"); gw_cpu=$(cpu_s "$L/$run.gateway.time")
       python3 - "$out" "$cfg" "$agent_cpu" "$gw_cpu" >>"$RES" <<'PY'

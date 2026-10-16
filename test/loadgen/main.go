@@ -65,6 +65,8 @@ type sink struct {
 	leaks     atomic.Int64
 	tokens    atomic.Int64
 	planted   map[string]bool
+	sampleN   int
+	sampled   []map[string]any // first sampleN records as received at the sink
 }
 
 func (s *sink) Export(_ context.Context, req plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
@@ -86,6 +88,13 @@ func (s *sink) Export(_ context.Context, req plogotlp.ExportRequest) (plogotlp.E
 				}
 				s.tokens.Add(int64(strings.Count(b, "tok:")))
 				s.received.Add(1)
+				if s.sampleN > 0 {
+					s.mu.Lock()
+					if len(s.sampled) < s.sampleN {
+						s.sampled = append(s.sampled, map[string]any{"body": b, "attributes": lr.Attributes().AsRaw()})
+					}
+					s.mu.Unlock()
+				}
 			}
 		}
 	}
@@ -120,10 +129,15 @@ func main() {
 	size := flag.Int("size", 1024, "log body size in bytes")
 	nPII := flag.Int("pii", 2, "PII values per record")
 	drain := flag.Duration("drain", 15*time.Second, "wait for in-flight records after sending")
+	sampleOut := flag.String("sample-out", "", "write the first -sample-n received records to this JSONL file")
+	sampleN := flag.Int("sample-n", 20, "records to sample with -sample-out")
 	warmup := flag.Duration("warmup", 15*time.Second, "records sent in this initial period count for loss but not latency")
 	flag.Parse()
 
 	s := &sink{planted: map[string]bool{}}
+	if *sampleOut != "" {
+		s.sampleN = *sampleN
+	}
 	for _, v := range pii[:min(len(pii), max(*nPII, 1)*len(pii))] {
 		s.planted[v] = true
 	}
@@ -219,6 +233,17 @@ func main() {
 	r.Lost = r.Sent - r.Received
 	if r.Received > 0 {
 		r.TokensPerRecord = float64(s.tokens.Load()) / float64(r.Received)
+	}
+	if *sampleOut != "" {
+		if f, err := os.OpenFile(*sampleOut, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err == nil {
+			enc := json.NewEncoder(f)
+			s.mu.Lock()
+			for _, rec := range s.sampled {
+				_ = enc.Encode(rec)
+			}
+			s.mu.Unlock()
+			f.Close()
+		}
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(r); err != nil {
 		fmt.Fprintln(os.Stderr, err)
