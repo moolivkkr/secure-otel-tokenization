@@ -26,6 +26,7 @@ func TestLoadConfig(t *testing.T) {
 		{name: "", check: func(t *testing.T, c *Config) {
 			assert.Equal(t, component.MustNewID("devtokenkeys"), c.KeyProvider)
 			assert.Equal(t, 4*time.Hour, c.RotationInterval)
+			assert.Equal(t, 24*time.Hour, c.MaxKeyAge)
 			assert.True(t, c.IncludePIIPack)
 			assert.True(t, c.IncludeCredentialsPack)
 			assert.Equal(t, def.Producer, c.Producer)
@@ -33,6 +34,7 @@ func TestLoadConfig(t *testing.T) {
 		{name: "custom", check: func(t *testing.T, c *Config) {
 			assert.Equal(t, component.MustNewIDWithName("devtokenkeys", "a"), c.KeyProvider)
 			assert.Equal(t, 30*time.Minute, c.RotationInterval)
+			assert.Equal(t, 2*time.Hour, c.MaxKeyAge)
 			assert.False(t, c.IncludePIIPack)
 			assert.Equal(t, "host-1", c.Producer)
 			_, classes, err := c.loadPacks()
@@ -41,6 +43,7 @@ func TestLoadConfig(t *testing.T) {
 		}},
 		{name: "nokey", wantErr: "key_provider is required"},
 		{name: "fastrotate", wantErr: "rotation_interval"},
+		{name: "shortmaxage", wantErr: "max_key_age"},
 		{name: "maskrule", check: func(t *testing.T, c *Config) {
 			packs, classes, err := c.loadPacks()
 			require.NoError(t, err)

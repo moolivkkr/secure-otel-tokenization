@@ -30,7 +30,7 @@ func NewFactory() processor.Factory {
 
 func createDefaultConfig() component.Config {
 	host, _ := os.Hostname()
-	return &Config{IncludePIIPack: true, IncludeCredentialsPack: true, ResourceAttributes: true, RotationInterval: 4 * time.Hour, Producer: host}
+	return &Config{IncludePIIPack: true, IncludeCredentialsPack: true, ResourceAttributes: true, RotationInterval: 4 * time.Hour, MaxKeyAge: 24 * time.Hour, Producer: host}
 }
 
 func createLogs(ctx context.Context, set processor.Settings, cfg component.Config, next consumer.Logs) (processor.Logs, error) {

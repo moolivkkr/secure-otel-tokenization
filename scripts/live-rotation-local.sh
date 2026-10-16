@@ -7,7 +7,9 @@
 # Timing contract (identity-platform workloadauth README), fast variant:
 #   cert 6m, refresh-before 4m (rotates every ~2m); exporter tls.reload_interval 30s;
 #   gateway max_connection_age 60s + grace 10s; workloadauth previous_cert_window 2m30s.
-# The requested lifetime is capped by the CLM policy.
+# The requested lifetime is capped by the CLM policy; if the lab issues longer certificates, keep
+# the ~2m cadence with REFRESH_BEFORE = lifetime - 2m (e.g. 58m for 60-minute certificates).
+REFRESH_BEFORE="${REFRESH_BEFORE:-4m}"
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -17,7 +19,7 @@ DURATION="${DURATION:-5m}"
 RATE="${RATE:-50}"
 . "$root/scripts/lib-live.sh"
 
-start_identity cyber-otel -cert-expiry-minutes 6 -refresh-before 4m
+start_identity cyber-otel -cert-expiry-minutes 6 -refresh-before "$REFRESH_BEFORE"
 wait_ready cyber-otel
 start_detokenizer
 G="$L/gateway"; mkdir -p "$G"; test_ca "$G"; server_cert "$G" gateway

@@ -4,7 +4,7 @@ BUILD         := $(CURDIR)/_build
 REDACT        := components/processor/patternredactprocessor
 ENGINE        := internal/patternengine
 
-.PHONY: test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation loadgen load-e2e idperf perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
+.PHONY: live-keyoutage test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation loadgen load-e2e idperf perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
 
 test:
 	cd $(ENGINE) && go test -race -cover ./...
@@ -78,6 +78,10 @@ build-gateway-dev:
 # certificate rotates every ~2 minutes. DURATION/RATE override the 5m x 50 logs/s default.
 live-rotation: build-cyber-otel-dev build-gateway-dev identity-agent detokenizer telemetrygen
 	scripts/live-rotation-local.sh
+
+# Key-service outage during data-key rotation: nothing masked, every token's key registered.
+live-keyoutage: build-cyber-otel-dev identity-agent detokenizer telemetrygen
+	scripts/live-keyoutage-local.sh
 
 loadgen:
 	cd test/loadgen && go build -o $(BUILD)/loadgen .

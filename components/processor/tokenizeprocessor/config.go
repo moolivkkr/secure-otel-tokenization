@@ -31,6 +31,10 @@ type Config struct {
 	ResourceAttributes bool `mapstructure:"resource_attributes"`
 	// RotationInterval is the data key lifetime; a new key is also created on every restart.
 	RotationInterval time.Duration `mapstructure:"rotation_interval"`
+	// MaxKeyAge bounds how long a data key stays in use when its successor cannot be registered
+	// (key service unreachable at rotation). Beyond it, values of that class are masked.
+	// Default 24h; must be at least rotation_interval.
+	MaxKeyAge time.Duration `mapstructure:"max_key_age"`
 	// Producer identifies this machine on registered data keys. Default: hostname. Will become
 	// the Athenz principal once workload identity exists.
 	Producer         string `mapstructure:"producer"`
@@ -49,6 +53,9 @@ func (c *Config) Validate() error {
 	}
 	if c.RotationInterval < minRotation {
 		return fmt.Errorf("rotation_interval must be at least %v", minRotation)
+	}
+	if c.MaxKeyAge < c.RotationInterval {
+		return fmt.Errorf("max_key_age (%v) must be at least rotation_interval (%v)", c.MaxKeyAge, c.RotationInterval)
 	}
 	_, _, err := c.loadPacks()
 	return err

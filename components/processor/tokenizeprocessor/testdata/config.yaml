@@ -5,12 +5,16 @@ tokenize/custom:
   include_pii_pack: false
   rule_packs: [testdata/extra-pack.yaml]
   rotation_interval: 30m
+  max_key_age: 2h
   producer: host-1
 tokenize/nokey:
   include_pii_pack: true
 tokenize/fastrotate:
   key_provider: devtokenkeys
   rotation_interval: 10s
+tokenize/shortmaxage:
+  key_provider: devtokenkeys
+  max_key_age: 1h
 tokenize/maskrule:
   key_provider: devtokenkeys
   rule_packs: [testdata/mask-pack.yaml]

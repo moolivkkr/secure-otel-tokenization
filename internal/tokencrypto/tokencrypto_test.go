@@ -16,9 +16,18 @@ type memProvider struct {
 	mu   sync.Mutex
 	reg  map[string]WrappedDEK
 	fail int
+	down bool // every call fails (service unreachable)
+	gets int  // ClassKeys calls
 }
 
 func (m *memProvider) ClassKeys(_ context.Context, class string) (*ClassKeys, error) {
+	m.mu.Lock()
+	m.gets++
+	down := m.down
+	m.mu.Unlock()
+	if down {
+		return nil, errors.New("service down")
+	}
 	k, ok := m.keys[class]
 	if !ok {
 		return nil, errors.New("no keys for class")
@@ -29,6 +38,9 @@ func (m *memProvider) ClassKeys(_ context.Context, class string) (*ClassKeys, er
 func (m *memProvider) RegisterDEK(_ context.Context, w WrappedDEK) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.down {
+		return errors.New("service down")
+	}
 	if m.fail > 0 {
 		m.fail--
 		return errors.New("registry down")
@@ -267,5 +279,115 @@ func TestTokenDelimitedFromFollowingText(t *testing.T) {
 		if v, _, err := op.Reveal(got, prov.lookup); err != nil || v != "001-01-0001" {
 			t.Fatalf("followed by %q: reveal %q %v", after, v, err)
 		}
+	}
+}
+
+func (m *memProvider) setDown(v bool)    { m.mu.Lock(); m.down = v; m.mu.Unlock() }
+func (m *memProvider) classKeyGets() int { m.mu.Lock(); defer m.mu.Unlock(); return m.gets }
+
+// A prepared class registers its DEK before the first token, so every token is revealable at once.
+func TestPrepareRegistersBeforeFirstUse(t *testing.T) {
+	prov, op := setup(t, "card", "email")
+	s := NewSealer(prov, "h", time.Hour)
+	if err := s.Prepare(context.Background(), []string{"card", "email"}); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := s.Tokenize("r", "card", "4111111111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Pending() != 0 {
+		t.Fatalf("pending = %d; prepared DEKs must already be registered", s.Pending())
+	}
+	if v, _, err := op.Reveal(tok, prov.lookup); err != nil || v != "4111111111111111" {
+		t.Fatalf("reveal without any flush: %q %v", v, err)
+	}
+}
+
+func TestPrepareFailsWhenRegistryRefuses(t *testing.T) {
+	prov, _ := setup(t, "card")
+	prov.fail = 1
+	if err := NewSealer(prov, "h", time.Hour).Prepare(context.Background(), []string{"card"}); err == nil {
+		t.Fatal("Prepare succeeded although registration failed")
+	}
+	if err := NewSealer(prov, "h", time.Hour).Prepare(context.Background(), []string{"ssn"}); err == nil {
+		t.Fatal("Prepare succeeded for a class without keys")
+	}
+}
+
+// Rotation of a prepared class happens in the background; the record path only swaps in a DEK
+// that is already registered and makes no key-service call.
+func TestPreparedRotationOffRecordPath(t *testing.T) {
+	prov, op := setup(t, "card")
+	s := NewSealer(prov, "h", time.Hour)
+	clock := time.Now()
+	s.now = func() time.Time { return clock }
+	if err := s.Prepare(context.Background(), []string{"card"}); err != nil {
+		t.Fatal(err)
+	}
+	t1, _ := s.Tokenize("r", "card", "4111111111111111")
+	clock = clock.Add(time.Hour - s.rotationLead())
+	if n := s.prepareNext(context.Background()); n != 0 {
+		t.Fatalf("prepareNext missing = %d", n)
+	}
+	gets := prov.classKeyGets()
+	clock = clock.Add(s.rotationLead())
+	t2, err := s.Tokenize("r", "card", "4111111111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prov.classKeyGets() != gets {
+		t.Fatal("record path called the key service at rotation")
+	}
+	if mustParse(t, t1).DEKID == mustParse(t, t2).DEKID {
+		t.Fatal("DEK not rotated")
+	}
+	for _, tok := range []string{t1, t2} {
+		if v, _, err := op.Reveal(tok, prov.lookup); err != nil || v != "4111111111111111" {
+			t.Fatalf("reveal %s: %q %v", tok, v, err)
+		}
+	}
+}
+
+// With the key service down at rotation, the current registered DEK stays in use (tokens remain
+// revealable) until MaxAge; after that tokenization fails, so the engine masks (fail closed).
+func TestPreparedOutageKeepsKeyThenFailsClosed(t *testing.T) {
+	prov, op := setup(t, "card")
+	s := NewSealer(prov, "h", time.Hour)
+	var warned []string
+	s.Warn = func(_, class string, _ error) { warned = append(warned, class) }
+	clock := time.Now()
+	s.now = func() time.Time { return clock }
+	if err := s.Prepare(context.Background(), []string{"card"}); err != nil {
+		t.Fatal(err)
+	}
+	t1, _ := s.Tokenize("r", "card", "4111111111111111")
+	prov.setDown(true)
+	clock = clock.Add(2 * time.Hour)
+	if n := s.prepareNext(context.Background()); n != 1 || len(warned) != 1 {
+		t.Fatalf("missing = %d, warnings = %v", n, warned)
+	}
+	gets := prov.classKeyGets()
+	t2, err := s.Tokenize("r", "card", "4111111111111111")
+	if err != nil {
+		t.Fatalf("overdue key within MaxAge must stay in use: %v", err)
+	}
+	if prov.classKeyGets() != gets || mustParse(t, t1).DEKID != mustParse(t, t2).DEKID {
+		t.Fatal("expected the current DEK, without a key-service call")
+	}
+	if v, _, err := op.Reveal(t2, prov.lookup); err != nil || v != "4111111111111111" {
+		t.Fatalf("reveal during outage: %q %v", v, err)
+	}
+	clock = clock.Add(s.MaxAge)
+	if _, err := s.Tokenize("r", "card", "4111111111111111"); err == nil {
+		t.Fatal("DEK used beyond MaxAge")
+	}
+	prov.setDown(false)
+	if n := s.prepareNext(context.Background()); n != 0 {
+		t.Fatalf("recovery: missing = %d", n)
+	}
+	t3, err := s.Tokenize("r", "card", "4111111111111111")
+	if err != nil || mustParse(t, t3).DEKID == mustParse(t, t1).DEKID {
+		t.Fatalf("after recovery: %v", err)
 	}
 }

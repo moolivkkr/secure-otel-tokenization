@@ -32,6 +32,7 @@ type keyExt struct {
 	opener *tokencrypto.Opener
 	mu     sync.Mutex
 	reg    map[string]tokencrypto.WrappedDEK
+	refuse bool // registry refuses every data key
 }
 
 func newKeyExt(t *testing.T, classes ...string) *keyExt {
@@ -57,6 +58,9 @@ func (k *keyExt) ClassKeys(_ context.Context, class string) (*tokencrypto.ClassK
 func (k *keyExt) RegisterDEK(_ context.Context, w tokencrypto.WrappedDEK) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.refuse {
+		return errors.New("registry refused")
+	}
 	k.reg[w.ID] = w
 	return nil
 }
@@ -104,7 +108,8 @@ func TestLogsRoundTrip(t *testing.T) {
 	lr.Body().SetStr("refund to 4111 1111 1111 1111 for bob@example.com, prior " + existing)
 	lr.Attributes().PutStr("customer.ssn", "123-45-6789")
 	require.NoError(t, p.ConsumeLogs(context.Background(), ld))
-	require.NoError(t, p.Shutdown(context.Background())) // flushes DEK registration
+	// No shutdown flush first: data keys are registered at start, so tokens reveal at once.
+	t.Cleanup(func() { require.NoError(t, p.Shutdown(context.Background())) })
 
 	out := sink.AllLogs()[0].ResourceLogs().At(0)
 	body := out.ScopeLogs().At(0).LogRecords().At(0).Body().Str()
@@ -157,12 +162,19 @@ func TestStructuredBodyAndIBAN(t *testing.T) {
 	assert.Equal(t, "+14155550123", ke.reveal(t, callers.Slice().At(0).Str()))
 }
 
+func refusing(t *testing.T) *keyExt {
+	ke := newKeyExt(t, allClasses...)
+	ke.refuse = true
+	return ke
+}
+
 func TestStartFailures(t *testing.T) {
 	set := metadatatest.NewSettings(componenttest.NewTelemetry())
 	cases := map[string]component.Host{
 		"extension not found":         componenttest.NewNopHost(),
 		"is not a token key provider": host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: componenttest.NewNopHost().GetExtensions()[keysID]}},
 		"class ssn":                   host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: newKeyExt(t, "card", "email", "iban", "phone")}},
+		"register data key":           host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: refusing(t)}},
 	}
 	for want, h := range cases {
 		p, err := NewFactory().CreateLogs(context.Background(), set, cfgWith(keysID), new(consumertest.LogsSink))

@@ -52,17 +52,20 @@ func (t *tokenizer) start(ctx context.Context, host component.Host) error {
 	if err != nil {
 		return err
 	}
-	// Fail at startup, not by masking at runtime, when a class has no keys.
-	for _, c := range classes {
-		if _, err := kp.ClassKeys(ctx, c); err != nil {
-			return fmt.Errorf("class %s: %w", c, err)
-		}
-	}
 	producer := t.cfg.Producer
 	if ps, ok := kp.(tokencrypto.ProducerSource); ok {
 		producer = ps.Producer() // the verified identity wins over the configured label
 	}
 	t.sealer = tokencrypto.NewSealer(kp, producer, t.cfg.RotationInterval)
+	t.sealer.MaxAge = t.cfg.MaxKeyAge
+	t.sealer.Warn = func(msg, class string, err error) {
+		t.logger.Warn(msg, zap.String("class", class), zap.Error(err))
+	}
+	// Fail at startup, not by masking at runtime, when a class has no keys; and register every
+	// class's first data key now, so no token is ever made with an unregistered key.
+	if err := t.sealer.Prepare(ctx, classes); err != nil {
+		return err
+	}
 	t.eng, err = engine.Compile(packs, engine.Options{
 		Tokenizer:     t.sealer,
 		Protect:       tokencrypto.TokenRegexp, // never re-tokenize an existing token

@@ -10,6 +10,8 @@ require (
 
 require github.com/go-jose/go-jose/v4 v4.1.4
 
+require golang.org/x/crypto v0.53.0 // indirect
+
 replace github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto => ../../internal/tokencrypto
 
 replace github.com/vertix/identity-platform/identity => ../../../../identity-platform/identity
