@@ -17,6 +17,8 @@ processors:
   - gomod: go.opentelemetry.io/collector/processor/batchprocessor v0.163.0
   - gomod: github.com/moolivkkr/opentelemetry-custom/components/processor/tokenizeprocessor v0.0.0
   - gomod: github.com/moolivkkr/opentelemetry-custom/components/processor/patternredactprocessor v0.0.0
+  # Upstream redaction, for like-for-like load comparisons only.
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/processor/redactionprocessor v0.163.0
 
 exporters:
   - gomod: go.opentelemetry.io/collector/exporter/otlpexporter v0.163.0

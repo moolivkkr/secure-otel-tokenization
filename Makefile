@@ -4,7 +4,7 @@ BUILD         := $(CURDIR)/_build
 REDACT        := components/processor/patternredactprocessor
 ENGINE        := internal/patternengine
 
-.PHONY: test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
+.PHONY: test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation loadgen load-e2e perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
 
 test:
 	cd $(ENGINE) && go test -race -cover ./...
@@ -78,3 +78,11 @@ build-gateway-dev:
 # certificate rotates every ~2 minutes. DURATION/RATE override the 5m x 50 logs/s default.
 live-rotation: build-cyber-otel-dev build-gateway-dev identity-agent detokenizer telemetrygen
 	scripts/live-rotation-local.sh
+
+loadgen:
+	cd test/loadgen && go build -o $(BUILD)/loadgen .
+
+# Sustained e2e load matrix (5 configs x sizes x PII counts, DURATION each at RATE rec/s), real
+# binaries, live dev Athenz for the auth configs. Results: _build/load-e2e/results.jsonl.
+load-e2e: build-cyber-otel-dev build-gateway-dev identity-agent detokenizer loadgen
+	scripts/load-e2e.sh
