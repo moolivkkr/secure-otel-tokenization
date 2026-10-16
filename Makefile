@@ -4,7 +4,7 @@ BUILD         := $(CURDIR)/_build
 REDACT        := components/processor/patternredactprocessor
 ENGINE        := internal/patternengine
 
-.PHONY: test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev identity-agent live-athenz perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
+.PHONY: test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
 
 test:
 	cd $(ENGINE) && go test -race -cover ./...
@@ -69,3 +69,12 @@ identity-agent:
 # Live e2e against the dev Athenz (needs a dev-agent.sh tenant; reaches *.vertix.internal).
 live-athenz: build-cyber-otel-dev identity-agent detokenizer telemetrygen
 	scripts/live-athenz-local.sh
+
+build-gateway-dev:
+	mkdir -p $(BUILD)
+	cd distributions/gateway-dev && go run go.opentelemetry.io/collector/cmd/builder@$(OCB_VERSION) --config manifest.yaml
+
+# Rotation under load: cyber-otel -> gateway (workloadauth mTLS + bound token) while the agent
+# certificate rotates every ~2 minutes. DURATION/RATE override the 5m x 50 logs/s default.
+live-rotation: build-cyber-otel-dev build-gateway-dev identity-agent detokenizer telemetrygen
+	scripts/live-rotation-local.sh

@@ -25,6 +25,8 @@ exporters:
 extensions:
   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/healthcheckextension v0.163.0
   - gomod: github.com/moolivkkr/opentelemetry-custom/components/extension/athenzkeysextension v0.0.0
+  # mTLS + cert-bound token to the gateway (identity-platform; client role).
+  - gomod: github.com/vertix/identity-platform/otel/workloadauthextension v0.0.0
   # DEV ONLY: static keys, kept as the comparison baseline.
   - gomod: github.com/moolivkkr/opentelemetry-custom/components/extension/devtokenkeysextension v0.0.0
 
@@ -37,3 +39,4 @@ replaces:
   - github.com/moolivkkr/opentelemetry-custom/internal/pdatawalk => ../../internal/pdatawalk
   - github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto => ../../internal/tokencrypto
   - github.com/vertix/identity-platform/identity => /Users/kishoremooli/development/identity-platform/identity
+  - github.com/vertix/identity-platform/otel/workloadauthextension => /Users/kishoremooli/development/identity-platform/otel/workloadauthextension

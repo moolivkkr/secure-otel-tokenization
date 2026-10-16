@@ -1,0 +1,32 @@
+# Gateway, DEV build: OTLP/gRPC in with workloadauth (mTLS + cert-bound token, required role),
+# patternredact for traces/metrics, OTLP out. Includes the debug exporter: never ships.
+dist:
+  module: github.com/moolivkkr/opentelemetry-custom/distributions/gateway-dev
+  name: otel-gateway
+  description: Gateway (dev) - authenticates cyber-otel agents with Athenz workload identity.
+  version: 0.0.0-dev
+  output_path: ../../_build/gateway-dev  # resolved from this directory: run the builder here
+
+receivers:
+  - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.163.0
+
+processors:
+  - gomod: go.opentelemetry.io/collector/processor/memorylimiterprocessor v0.163.0
+  - gomod: go.opentelemetry.io/collector/processor/batchprocessor v0.163.0
+  - gomod: github.com/moolivkkr/opentelemetry-custom/components/processor/patternredactprocessor v0.0.0
+
+exporters:
+  - gomod: go.opentelemetry.io/collector/exporter/otlpexporter v0.163.0
+  - gomod: go.opentelemetry.io/collector/exporter/debugexporter v0.163.0
+
+extensions:
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/healthcheckextension v0.163.0
+  - gomod: github.com/vertix/identity-platform/otel/workloadauthextension v0.0.0
+
+replaces:
+  - github.com/moolivkkr/opentelemetry-custom/components/processor/patternredactprocessor => ../../components/processor/patternredactprocessor
+  - github.com/moolivkkr/opentelemetry-custom/internal/patternengine => ../../internal/patternengine
+  - github.com/moolivkkr/opentelemetry-custom/internal/pdatawalk => ../../internal/pdatawalk
+  - github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto => ../../internal/tokencrypto
+  - github.com/vertix/identity-platform/identity => /Users/kishoremooli/development/identity-platform/identity
+  - github.com/vertix/identity-platform/otel/workloadauthextension => /Users/kishoremooli/development/identity-platform/otel/workloadauthextension
