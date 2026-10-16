@@ -87,6 +87,7 @@ processors:
     limit_percentage: 80
   tokenize:
     key_provider: athenzkeys
+    rotation_interval: 1m # new data keys every minute, so athenzkeys registers across cert rotations
   batch:
 exporters:
   otlp_grpc:
@@ -163,4 +164,9 @@ check "gateway accepted every record (zero loss)" test "$gw_accepted" -eq "$acce
 check "gateway refused nothing" test "$gw_refused" -eq 0
 for v in "$card" "$email" "$aws"; do check "no cleartext reached the gateway: ${v:0:8}..." absent "$v" "$G/gateway.out"; done
 check "gateway saw tokens" grep -qE 'tok:card:v[0-9]+:' "$G/gateway.out"
+deks=$(grep -c . "$L/detok/tenants/$TENANT/registry.jsonl")
+check "athenzkeys registered data keys across rotations (>= 6, got $deks)" test "$deks" -ge 6
+check "every registered DEK names this agent instance" bash -c "! grep -v '\"producer\":\"$TENANT.cyber-otel/' '$L/detok/tenants/$TENANT/registry.jsonl' | grep -q ."
+tok_fail=$(metric 8888 otelcol_processor_tokenize_failures)
+check "no PII fell back to masking (tokenize failures = 0)" test "${tok_fail:-0}" -eq 0
 exit $fail
