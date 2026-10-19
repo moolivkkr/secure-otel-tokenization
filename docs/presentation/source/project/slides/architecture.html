@@ -1,0 +1,51 @@
+<section id="architecture" data-transition="fade" style="background:#ECEAE3;color:#14213D;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:40px">
+<div style="position:absolute;left:128px;top:300px;width:800px;height:500px;background:#E3EBF4;border:2px solid #2A78B8;border-radius:16px"></div>
+<p style="font-size:24px;font-weight:600;letter-spacing:3px;text-transform:uppercase;color:#A84A1C">End-to-end architecture</p>
+<h2 style="font-size:64px;font-weight:600;line-height:1.15">Tokens leave the machine; PII never does</h2>
+<p style="position:absolute;left:160px;top:320px;width:740px;font-size:24px;font-weight:600;color:#1F5F94">Endpoint machine · cleartext exists only here</p>
+<div style="position:absolute;left:160px;top:372px;width:736px;display:flex;flex-direction:column;gap:8px;background:#FDFCFA;padding:24px;border:1px solid #C9D3E0;border-radius:12px">
+<h3 style="font-size:32px;font-weight:600">identity-agent</h3>
+<p style="font-size:24px;line-height:1.4;color:#3F4A5C">Device certificate → Athenz workload certificate, written to memory-backed /run/identity</p>
+</div>
+<div style="position:absolute;left:160px;top:556px;width:736px;display:flex;flex-direction:column;gap:16px;background:#FDFCFA;padding:24px;border:1px solid #C9D3E0;border-radius:12px">
+<h3 style="font-size:32px;font-weight:600">cyber-otel (the cyber-agent)</h3>
+<div style="display:flex;gap:12px">
+<p style="font-size:24px;background:#ECEAE3;padding:8px 16px;border-radius:8px">receive</p>
+<p style="font-size:24px;background:#ECEAE3;padding:8px 16px;border-radius:8px">limit</p>
+<p style="font-size:24px;font-weight:600;background:#1F5F94;color:#F7F6F2;padding:8px 16px;border-radius:8px">tokenize</p>
+<p style="font-size:24px;background:#ECEAE3;padding:8px 16px;border-radius:8px">batch + export</p>
+</div>
+<p style="font-size:24px;line-height:1.4;color:#3F4A5C">In memory only: reveal public key, index key, data keys</p>
+</div>
+<div style="position:absolute;left:1008px;top:300px;width:360px;display:flex;flex-direction:column;gap:8px;background:#FDFCFA;padding:24px;border:1px solid #C9D3E0;border-radius:12px">
+<h3 style="font-size:32px;font-weight:600">Gateway</h3>
+<p style="font-size:24px;line-height:1.4;color:#3F4A5C">One per tenant; verifies mTLS and bound token</p>
+</div>
+<div style="position:absolute;left:1432px;top:300px;width:360px;display:flex;flex-direction:column;gap:8px;background:#FDFCFA;padding:24px;border:1px solid #C9D3E0;border-radius:12px">
+<h3 style="font-size:32px;font-weight:600">Destinations</h3>
+<p style="font-size:24px;line-height:1.4;color:#3F4A5C">SIEM and log stores see tokens and masks only</p>
+</div>
+<div style="position:absolute;left:1008px;top:510px;width:360px;display:flex;flex-direction:column;gap:8px;background:#FDFCFA;padding:24px;border:1px solid #C9D3E0;border-radius:12px">
+<h3 style="font-size:32px;font-weight:600">Detokenization</h3>
+<p style="font-size:24px;line-height:1.4;color:#3F4A5C">Reveal private key, data-key registry, audit log</p>
+</div>
+<div style="position:absolute;left:1432px;top:510px;width:360px;display:flex;flex-direction:column;gap:8px;background:#FDFCFA;padding:24px;border:1px solid #C9D3E0;border-radius:12px">
+<h3 style="font-size:32px;font-weight:600">Analyst</h3>
+<p style="font-size:24px;line-height:1.4;color:#3F4A5C">Role and case ID; 30 reveals a minute</p>
+</div>
+<div style="position:absolute;left:1008px;top:720px;width:784px;background:#14213D;padding:22px 24px;border-radius:12px">
+<p style="font-size:24px;color:#F7F6F2">Athenz ZTS + CLM: certificates and role tokens for every party</p>
+</div>
+<x-connector x1="896" y1="640" x2="1008" y2="390" route="elbow" head="end" style="color:#1F5F94;border-width:4px"></x-connector>
+<x-connector x1="1368" y1="390" x2="1432" y2="390" head="end" style="color:#1F5F94;border-width:4px"></x-connector>
+<x-connector x1="896" y1="720" x2="1008" y2="600" route="elbow" head="end" style="color:#5B6475;border-width:3px;border-style:dashed"></x-connector>
+<x-connector x1="1432" y1="600" x2="1368" y2="600" head="end" style="color:#5B6475;border-width:3px;border-style:dashed"></x-connector>
+<p style="position:absolute;left:128px;top:836px;width:1664px;font-size:24px;color:#3F4A5C"><span style="color:#1F5F94"><b>Solid:</b></span> tokenized telemetry over OTLP/gRPC, mTLS + bound token. <b>Dashed:</b> key fetch, data-key registration and reveal.</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 08</p>
+<aside>KEY MESSAGE: Cleartext exists only inside the blue box. Everything downstream sees tokens.
+• Two services per machine, running as separate users: identity-agent holds the device key, and the cyber-agent never sees it.
+• Tokenize runs before batch, so no batch, queue, retry buffer or network hop ever holds cleartext.
+• One gateway per tenant checks the certificate and a bound token on every connection.
+• Only the detokenization service can reveal, and only with a role and a case ID, rate-limited and audited.
+• No new identity system: Athenz ZTS and CLM already exist.</aside>
+</section>

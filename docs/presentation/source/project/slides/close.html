@@ -1,0 +1,27 @@
+<section id="close" data-transition="fade" style="background:#14213D;color:#F7F6F2;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;justify-content:center;gap:48px">
+<div style="position:absolute;left:0;top:0;width:24px;height:1080px;background:#D2652A"></div>
+<h2 style="font-size:96px;font-weight:600;line-height:1.1;width:1500px">PII stays on the machine. Analysts still get answers.</h2>
+<div style="display:flex;gap:48px">
+<div style="flex:1;display:flex;flex-direction:column;gap:8px;border-top:2px solid #F0A374;padding:24px 0 0 0">
+<h3 style="font-size:32px;font-weight:600">Secure</h3>
+<p style="font-size:24px;line-height:1.45;color:#C9D3E0">0 leaks; the agent cannot reveal; every hop is certificate-bound</p>
+</div>
+<div style="flex:1;display:flex;flex-direction:column;gap:8px;border-top:2px solid #F0A374;padding:24px 0 0 0">
+<h3 style="font-size:32px;font-weight:600">Light on the endpoint</h3>
+<p style="font-size:24px;line-height:1.45;color:#C9D3E0">Inside the 5% CPU budget, about 63 MiB, no added latency</p>
+</div>
+<div style="flex:1;display:flex;flex-direction:column;gap:8px;border-top:2px solid #F0A374;padding:24px 0 0 0">
+<h3 style="font-size:32px;font-weight:600">Reliable</h3>
+<p style="font-size:24px;line-height:1.45;color:#C9D3E0">0 records lost through rotations and key-service outages</p>
+</div>
+</div>
+<p style="font-size:32px;color:#F0A374">Questions and discussion</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#9FB0C6">Secure telemetry tokenization · 19 · Technical specification, proposal and white paper in docs/design</p>
+<aside>KEY MESSAGE: PII stays on the machine, analysts still get answers, and endpoints barely notice.
+• Recap in three words: secure, light, reliable.
+• Repeat the ask: the three decisions from the previous slide.
+LIKELY QUESTIONS:
+• “How does this compare with vendor tokenization?” We haven’t benchmarked vendors. This deck compares against OpenTelemetry’s default redaction processor only.
+• “What if the key service goes down?” Agents keep using their current key for up to 24 hours, then mask. Nothing leaks, and we tested a 130-second outage with zero loss.
+• “When will we have EC2 numbers?” It’s the first item in the test plan.</aside>
+</section>

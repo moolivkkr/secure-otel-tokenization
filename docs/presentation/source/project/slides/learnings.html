@@ -1,0 +1,19 @@
+<section id="learnings" data-transition="fade" style="background:#F7F6F2;color:#14213D;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:40px">
+<p style="font-size:24px;font-weight:600;letter-spacing:3px;text-transform:uppercase;color:#A84A1C">What we learned</p>
+<h2 style="font-size:64px;font-weight:600;line-height:1.15">Five things that broke, and what changed</h2>
+<table style="font-size:24px;color:#14213D;width:1664px">
+<tr style="background:#14213D"><th style="width:36%;color:#F7F6F2;text-align:left">What went wrong</th><th style="width:22%;color:#F7F6F2;text-align:left">How we found it</th><th style="width:42%;color:#F7F6F2;text-align:left">What changed</th></tr>
+<tr style="background:#FDFCFA"><td>A card next to other digits leaked: “qty 42 4111 1111 1111 1111”</td><td>Exhaustive golden corpus</td><td>Separators only at real card groupings; retry inside any rejected match</td></tr>
+<tr style="background:#ECEAE3"><td>A token followed by “-” or “_” could not be revealed</td><td>Round-trip fuzzing</td><td>Tokens end with “~”, outside the base64url alphabet</td></tr>
+<tr style="background:#FDFCFA"><td>Benchmarks gave each processor different rules</td><td>Benchmark review</td><td>Same rules and same bytes, asserted inside the test</td></tr>
+<tr style="background:#ECEAE3"><td>Certificate rotation lost 40% and 58% of records</td><td>Live rotation under load</td><td>Dual-token window: 15,001 of 15,001 delivered</td></tr>
+<tr style="background:#FDFCFA"><td>Tokens issued before their key was registered; a key outage stalled the record path</td><td>Design review, outage test</td><td>Register before first use; rotate in the background; mask only after 24 h</td></tr>
+</table>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 07</p>
+<aside>KEY MESSAGE: Every claim needs a test that can fail. That’s how we found the leaks before anyone else did.
+• The card leak: in “qty 42 4111…”, a card next to other digits slipped through. Unit tests missed it; an exhaustive corpus caught it.
+• Fuzzing found tokens that couldn’t be revealed. A one-character terminator fixed it.
+• Our first benchmarks weren’t fair. Now the test itself proves every processor got the same rules and the same bytes.
+• Rotation loss only showed up live under load: TLS presents the certificate once per connection, and connections live a long time.
+• Takeaway for the room: this rigor is why you can trust every number in the rest of the deck.</aside>
+</section>

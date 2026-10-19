@@ -1,0 +1,29 @@
+<section id="results" data-transition="fade" style="background:#F7F6F2;color:#14213D;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:40px">
+<p style="font-size:24px;font-weight:600;letter-spacing:3px;text-transform:uppercase;color:#A84A1C">The outcome</p>
+<h2 style="font-size:64px;font-weight:600;line-height:1.15">What the final solution delivers</h2>
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:32px">
+<div style="display:flex;flex-direction:column;gap:8px;background:#FDFCFA;padding:36px 40px;border:1px solid #DDD9CF;border-radius:16px">
+<p style="font-size:96px;font-weight:600;line-height:1.05;color:#1F5F94">0 leaks</p>
+<p style="font-size:24px;line-height:1.4;color:#3F4A5C">of 4,230 planted PII values, and in all 36 redacting load runs</p>
+</div>
+<div style="display:flex;flex-direction:column;gap:8px;background:#FDFCFA;padding:36px 40px;border:1px solid #DDD9CF;border-radius:16px">
+<p style="font-size:96px;font-weight:600;line-height:1.05;color:#1F5F94">1.8–9.3×</p>
+<p style="font-size:24px;line-height:1.4;color:#3F4A5C">less agent CPU than OpenTelemetry’s redaction processor, with full authentication (one exception, slide 16)</p>
+</div>
+<div style="display:flex;flex-direction:column;gap:8px;background:#FDFCFA;padding:36px 40px;border:1px solid #DDD9CF;border-radius:16px">
+<p style="font-size:96px;font-weight:600;line-height:1.05;color:#1F5F94">0 lost</p>
+<p style="font-size:24px;line-height:1.4;color:#3F4A5C">15,002 of 15,002 records across live certificate rotations; 12,002 of 12,002 through a key-service outage</p>
+</div>
+<div style="display:flex;flex-direction:column;gap:8px;background:#FDFCFA;padding:36px 40px;border:1px solid #DDD9CF;border-radius:16px">
+<p style="font-size:96px;font-weight:600;line-height:1.05;color:#1F5F94">0.81 ms</p>
+<p style="font-size:24px;line-height:1.4;color:#3F4A5C">warm analyst reveal, with role, case ID, rate limit and an audit record that never holds the value</p>
+</div>
+</div>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 04</p>
+<aside>KEY MESSAGE: Secure, cheaper and lossless: proven, not promised.
+• 0 leaks across 4,230 planted values and all 36 redacting load runs.
+• 1.8–9.3× less agent CPU than OpenTelemetry’s default redaction processor, while doing more work: ours is reversible and fully authenticated.
+• Zero records lost, even through live certificate rotations and a 130-second key-service outage.
+• Reveal in under a millisecond, and every attempt is audited.
+• Get ahead of it: there is one case where the baseline is cheaper. I’ll show it on slide 16.</aside>
+</section>

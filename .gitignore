@@ -4,3 +4,4 @@ _build/
 *.test
 coverage.out
 agent_state/tmp/
+.DS_Store
