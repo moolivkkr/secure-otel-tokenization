@@ -1,0 +1,324 @@
+# User guide
+
+This guide shows how to build, run, configure and operate the tokenization components for the OpenTelemetry Collector. For the design rationale and the full configuration reference, see the [technical specification](design/technical-specification.md) (Appendix C covers the agent, D the gateway, E the detokenizer).
+
+## Contents
+
+1. [How it works](#1-how-it-works)
+2. [Components and builds](#2-components-and-builds)
+3. [Prerequisites](#3-prerequisites)
+4. [Try it on localhost](#4-try-it-on-localhost)
+5. [Configure the tokenize processor](#5-configure-the-tokenize-processor)
+6. [Configure patternredact for traces and metrics](#6-configure-patternredact-for-traces-and-metrics)
+7. [Write your own rule pack](#7-write-your-own-rule-pack)
+8. [Reveal a token](#8-reveal-a-token)
+9. [Monitor it](#9-monitor-it)
+10. [Test and benchmark](#10-test-and-benchmark)
+11. [Moving to production](#11-moving-to-production)
+12. [Troubleshooting](#12-troubleshooting)
+
+## 1. How it works
+
+The agent processes logs on the endpoint before they are sent anywhere. In one pass over each string value, it does three things:
+
+- It **tokenizes** PII that matches a `tokenize` rule. Each value is encrypted with AES-256-GCM under a per-agent, per-class data key, and replaced with a token.
+- It **masks** secrets that match a `mask` rule. The value is replaced with `[REDACTED:<rule-id>]` and can never be recovered.
+- It leaves everything else untouched.
+
+A token looks like this:
+
+```
+tok:card:v1:<index>.<dek-id>.<ciphertext>~
+```
+
+| Part | Meaning |
+| --- | --- |
+| `card` | Data class. Reveal permission is granted per class. |
+| `v1` | Class key version. |
+| `<index>` | HMAC of the value. The same value always gives the same index, so analysts can search and correlate without revealing. |
+| `<dek-id>` | Which data key encrypted it. |
+| `<ciphertext>` | The encrypted value. The token header is bound as associated data. |
+
+Data keys rotate every 4 hours by default, and the agent also creates a new one on every restart. Each data key is wrapped with HPKE (X25519) to the class's public key, then registered with the detokenizer. The agent only ever holds public keys, so it can't reveal anything it has tokenized.
+
+The processor **fails closed**. If a value can't be tokenized (for example, no valid data key), it is masked rather than passed through.
+
+Traces and metrics go through `patternredact`, which masks only. Tokenization applies to logs.
+
+## 2. Components and builds
+
+| Component | Type | Where it runs | Purpose |
+| --- | --- | --- | --- |
+| `tokenize` | processor | agent | Logs: tokenizes PII and masks secrets in one pass |
+| `patternredact` | processor | agent, gateway | Logs, traces, metrics: masks only |
+| `devtokenkeys` | extension | dev only | Key provider using static keys from a local file |
+| `athenzkeys` | extension | agent | Key provider using workload identity |
+| `detokenizer` | service and CLI | central | Holds the wrapped data-key registry, serves class public keys, reveals tokens |
+
+The collector distributions are built with OCB `v0.163.0`. All builds go to `_build/`.
+
+| Distribution | Make target | Use |
+| --- | --- | --- |
+| `redact-dev` | `make build-redact-dev` | Localhost: plain OTLP on loopback, no authentication. Also includes OpenTelemetry's `redactionprocessor`, for side-by-side comparisons. |
+| `cyber-otel-dev` | `make build-cyber-otel-dev` | Endpoint agent: `filelog` and OTLP receivers, `tokenize`, `patternredact`, both key providers. |
+| `gateway-dev` | `make build-gateway-dev` | Gateway: authenticates agents, applies `patternredact`, exports over OTLP. |
+
+All three are **dev builds**. They include the `debug` exporter, and the agent build also includes `devtokenkeys`. See [Moving to production](#11-moving-to-production).
+
+## 3. Prerequisites
+
+- Go 1.26 or later.
+- Network access to the Go module proxy for the first build.
+- `curl` and `python3` for the smoke scripts.
+- For `cyber-otel-dev`, `gateway-dev` and the `live-*` targets: the workload identity components from **identity-platform** and certificates from **pki-platform**, checked out as sibling repositories. The localhost path in section 4 needs neither.
+
+## 4. Try it on localhost
+
+### One command
+
+```sh
+make smoke-tokenize-dev
+```
+
+This builds everything, runs the flow below and prints a `PASS`/`FAIL` line for each check.
+
+### Step by step
+
+Build:
+
+```sh
+make build-redact-dev detokenizer telemetrygen
+mkdir -p _build/dev-keys
+```
+
+**1. Generate dev keys.** This creates `agent.json`, which holds the public and index keys the agent uses, and `service.json`, which holds the private reveal keys that only the detokenizer may hold.
+
+```sh
+_build/detokenizer keygen -agent _build/dev-keys/agent.json -service _build/dev-keys/service.json
+# optional: -classes card,ssn,email,iban,phone   -version 1
+```
+
+**2. Write a reveal policy.** Groups list principals. With no `grants:` section, the `cyber-analyst` group may reveal every class.
+
+```sh
+cat > _build/dev-keys/policy.yaml <<'EOF'
+groups:
+  cyber-analyst: [analyst.alice, analyst.bob]
+# grants:
+#   - group: cyber-analyst
+#     action: reveal
+#     classes: [card, email]     # or ["*"]
+EOF
+```
+
+**3. Start the detokenizer.** By default it listens on `127.0.0.1:8480`.
+
+```sh
+_build/detokenizer serve -keys _build/dev-keys/service.json -policy _build/dev-keys/policy.yaml \
+  -registry _build/dev-keys/registry.jsonl -audit _build/dev-keys/audit.jsonl
+```
+
+**4. Start the collector** in a second terminal:
+
+```sh
+DEV_AGENT_KEYSET=_build/dev-keys/agent.json \
+  _build/redact-dev/otelcol-redact-dev --config distributions/redact-dev/config-tokenize.yaml
+```
+
+**5. Send a log** containing PII and a secret, from a third terminal:
+
+```sh
+_build/telemetrygen logs --otlp-endpoint 127.0.0.1:4317 --otlp-insecure --logs 1 \
+  --body "refund card 4111 1111 1111 1111 for alice.smith@example.com ssn 123-45-6789 via key AKIAABCDEFGHIJKLMNOP"
+```
+
+The collector's `debug` output shows a body like this:
+
+```
+refund card tok:card:v1:…~ for tok:email:v1:…~ ssn tok:ssn:v1:…~ via key [REDACTED:aws-access-key-id]
+```
+
+**6. Reveal a token.** See [section 8](#8-reveal-a-token).
+
+## 5. Configure the tokenize processor
+
+Here is a minimal agent configuration:
+
+```yaml
+extensions:
+  devtokenkeys:                          # dev only; production uses athenzkeys
+    agent_keyset: ${env:DEV_AGENT_KEYSET}
+    registry_endpoint: http://127.0.0.1:8480/v1/deks
+
+processors:
+  tokenize:
+    key_provider: devtokenkeys
+  batch:
+
+service:
+  extensions: [devtokenkeys]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [tokenize, batch]      # put tokenize first, before anything that copies or exports values
+      exporters: [otlp]
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `key_provider` | required | The extension that supplies class keys and registers data keys |
+| `include_pii_pack` | `true` | Built-in PII pack: card, ssn, email, iban, phone are tokenized |
+| `include_credentials_pack` | `true` | Built-in credentials pack: cloud and SaaS keys, tokens, passwords, private keys are masked |
+| `rule_packs` | none | Extra rule pack files (see [section 7](#7-write-your-own-rule-pack)) |
+| `resource_attributes` | `true` | Also scan resource attribute values |
+| `rotation_interval` | `4h` | Data key lifetime. Minimum `1m`. |
+| `max_key_age` | `24h` | How long a data key stays in use if its successor can't be registered. After that, values of that class are masked. Must be at least `rotation_interval`. |
+| `producer` | hostname | Identifies this machine on registered data keys |
+| `max_rules` | `1000` | Upper bound on the rules a pack can make the collector compile |
+| `max_pattern_length` | `4096` | Upper bound on any single regex |
+
+**Keep the credentials pack on.** It costs nothing extra, because both packs run in the same pass, and it catches secrets that end up in logs by accident.
+
+## 6. Configure patternredact for traces and metrics
+
+```yaml
+processors:
+  patternredact:                 # built-in default pack: credentials and PII, all masked
+  # patternredact:
+  #   include_default_pack: false
+  #   rule_packs: [/etc/otel/rules/custom.yaml]
+  #   resource_attributes: true
+
+service:
+  pipelines:
+    traces:  { receivers: [otlp], processors: [patternredact, batch], exporters: [otlp] }
+    metrics: { receivers: [otlp], processors: [patternredact, batch], exporters: [otlp] }
+```
+
+`patternredact` needs either `include_default_pack: true`, which is the default, or at least one entry in `rule_packs`.
+
+## 7. Write your own rule pack
+
+A rule pack is a YAML file. Unknown fields are rejected, so a typo can't silently disable a rule.
+
+```yaml
+name: acme
+version: "1.0.0"
+rules:
+  - id: employee-id
+    class: employee_id            # tokenize: the class selects keys and reveal permission
+    regex: '\bEMP-[0-9]{6}\b'
+    action: tokenize
+  - id: session-cookie
+    regex: '(?i)session=(?P<secret>[A-Za-z0-9]{32})'   # only the "secret" group is replaced
+    action: mask                  # default action
+    replacement: '[REDACTED:session]'
+    scope: [attributes, log_body]
+  - id: high-entropy-blob
+    regex: '\b[A-Za-z0-9+/]{40,}\b'
+    validator: entropy
+    min_entropy: 4.5
+allow:
+  - literal: "4111 1111 1111 1111"    # a known test card, left as is
+  - regex: '^AKIAIOSFODNN7EXAMPLE$'   # must match the whole matched text
+```
+
+| Field | Values |
+| --- | --- |
+| `action` | `mask` (default), `tokenize`, `hash` |
+| `class` | The data class for `tokenize`. Defaults to the rule `id`. The detokenizer must have keys for it: `keygen -classes …`. |
+| `validator` | `luhn`, `card`, `iban`, `us_ssn`, `entropy` (with `min_entropy` in bits per byte). Validators cut false positives. |
+| `scope` | `attributes`, `log_body`, `span_name`, `span_events`. Defaults to all. |
+| `replacement` | Mask text. Defaults to `[REDACTED:<id>]`. |
+
+Then load the pack:
+
+```yaml
+processors:
+  tokenize:
+    key_provider: devtokenkeys
+    rule_packs: [/etc/otel/rules/acme.yaml]
+```
+
+Never put a secret under a `tokenize` rule. A revealable token would hand live credentials to anyone with reveal rights. Credentials belong under `mask`.
+
+The built-in packs are in [internal/patternengine/rulepacks](../internal/patternengine/rulepacks) and make good examples.
+
+## 8. Reveal a token
+
+Each request reveals one token. A case ID is required, every attempt is audited without the value, and each principal is rate-limited (30 reveals a minute by default; set it with `serve -rate`).
+
+**In dev mode**, identity comes from a header and the service only accepts loopback connections:
+
+```sh
+curl -s -H "X-Dev-Principal: analyst.alice" -H "Content-Type: application/json" \
+  -d '{"token":"tok:card:v1:…~","case_id":"CASE-42"}' http://127.0.0.1:8480/v1/reveal
+# {"value":"4111 1111 1111 1111","class":"card","producer":"<host>"}
+```
+
+| Response | Meaning |
+| --- | --- |
+| `200` | Revealed |
+| `400` | Missing case ID, or a malformed token |
+| `403` | The principal isn't granted `reveal` on this class |
+| `429` | Rate limit reached |
+
+**With workload identity**, the analyst authenticates with a workload certificate and a role token, and the CLI handles both:
+
+```sh
+_build/detokenizer reveal -cert analyst.pem -key analyst.key -tenant <tenant> -role cyber-analyst \
+  -zts-url <identity-service-url> -zts-ca <ca.pem> -endpoint https://<detokenizer> -ca <ca.pem> \
+  -case CASE-42 -token 'tok:card:v1:…~'
+```
+
+To pivot without revealing, search your log store for the `<index>` part of a token. Every record carrying the same value shares it.
+
+## 9. Monitor it
+
+Each processor publishes collector internal metrics. The localhost config serves them at `127.0.0.1:8888/metrics`, with health on `:13133`. Values themselves are never recorded.
+
+| Metric | Watch for |
+| --- | --- |
+| `processor_tokenize_tokens` (by `class`) | Tokens issued. A sudden drop to zero can mean logs changed format. |
+| `processor_tokenize_masked` (by `rule_id`) | Secrets masked. A spike usually means a leaking application. |
+| `processor_tokenize_failures` | Values masked because tokenization failed. **Alert on any sustained increase**: usually the key service is unreachable and keys are ageing out. |
+| `processor_tokenize_duration` | Batch processing time (histogram, ms). |
+| `processor_tokenize_bytes_scanned` | Input volume. |
+
+The detokenizer exposes `/healthz` and writes one JSONL audit record per reveal attempt.
+
+## 10. Test and benchmark
+
+| Command | What it does |
+| --- | --- |
+| `make test` | Unit tests for the engine and `patternredact`, with the race detector |
+| `make test-integration` | Golden corpus, long and dense messages, round-trip property tests |
+| `make bench` / `make perf-gate` | Engine benchmarks. `perf-gate` enforces p99 ≤ 10 µs per 1 KiB value with 200 rules. |
+| `make compare` | **Baseline comparison**: no processing vs OpenTelemetry's `redactionprocessor` vs `patternredact` vs `tokenize`, with the same rules on identical logs. Reports leaks, false positives, reversibility and throughput. |
+| `make compare-binary` | The same comparison through the real collector binary over OTLP |
+| `make compare-onepass` | One `tokenize` pass vs a `tokenize` → `patternredact` chain |
+| `make bench-processors` | Processor benchmarks on 100-record batches |
+| `make smoke-redact-dev` / `make smoke-tokenize-dev` | Localhost end-to-end checks |
+| `make load-e2e`, `make live-rotation`, `make live-keyoutage`, `make idperf` | Load matrix and live resilience runs. These need the identity services. |
+
+Results from 16 October 2026 are in [results/2026-10-16](results/2026-10-16). They were measured in the development environment. Repeating the load matrix on target AWS EC2 instance types is part of the wider test plan.
+
+## 11. Moving to production
+
+- **Use production builds.** Write a production manifest that drops `devtokenkeys` and the `debug` exporter. The dev builds must never ship.
+- **Identity and certificates come from the platforms.** Agents, the gateway and the detokenizer authenticate with **workload identity** (identity-platform). Their certificates are issued and rotated by **certificate lifecycle management** (pki-platform). The agent uses `athenzkeys` as its `key_provider`, and the detokenizer runs with `serve -mode athenz`. In the tests, certificate rotation lost no records.
+- **Keep private keys off endpoints.** Reveal keys live only with the detokenizer. Agents hold public and index keys only.
+- **Size for the 5% CPU budget.** At 1,000 logs/s the agent used 1.7% of a 2-vCPU instance for 1 KiB records and 4.0% for 8 KiB records. Peak RSS was 53–118 MiB.
+- **Plan for outages.** If the detokenizer is unreachable at rotation time, agents keep their current data key for up to `max_key_age` (24 h by default), then mask. Nothing is lost or leaked; a 130 s outage lost 0 of 12,002 records.
+- **Expect log growth.** Each tokenized value grows by about 93–100 bytes, roughly +19% on a 1 KiB record with two PII values.
+
+## 12. Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| The collector fails to start with `no rules` | `patternredact` has `include_default_pack: false` and no `rule_packs` |
+| The collector rejects a rule pack | An unknown field (typo), missing `name`/`version`, a bad regex, or a `max_rules`/`max_pattern_length` limit exceeded |
+| Values appear as `[REDACTED:…]` where you expected tokens | Tokenization failed closed: check `processor_tokenize_failures` and whether the detokenizer's `/v1/deks` is reachable |
+| Reveal returns 403 | The principal isn't in a group granted `reveal` on that class |
+| Reveal returns 400 | `case_id` is missing, or the token was truncated (it must end with `~`) |
+| A class has no tokens | The detokenizer has no keys for that class: rerun `keygen -classes …` |
