@@ -1,12 +1,19 @@
 #!/usr/bin/python3
-"""Dataset YAML -> collector configuration for the lakehouse-dev distribution.
+r"""Dataset YAML -> collector configuration for the lakehouse-dev distribution.
 
   gen-collector-config.py --dataset lakehouse/datasets/payments.yaml --input DIR \
       --agent-keyset FILE --registry http://127.0.0.1:18620/v1/deks > payments.collector.yaml
 
-Repeat the four options together for more datasets in one collector. awss3 takes its credentials
-from the process environment, so datasets in one process share one S3 identity: tenants that must
-stay apart run in separate processes (one collector per tenant).
+With an agent identity (mTLS and a bound token, as in production) instead of a static keyset:
+
+  gen-collector-config.py --dataset ... --input DIR --identity DIR --zts-url https://.../zts/v1 --zts-ca FILE \
+      --detokenizer https://... --detokenizer-ca FILE
+
+--identity is the directory where the identity agent keeps cert.pem and key.pem.
+
+Repeat the options together for more datasets in one collector. awss3 takes its credentials from
+the process environment, so datasets in one process share one S3 identity: tenants that must stay
+apart run in separate processes (one collector per tenant).
 """
 import argparse
 import os
@@ -32,7 +39,7 @@ def literal(v):
 
 def build(entries, a):
     receivers, processors, exporters, extensions, pipelines = {}, {}, {}, {}, {}
-    for ds, indir, keyset, registry in entries:
+    for ds, indir, keys in entries:
         inputs = []
         for name, src in ds.sources.items():
             rid = f"file_log/{ds.name}_{name}"
@@ -47,9 +54,10 @@ def build(entries, a):
                 "operators": literal(src.get("operators") or []),
             }
             inputs.append(rid)
-        extensions[f"devtokenkeys/{ds.name}"] = {"agent_keyset": literal(os.path.abspath(keyset)), "registry_endpoint": registry}
+        provider = f"{keys[0]}/{ds.name}"
+        extensions[provider] = literal(keys[1])
         processors[f"tokenize/{ds.name}"] = {
-            "key_provider": f"devtokenkeys/{ds.name}",
+            "key_provider": provider,
             "include_pii_pack": True,
             "include_credentials_pack": True,
             "field_rules": literal(ds.field_rules),
@@ -83,6 +91,22 @@ def build(entries, a):
     }
 
 
+STATIC = ("agent_keyset", "registry")
+IDENTITY = ("identity", "zts_url", "zts_ca", "detokenizer", "detokenizer_ca")
+
+
+def key_providers(a, tenants):
+    """One (extension type, settings) per dataset."""
+    if a.agent_keyset:
+        return [("devtokenkeys", {"agent_keyset": os.path.abspath(k), "registry_endpoint": r})
+                for k, r in zip(a.agent_keyset, a.registry)]
+    return [("athenzkeys", {
+        "cert_file": os.path.join(os.path.abspath(i), "cert.pem"), "key_file": os.path.join(os.path.abspath(i), "key.pem"),
+        "zts_url": u, "zts_ca_file": os.path.abspath(uc), "tenant": t, "role": a.role,
+        "endpoint": d, "ca_file": os.path.abspath(dc)})
+        for t, i, u, uc, d, dc in zip(tenants, a.identity, a.zts_url, a.zts_ca, a.detokenizer, a.detokenizer_ca)]
+
+
 class Dumper(yaml.SafeDumper):
     def ignore_aliases(self, data):
         return True
@@ -91,8 +115,12 @@ class Dumper(yaml.SafeDumper):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name, text in [("dataset", "dataset YAML"), ("input", "directory that holds the source files"),
-                       ("agent-keyset", "agent keyset from `detokenizer keygen`"), ("registry", "data key registration URL (loopback)")]:
-        p.add_argument("--" + name, action="append", required=True, help=text)
+                       ("agent-keyset", "agent keyset from `detokenizer keygen`"), ("registry", "data key registration URL (loopback)"),
+                       ("identity", "directory with the agent's cert.pem and key.pem"), ("zts-url", "ZTS API base URL"),
+                       ("zts-ca", "CA of the ZTS server"), ("detokenizer", "detokenizer base URL (https)"),
+                       ("detokenizer-ca", "CA of the detokenizer")]:
+        p.add_argument("--" + name, action="append", required=name in ("dataset", "input"), help=text)
+    p.add_argument("--role", default="otel-producers", help="Athenz role of the agent")
     p.add_argument("--s3-endpoint", default="http://127.0.0.1:18600")
     p.add_argument("--region", default="us-east-1")
     p.add_argument("--health-port", type=int, default=18630)
@@ -100,12 +128,16 @@ def main():
     p.add_argument("--batch", type=int, default=5000, help="log records per object")
     p.add_argument("--flush", default="30s", help="longest wait before a smaller object is written")
     a = p.parse_args()
-    if len({len(a.dataset), len(a.input), len(a.agent_keyset), len(a.registry)}) != 1:
-        p.error("give --dataset, --input, --agent-keyset and --registry the same number of times")
+    counts = {k: len(getattr(a, k) or []) for k in STATIC + IDENTITY}
+    n = len(a.dataset)
+    if len(a.input) != n or [counts[k] for k in STATIC + IDENTITY] not in ([n, n] + [0] * 5, [0, 0] + [n] * 5):
+        p.error("for each --dataset give --input and either --agent-keyset and --registry, or --identity, --zts-url, "
+                "--zts-ca, --detokenizer and --detokenizer-ca")
     try:
-        entries = [(normalize.load_dataset(d), i, k, r) for d, i, k, r in zip(a.dataset, a.input, a.agent_keyset, a.registry)]
+        datasets = [normalize.load_dataset(d) for d in a.dataset]
     except normalize.DatasetError as e:
         sys.exit(f"error: {e}")
+    entries = list(zip(datasets, a.input, key_providers(a, [d.tenant for d in datasets])))
     if len({e[0].name for e in entries}) != len(entries):
         p.error("the same dataset is given twice")
     if len({e[0].tenant for e in entries}) > 1:
