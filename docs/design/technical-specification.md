@@ -12,7 +12,7 @@ This specification describes how logs are tokenized on each machine, how tokens 
 - An authorized analyst can recover an original value for a named case, through one audited service.
 - Every connection carries a certificate-bound identity; no token or key is written to disk outside dev builds.
 
-**Non-goals.** Tokenizing traces and metrics (they are masked only); multi-tenant isolation; detection that needs dictionaries or machine learning (names, street addresses); format-preserving tokens.
+**Non-goals.** Tokenizing traces and metrics (they are masked only); isolation of several tenants inside one detokenizer process in dev mode (the lakehouse runs one process per tenant); detection that needs dictionaries or machine learning (names, street addresses); format-preserving tokens.
 
 **Glossary.**
 

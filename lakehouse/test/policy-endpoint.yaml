@@ -1,0 +1,11 @@
+# Endpoint security tenant: who may do what with which data class. Used by the e2e test.
+groups:
+  spark-service: [svc.spark-lakehouse]
+  soc-tier1: [tina]
+  cyber-analyst: [alice]
+grants:
+  - {group: spark-service, action: delegate, classes: ["*"]}
+  - {group: soc-tier1, action: reveal, classes: [username]}
+  - {group: soc-tier1, action: search, classes: [username]}
+  - {group: cyber-analyst, action: reveal, classes: [username, sid, person_name, email]}
+  - {group: cyber-analyst, action: search, classes: [username, sid, email]}

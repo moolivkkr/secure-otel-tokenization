@@ -1,0 +1,11 @@
+# Payments tenant. `search` is not granted on card: the index would let a user test guessed numbers.
+groups:
+  spark-service: [svc.spark-lakehouse]
+  fraud-analyst: [frank]
+  payments-investigator: [pam]
+grants:
+  - {group: spark-service, action: delegate, classes: ["*"]}
+  - {group: fraud-analyst, action: reveal, classes: [email, phone, person_name, customer_id, address]}
+  - {group: fraud-analyst, action: search, classes: [email, customer_id]}
+  - {group: payments-investigator, action: reveal, classes: [card, iban, card_expiry, email, phone, person_name, customer_id, address]}
+  - {group: payments-investigator, action: search, classes: [email, customer_id]}

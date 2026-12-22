@@ -4,7 +4,7 @@ BUILD         := $(CURDIR)/_build
 REDACT        := components/processor/patternredactprocessor
 ENGINE        := internal/patternengine
 
-.PHONY: perf-matrix bench-matrix live-keyoutage test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation loadgen load-e2e idperf perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev kmslocal kms-e2e
+.PHONY: perf-matrix bench-matrix live-keyoutage test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation loadgen load-e2e idperf perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev kmslocal kms-e2e build-lakehouse-dev lakehouse-e2e lakehouse-test
 
 test:
 	cd $(ENGINE) && go test -race -cover ./...
@@ -114,3 +114,18 @@ perf-matrix:
 # In-process ns/record for basic vs advanced across size, PII and decoys per record.
 bench-matrix:
 	cd test/perf && go test -run '^$$' -bench Matrix -benchtime 1s -count 3 .
+
+# Lakehouse (lakehouse/README.md): log files -> tokenize -> S3 -> Iceberg -> SELECT detok(...) in Spark.
+build-lakehouse-dev:
+	mkdir -p $(BUILD)
+	cd distributions/lakehouse-dev && go run go.opentelemetry.io/collector/cmd/builder@$(OCB_VERSION) --config manifest.yaml
+
+# Both datasets end to end with reveal keys in kmslocal; needs Docker. ROWS=3000 SEED=42 KEEP=1 to vary.
+lakehouse-e2e: build-lakehouse-dev detokenizer kmslocal
+	lakehouse/test/e2e.sh
+
+# Datasets against their samples, and the generated Databricks SQL against detok.py. No Docker.
+lakehouse-test:
+	/usr/bin/python3 -B lakehouse/samples/endpoint/check.py
+	/usr/bin/python3 -B lakehouse/samples/payments/check.py
+	/usr/bin/python3 -B lakehouse/databricks/build_functions.py --check

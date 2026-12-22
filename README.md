@@ -44,7 +44,8 @@ These were measured in the development environment on 16 October 2026 (45-run lo
 | [services/detokenizer](services/detokenizer) | Key registry and reveal service, plus a CLI (`keygen`, `kms-setup`, `agent-keyset`, `serve`, `reveal`) |
 | [internal/tokencrypto](internal/tokencrypto) | Token format and HPKE data-key wrapping (ML-KEM-1024 + P-384) |
 | [internal/kmskeys](internal/kmskeys) | Reveal keys held in AWS KMS, and `kmslocal`, a local KMS speaking the AWS KMS protocol (development only) |
-| [distributions](distributions) | Collector builds: `redact-dev` (localhost), `cyber-otel-dev` (agent), `gateway-dev` |
+| [distributions](distributions) | Collector builds: `redact-dev` (localhost), `cyber-otel-dev` (agent), `gateway-dev`, `lakehouse-dev` (files to S3) |
+| [lakehouse](lakehouse) | Telemetry in Iceberg on S3, with tokens revealed inside a Spark `SELECT` according to the signed-in user |
 | [test](test) | Integration, comparison, performance and load tests |
 | [docs](docs) | User guide, design documents, presentation and raw results |
 
@@ -72,6 +73,14 @@ make kms-e2e
 ```
 
 This uses `kmslocal`, a local KMS that speaks the AWS KMS protocol, and checks the key-admin/service split. Switching to AWS KMS is configuration only (standard AWS region, endpoint and credential settings); see [KMS: local and AWS](docs/user-guide.md#kms-local-and-aws).
+
+To store telemetry in Iceberg tables and reveal tokens from Spark SQL (endpoint security and payment logs, needs Docker):
+
+```sh
+make lakehouse-e2e
+```
+
+See [lakehouse/README.md](lakehouse/README.md). This runs on open-source Spark; the Databricks deployment is designed but has not been run.
 
 For the manual steps, configuration, rule packs, revealing tokens, metrics and production deployment, see the **[user guide](docs/user-guide.md)**.
 

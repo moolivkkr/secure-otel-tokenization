@@ -315,6 +315,10 @@ _build/detokenizer reveal -cert analyst.pem -key analyst.key -tenant <tenant> -r
 
 To pivot without revealing, search your log store for the `<index>` part of a token. Every record carrying the same value shares it.
 
+### Many tokens at once, from Spark
+
+`/v1/reveal` also takes a batch: `{"case_id","on_behalf_of","query_id","tokens":[...]}`, up to 5,000 tokens. A service with the `delegate` action sends it for a user, and the user's own grants decide what is revealed. The Spark functions `detok` and `detok_text` use it; see [lakehouse/README.md](../lakehouse/README.md) and the exact contract in [lakehouse/CONTRACTS.md](../lakehouse/CONTRACTS.md).
+
 ## 9. Monitor it
 
 Each processor publishes collector internal metrics. The localhost config serves them at `127.0.0.1:8888/metrics`, with health on `:13133`. Values themselves are never recorded.
