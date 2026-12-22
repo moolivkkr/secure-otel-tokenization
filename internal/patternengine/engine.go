@@ -559,7 +559,13 @@ func (e *Engine) Redact(s string, scope Scope, st *Stats) (string, bool) {
 		return s, false
 	}
 
-	// Stage 3: resolve overlaps (earliest start, then longest, then rule order) and rewrite once.
+	// Stage 3: resolve overlaps and rewrite once. Overlapping spans form a cluster; the winner is
+	// the earliest start, then longest, then rule order. A cluster is never partly left in
+	// cleartext, and a secret never ends up inside a revealable token:
+	//   - any mask/hash span in the cluster: the first one replaces the cluster's whole extent
+	//     (postgres://u:pw@db.example.com: url-credentials beats email, which would tokenize pw);
+	//   - only tokenize spans: the winner is tokenized when it covers the extent, otherwise the
+	//     extent is masked (tokenizing it would put another class's value under the winner's keys).
 	slices.SortFunc(spans, func(a, b span) int {
 		if a.start != b.start {
 			return a.start - b.start
@@ -572,16 +578,32 @@ func (e *Engine) Redact(s string, scope Scope, st *Stats) (string, bool) {
 	var out strings.Builder
 	out.Grow(len(s))
 	prev := 0
-	for _, sp := range spans {
-		if sp.start < prev {
-			continue
+	for i := 0; i < len(spans); {
+		win, end, masker := spans[i], spans[i].end, -1
+		j := i
+		for ; j < len(spans) && spans[j].start < end; j++ {
+			end = max(end, spans[j].end)
+			if masker < 0 && e.rules[spans[j].rule].action != ActionTokenize {
+				masker = j
+			}
 		}
-		out.WriteString(s[prev:sp.start])
-		out.WriteString(e.replace(&e.rules[sp.rule], s[sp.start:sp.end], st))
-		prev = sp.end
+		out.WriteString(s[prev:win.start])
+		rule := win.rule
+		switch {
+		case masker >= 0:
+			rule = spans[masker].rule
+			out.WriteString(e.replace(&e.rules[rule], s[win.start:end], st))
+		case end == win.end:
+			out.WriteString(e.replace(&e.rules[rule], s[win.start:end], st))
+		default:
+			out.WriteString("[REDACTED:")
+			out.WriteString(e.rules[rule].id)
+			out.WriteString("]")
+		}
 		if st != nil {
-			st.Matches[sp.rule]++
+			st.Matches[rule]++
 		}
+		prev, i = end, j
 	}
 	out.WriteString(s[prev:])
 	if st != nil {

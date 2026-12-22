@@ -275,6 +275,38 @@ func TestScopeAndOverlap(t *testing.T) {
 	}
 }
 
+// Overlapping matches never leave part of a match in cleartext, and a secret never becomes a
+// revealable token: a mask span in an overlap masks the whole overlap.
+func TestOverlapPrefersMask(t *testing.T) {
+	pii, _ := ParseRulePack(rulepacks.PII)
+	cred, _ := ParseRulePack(rulepacks.Credentials)
+	e, err := Compile([]*RulePack{pii, cred}, Options{Tokenizer: fakeTokenizer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]string{
+		"dial postgres://svc_app:Sup3rS3cret@db.internal.example.com:5432/app": "dial postgres://svc_app:[REDACTED:url-credentials]:5432/app",
+		"password=alice@example.com":           "password=[REDACTED:password-assignment]",
+		"secret=hunter2 email bob@example.com": "secret=[REDACTED:password-assignment] email tok_email_B",
+	}
+	for in, want := range cases {
+		if got, _ := e.Redact(in, ScopeLogBody, nil); got != want {
+			t.Errorf("Redact(%q)\n got  %q\n want %q", in, got, want)
+		}
+	}
+	// Two tokenize rules whose overlap neither covers: mask the extent rather than tokenize it.
+	e, err = Compile(packOf(
+		RuleSpec{ID: "a", Class: "a", Regex: `AAA[0-9]+`, Action: "tokenize"},
+		RuleSpec{ID: "b", Class: "b", Regex: `[0-9]+BBB`, Action: "tokenize"},
+	), Options{Tokenizer: fakeTokenizer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.Redact("x AAA123BBB y", ScopeLogBody, nil); got != "x [REDACTED:a] y" {
+		t.Errorf("got %q", got)
+	}
+}
+
 func TestStats(t *testing.T) {
 	e := defaultEngine(t, Options{})
 	st := e.NewStats()
@@ -448,7 +480,7 @@ func TestProtectedSpans(t *testing.T) {
 	protect := regexp.MustCompile(`tok:[a-z]+:[A-Za-z0-9_-]+`)
 	e, err := Compile(packOf(
 		RuleSpec{ID: "card", Regex: `\b[0-9]{16}\b`, Class: "card", Action: "tokenize"},
-		RuleSpec{ID: "digits", Regex: `[0-9]{4,}`}, // same span as card: earlier rule wins the tie
+		RuleSpec{ID: "digits", Regex: `\b[0-9]{5}\b`},
 	), Options{Protect: protect, Tokenizer: fakeTokenizer{}})
 	if err != nil {
 		t.Fatal(err)
