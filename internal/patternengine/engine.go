@@ -407,10 +407,32 @@ func (e *Engine) findRunsMulti(s string, live uint64, runs [][]window) {
 }
 
 // containsAnyFold reports whether w contains one of lits (ASCII-lowercased) ignoring ASCII case.
+// Candidate positions come from IndexByte on the first byte's two cases, so most of w is skipped
+// at memchr speed.
 func containsAnyFold(w string, lits []string) bool {
 	for _, l := range lits {
+		if len(l) == 0 {
+			return true
+		}
+		lo, up := l[0], l[0]
+		if lo >= 'a' && lo <= 'z' {
+			up = lo - ('a' - 'A')
+		}
 		for i := 0; i+len(l) <= len(w); i++ {
-			j := 0
+			k := strings.IndexByte(w[i:], lo)
+			if up != lo {
+				if ku := strings.IndexByte(w[i:], up); ku >= 0 && (k < 0 || ku < k) {
+					k = ku
+				}
+			}
+			if k < 0 {
+				break
+			}
+			i += k
+			if i+len(l) > len(w) {
+				break
+			}
+			j := 1
 			for j < len(l) && lowerASCII(w[i+j]) == l[j] {
 				j++
 			}

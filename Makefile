@@ -4,7 +4,7 @@ BUILD         := $(CURDIR)/_build
 REDACT        := components/processor/patternredactprocessor
 ENGINE        := internal/patternengine
 
-.PHONY: live-keyoutage test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation loadgen load-e2e idperf perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
+.PHONY: perf-matrix bench-matrix live-keyoutage test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation loadgen load-e2e idperf perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
 
 test:
 	cd $(ENGINE) && go test -race -cover ./...
@@ -96,3 +96,13 @@ load-e2e: build-cyber-otel-dev build-gateway-dev identity-agent detokenizer load
 idperf: build-cyber-otel-dev identity-agent detokenizer
 	cd test/idperf && go build -o $(BUILD)/idperf .
 	scripts/idperf-local.sh
+
+# Endpoint resource matrix: none vs basic vs advanced tokenization, agent in a container under a hard
+# CPU limit (1/2/4 cores), loads, sizes, valid PII and decoys. Needs Docker. Results:
+# _build/perf/results.jsonl. Override DURATION, CONFIGS or PLAN_FILE (see the script).
+perf-matrix:
+	scripts/perf-matrix.sh
+
+# In-process ns/record for basic vs advanced across size, PII and decoys per record.
+bench-matrix:
+	cd test/perf && go test -run '^$$' -bench Matrix -benchtime 1s -count 3 .

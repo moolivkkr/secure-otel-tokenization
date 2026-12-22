@@ -276,13 +276,14 @@ suppressions:
     suppress_in_url: true                   # after a scheme://
     suppress_in_file_path: true
     suppress_inside_patterns:               # inside a match, or its "zone" group
-      - '\barn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:(?P<zone>[0-9]{12}):'
+      - 'arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:(?P<zone>[0-9]{12}):'
 ```
 
 The rules for suppressions:
 
 - **Secrets are protected.** A suppression with no `applies_to_entity_types` covers every tokenize and hash rule, but never a mask rule. Suppressing a secret pattern by its context would let a credential through, so a mask rule is only suppressed when it is named explicitly.
 - **Prefer narrow zones.** `suppress_in_url` stops a value being tokenized anywhere in a URL after the scheme, including an email address in a query string. Use `suppress_inside_patterns` with a `zone` group to exempt just one field. The built-in PII pack does this for the 12-digit account field of an ARN, so a session email in the same ARN is still tokenized.
+- **Start inside patterns with a literal.** An inside pattern is searched across the whole value, once per value that has a candidate match. Values without the pattern's required literal (`arn:aws` above) skip it entirely. When the literal is present, a pattern that *starts* with it lets Go's regex engine jump straight to each occurrence. A leading `\b` or character class makes it step through every byte instead: on an 8 KiB value, the ARN pattern took 0.8 µs without `\b` and 83 µs with it.
 - **Composer fields with no meaning here are rejected, not ignored.** That covers scoring (`score_penalty`, `confidence_delta`, `penalize`) and email, HTML or code-block structure. A rule pack that sets them fails to load.
 
 ## 8. Reveal a token

@@ -39,4 +39,4 @@ suppressions:
   - id: aws-arn-account-id
     description: AWS account ID field of an ARN
     suppress_inside_patterns:
-      - '\barn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:(?P<zone>[0-9]{12}):'
+      - 'arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:(?P<zone>[0-9]{12}):'

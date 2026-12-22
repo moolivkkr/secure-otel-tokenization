@@ -256,3 +256,34 @@ func TestFPCompileErrors(t *testing.T) {
 }
 
 func fpPack(rules ...RuleSpec) *RulePack { return packOf(rules...)[0] }
+
+func TestContainsAnyFold(t *testing.T) {
+	cases := []struct {
+		w    string
+		lits []string
+		want bool
+	}{
+		{"x ARN:AWS:iam", []string{"arn:aws"}, true},
+		{"x arn:aw", []string{"arn:aws"}, false},
+		{"aaaaarn:aws", []string{"arn:aws"}, true},
+		{"Arn:Aws", []string{"arn:aws"}, true},
+		{"no match here", []string{"zzz", "here"}, true},
+		{"abc", []string{"abcd"}, false},
+		{"#1 tok:x", []string{"tok:"}, true},
+		{"a-b-c", []string{"-c"}, true},
+		{"", []string{"a"}, false},
+	}
+	for _, c := range cases {
+		if got := containsAnyFold(c.w, c.lits); got != c.want {
+			t.Errorf("containsAnyFold(%q, %q) = %v", c.w, c.lits, got)
+		}
+	}
+	// Against the obvious implementation on random input.
+	for i := range 2000 {
+		w := strings.Repeat("aRn:aWs-", i%5) + strings.Repeat("xA", i%7) + "ar"
+		lit := []string{"arn:aws", "xa", "rx"}[i%3]
+		if got, want := containsAnyFold(w, []string{lit}), strings.Contains(strings.ToLower(w), lit); got != want {
+			t.Fatalf("containsAnyFold(%q, %q) = %v, want %v", w, lit, got, want)
+		}
+	}
+}

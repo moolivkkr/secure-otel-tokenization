@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 )
@@ -55,6 +56,9 @@ type suppression struct {
 	inURL, inPath          bool
 	inside                 []*regexp.Regexp
 	insideZone             []int // per inside regex: index of group "zone", 0 = whole match
+	// insideLits: per inside regex, literals one of which every match contains; nil = none known.
+	// A value without any skips that regex, so values without an ARN never pay for the ARN scan.
+	insideLits [][]string
 }
 
 func compileFP(s RuleSpec, maxPattern int) (*fpChecks, error) {
@@ -169,6 +173,13 @@ func compileSuppression(s SuppressionSpec, maxPattern int) (suppression, error) 
 	}
 	for _, re := range p.inside {
 		p.insideZone = append(p.insideZone, max(re.SubexpIndex("zone"), 0))
+		var lits []string
+		if ast, err := syntax.Parse(re.String(), syntax.Perl); err == nil {
+			if l, unsafe, ok := requiredLiterals(ast); ok && !unsafe {
+				lits = l
+			}
+		}
+		p.insideLits = append(p.insideLits, lits)
 	}
 	if p.prefixDist, err = distance(s.PrefixDistance, defaultPrefixDistance, "prefix_distance"); err != nil {
 		return p, err
@@ -306,6 +317,9 @@ func (e *Engine) zones(si int, s string, sc *scratch) []window {
 	p := &e.supps[si]
 	zs := sc.zones[si][:0]
 	for i, re := range p.inside {
+		if lits := p.insideLits[i]; lits != nil && !containsAnyFold(s, lits) {
+			continue
+		}
 		g := 2 * p.insideZone[i]
 		for _, loc := range re.FindAllStringSubmatchIndex(s, -1) {
 			if loc[g] >= 0 {
