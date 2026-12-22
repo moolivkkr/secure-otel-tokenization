@@ -222,7 +222,8 @@ class Tokenizer:
 def valid(validator, v):
     d = re.sub(r"[ -]", "", v)
     if validator == "card":
-        return 13 <= len(d) <= 19 and re.match(r"4|5[1-5]|2[2-7]|3[04-9]|6[0245]", d) is not None and sum(sum(divmod(int(c) * (1 + i % 2), 10)) for i, c in enumerate(reversed(d))) % 10 == 0
+        return 13 <= len(d) <= 19 and (d[0] == "4" or len(d) == 16 and (51 <= int(d[:2]) <= 55 or 2221 <= int(d[:4]) <= 2720) or len(d) == 15 and d[:2] in ("34", "37")
+            or re.match(r"6011|65|64[4-9]|35[3-8]|352[89]|3[689]|30[0-5]|62", d) is not None) and sum(sum(divmod(int(c) * (1 + i % 2), 10)) for i, c in enumerate(reversed(d))) % 10 == 0
     if validator == "iban":
         return int("".join(str(int(c, 36)) for c in d[4:] + d[:4])) % 97 == 1
     return True
@@ -238,10 +239,41 @@ def strings(node, fn):
 
 # ---- checks
 
-def run(spec, ds, rows):
-    print(f"-- --rows {rows}")
+def when(row):
+    v = row["event_time"]
+    return v if v.tzinfo else v.replace(tzinfo=dt.timezone.utc)
+
+
+def population(tables, planted, args):
+    """--people and --days: everyone is in the directory; load has peaks."""
+    n, days = int(args[1]), int(args[3])
+    users = tables["user_directory"]
+    known = {r["user_sid_idx"] for r in users}
+    check(len({r["user_name_idx"] for r in users}) >= n and len({r["user_full_name_idx"] for r in users}) >= n and len(known) >= n, f"directory holds {n} different people")
+    auth = [r for r in tables["authentication"] if r["source"] == "windows_security"]
+    miss = [r for r in auth if r["user_sid_idx"] and r["user_sid_idx"] not in known]
+    check(len(miss) <= 5, "logons join to user_directory by SID (all but local and computer accounts)", len(miss))
+    span = [when(r) for r in auth]
+    check(max(span) - min(span) > dt.timedelta(days=days - 1), f"events cover {days} days", (min(span), max(span)))
+    day, night = sum(8 <= t.hour < 17 for t in span) / 9, sum(t.hour < 7 for t in span) / 7
+    check(day > 3 * night, "office hours are busier than nights", (day, night))
+    by = {}
+    for r in auth:
+        by[r["user_name_idx"]] = by.get(r["user_name_idx"], 0) + 1
+    top = sorted(by.values(), reverse=True)
+    check(sum(top[:len(top) // 10]) > 0.3 * sum(top), "a tenth of the accounts makes over 30% of the logons", (sum(top[:len(top) // 10]), sum(top)))
+
+
+def digest(*args):
     with tempfile.TemporaryDirectory() as folder:
-        subprocess.run([sys.executable, os.path.join(HERE, "generate.py"), "--out", folder, "--rows", str(rows)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([sys.executable, os.path.join(HERE, "generate.py"), "--out", folder, *args], check=True, stdout=subprocess.DEVNULL)
+        return {n: hashlib.sha256(open(os.path.join(folder, n), "rb").read()).hexdigest() for n in sorted(os.listdir(folder))}
+
+
+def run(spec, ds, rows, *more):
+    print(f"-- --rows {rows} {' '.join(more)}")
+    with tempfile.TemporaryDirectory() as folder:
+        subprocess.run([sys.executable, os.path.join(HERE, "generate.py"), "--out", folder, "--rows", str(rows), *more], check=True, stdout=subprocess.DEVNULL)
         with open(os.path.join(folder, "planted.json"), encoding="utf-8") as f:
             planted = json.load(f)
         records = list(read(spec, folder))
@@ -302,11 +334,25 @@ def run(spec, ds, rows):
             check(n == {w["count"]}, f"{name}: {w['table']}/{w['source']} {w['column']}", n)
         total = sum(1 for t, rs in tables.items() for r in rs for c, v in r.items() if c.endswith("_idx") and v == index(cls, P[name][cls]))
         check(total == sum(w["count"] for w in P[name]["rows"]), f"{name}: no other row has this index", total)
+    stamp = lambda x: dt.datetime.fromisoformat(x.replace("Z", "+00:00"))  # noqa: E731
+    D = P["demo_incident"]
+    for w in D["steps"]:
+        hit = [r for r in tables[w["table"]] if r["source"] == w["source"] and all(r[c] == v for c, v in w["equals"].items()) and all(r[c] == index(v["class"], v["value"]) for c, v in w["idx"].items())]
+        inside = [r for r in hit if stamp(w["from"]) <= when(r) < stamp(w["to"])]
+        check(len(inside) == w["count"], f"incident: {w['step']}", (len(inside), w["count"]))
+    spray = [r for r in tables["authentication"] if r["src_endpoint_ip_idx"] == index("ip", D["spray_ip"])]
+    check(len({r["user_name_idx"] for r in spray}) == D["sprayed_accounts"] and len(spray) == 93, "incident: accounts sprayed", len(spray))
+    for v in ("workstation", "server", "linux_server", "gateway"):  # nothing but the incident on its machines
+        out_of = [r for t, rs in tables.items() if "device_hostname_idx" in rs[0] and t != "user_directory" for r in rs
+                  if r["device_hostname_idx"] == index("hostname", D[v]) and not stamp(D["from"]) <= when(r) < stamp(D["to"])]
+        check(not out_of, f"incident: no other event on its {v}", len(out_of))
+    if more:
+        population(tables, planted, more)
     clear = "\n".join(TOKEN.sub("", x) for x in texts)
     gone = [v for v in P["near_misses"] if json.dumps(v, ensure_ascii=False)[1:-1] not in clear]
     check(not gone, f"{len(P['near_misses'])} near misses stay clear", gone)
     low = clear.lower()
-    short = [v for v in P["short_hostnames"] if re.search(r"(?<![a-z0-9])" + v + r"(?![a-z0-9])", low)]
+    short = [v for v in planted["short_hostnames"] if re.search(r"(?<![a-z0-9])" + v + r"(?![a-z0-9])", low)]
     check(not short, "short host names are gone, as whole words", short)
     wrong = {(t, c.name) for t, table in ds.tables.items() for c in table.columns.values() if c.cls for r in tables[t]
              for m in TOKEN.finditer(r[c.name + "_tok"] or "") if m[1] != c.cls or TOKEN.fullmatch(r[c.name + "_tok"]) is None}
@@ -376,7 +422,10 @@ def main():
     for p in pats:
         re.compile(p)
     check(all(re.compile(r["pattern"]).groups == 1 for r in spec["field_rules"] if "pattern" in r), f"{len(pats)} regexes compile; field patterns have one group")
-    check(run(spec, ds, 0) == run(spec, ds, 2000), "persona facts do not depend on --rows")
+    demo = ("--people", "300", "--days", "10")
+    facts = [run(spec, ds, 0), run(spec, ds, 2000), run(spec, ds, 3000, *demo)]
+    check(facts[0] == facts[1] == facts[2], "persona facts do not depend on --rows, --people and --days")
+    check(digest("--rows", "500", *demo) == digest("--rows", "500", *demo), "same arguments, same bytes")
     print(f"{len(failures)} failures")
     return 1 if failures else 0
 
