@@ -48,8 +48,8 @@ services:
       SPARK_MASTER: "${LAKE_SPARK_MASTER:-local[4]}"
       SPARK_DRIVER_MEMORY: "${LAKE_SPARK_DRIVER_MEM:-4g}"
       S3_ENDPOINT: http://s3:7070
-      DETOK_URL: ${DETOK_URL_ENDPOINT:-http://host.docker.internal:18610}
-      DETOK_ALLOW_INSECURE_DEV: "1"
+      DETOK_URL: ${DETOK_URL_ENDPOINT:-https://host.docker.internal:18610}
+      DETOK_CA_FILE: /run/detok-ca.pem
 
   spark-payments:
     <<: *spark
@@ -59,8 +59,8 @@ services:
       SPARK_MASTER: "${LAKE_SPARK_MASTER:-local[4]}"
       SPARK_DRIVER_MEMORY: "${LAKE_SPARK_DRIVER_MEM:-4g}"
       S3_ENDPOINT: http://s3:7070
-      DETOK_URL: ${DETOK_URL_PAYMENTS:-http://host.docker.internal:18620}
-      DETOK_ALLOW_INSECURE_DEV: "1"
+      DETOK_URL: ${DETOK_URL_PAYMENTS:-https://host.docker.internal:18620}
+      DETOK_CA_FILE: /run/detok-ca.pem
 
 networks:
   lake: {}

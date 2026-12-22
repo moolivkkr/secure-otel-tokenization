@@ -1,11 +1,7 @@
-# Endpoint security tenant: who may do what with which data class. Used by the e2e test.
-groups:
-  spark-service: [svc.spark-lakehouse]
-  soc-tier1: [tina]
-  cyber-analyst: [alice]
+# Endpoint security tenant: who may do what with which data class. Used by the e2e test and the demo.
+# Users sign in with their own workload identity; the group is the Athenz role in their token.
 grants:
-  - {group: spark-service, action: delegate, classes: ["*"]}
-  - {group: soc-tier1, action: reveal, classes: [username]}
-  - {group: soc-tier1, action: search, classes: [username]}
-  - {group: cyber-analyst, action: reveal, classes: [username, sid, person_name, email]}
-  - {group: cyber-analyst, action: search, classes: [username, sid, email]}
+  - {group: soc-tier1, action: reveal, classes: [username, hostname, ip]}
+  - {group: soc-tier1, action: search, classes: [username, hostname, ip]}
+  - {group: cyber-analyst, action: reveal, classes: [username, sid, person_name, email, hostname, ip, device_id, address_part, contact_part]}
+  - {group: cyber-analyst, action: search, classes: [username, sid, email, hostname, ip, device_id]}

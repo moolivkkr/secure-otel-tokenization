@@ -1,11 +1,7 @@
-# Payments tenant. `search` is not granted on card: the index would let a user test guessed numbers.
-groups:
-  spark-service: [svc.spark-lakehouse]
-  fraud-analyst: [frank]
-  payments-investigator: [pam]
+# Payments tenant. `search` is not granted on card or iban: the index would let a user test guessed numbers.
+# Users sign in with their own workload identity; the group is the Athenz role in their token.
 grants:
-  - {group: spark-service, action: delegate, classes: ["*"]}
-  - {group: fraud-analyst, action: reveal, classes: [email, phone, person_name, customer_id, address]}
-  - {group: fraud-analyst, action: search, classes: [email, customer_id]}
-  - {group: payments-investigator, action: reveal, classes: [card, iban, card_expiry, email, phone, person_name, customer_id, address]}
-  - {group: payments-investigator, action: search, classes: [email, customer_id]}
+  - {group: fraud-analyst, action: reveal, classes: [email, phone, person_name, customer_id, address, address_part, contact_part, ip, device_id, device_part]}
+  - {group: fraud-analyst, action: search, classes: [email, customer_id, ip, device_id]}
+  - {group: payments-investigator, action: reveal, classes: [card, card_part, card_expiry, iban, iban_part, hostname, email, phone, person_name, customer_id, address, address_part, contact_part, ip, device_id, device_part]}
+  - {group: payments-investigator, action: search, classes: [email, customer_id, ip, device_id]}

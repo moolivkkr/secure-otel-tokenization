@@ -3,6 +3,7 @@
   checks.py check|cap <tenant>
 """
 import json
+import os
 import sys
 
 import normalize
@@ -32,23 +33,34 @@ def strings(v):
 
 def leaks(texts, planted):
     """Planted values present in clear. Tokens are removed first: ciphertext is random text."""
-    blob = normalize.TOKEN.sub("~", "\n".join(texts)).lower()
+    blob = "\n".join({normalize.TOKEN.sub("~", t).lower() for t in texts})
+    grams = {blob[i:i + 6] for i in range(len(blob) - 5)}   # most values are ruled out without a scan
     values = [(c, v) for c, vs in planted["sensitive"].items() for v in vs] + [("never", v) for v in planted["never_revealable"]]
-    return [(c, v) for c, v in values if v.lower() in blob]
+    return [(c, v) for c, v in values if (len(v) < 6 or v.lower()[:6] in grams) and v.lower() in blob]
 
 
 class Lake:
     def __init__(self):
         self.ds = normalize.load_dataset(f"/datasets/{DATASET[TENANT]}.yaml")
         self.spark = session.build("e2e")
+        self.user = None
         self.fq = f"{TENANT}.{self.ds.namespace}"
 
     def q(self, sql, user=None):
         sql = sql.replace("$", self.fq + ".")
         if user is None:
             return [r.asDict(recursive=True) for r in self.spark.sql(sql).collect()]
-        with detok.as_user(self.spark, user):
-            return [r.asDict(recursive=True) for r in self.spark.sql(sql).collect()]
+        self.sign_in(user)
+        return [r.asDict(recursive=True) for r in self.spark.sql(sql).collect()]
+
+    def sign_in(self, user):
+        """The functions of the session belong to the owner of one credential; tests switch owners."""
+        if user != self.user:
+            detok.register(self.spark, self.config(user))
+            self.user = user
+
+    def config(self, user):
+        return detok.config_from_env(credential_dir=f"/creds/{user}")
 
     def error(self, sql, user):
         try:
@@ -58,8 +70,15 @@ class Lake:
         return None
 
     def idx(self, cls, value, user):
-        with detok.as_user(self.spark, user):
-            return detok.token_index(cls, value, spark=self.spark)
+        return detok.token_index(cls, value, self.config(user), self.spark)
+
+    def rows_by_index(self, facts, cls, value, user, label):
+        """facts: [{table, column, source, count}]: the same index finds the value in every table."""
+        ix, got = self.idx(cls, value, user), []
+        for f in facts:
+            n = self.q(f"SELECT count(*) n FROM ${f['table']} WHERE {f['column']} = '{ix}' AND source = '{f['source']}'")[0]["n"]
+            got.append(n)
+        check(got == [f["count"] for f in facts], f"{label}: one index finds it in {len(facts)} places", (got, facts))
 
 
 def storage(lake, planted):
@@ -80,14 +99,24 @@ def storage(lake, planted):
     who, some = ("alice", "authentication") if TENANT == "endpoint" else ("pam", "payment_events")
     seen = lake.q(f"SELECT detok_text(message, '{CASE[TENANT]}') m FROM ${some}", who)
     check(leaks([r["m"] or "" for r in seen], planted), "the leak check does find values once they are revealed")
+    partial = []
     for t, tab in lake.ds.tables.items():
         empty = [c for c, _, _ in tab.schema if all(r[c] is None for r in rows[t])]
         check(rows[t] and not empty, f"{t}: {len(rows[t])} rows, {len(tab.schema)} columns, each filled somewhere", empty)
         for c in tab.columns.values():
-            if c.cls:
+            if c.cls and not c.indexed:
+                stored = [r[c.name + "_tok"] for r in rows[t] if r[c.name + "_tok"]]
+                bad = [v for v in stored if not normalize.TOKEN.fullmatch(v) or normalize.TOKEN.fullmatch(v)[2]]
+                if bad or c.name + "_idx" in rows[t][0]:
+                    check(False, f"{t}.{c.name}: a partial value is in clear or can be linked", bad[:3])
+                partial.append(c.name)
+            elif c.cls:
                 wrong = [r[c.name + "_tok"][:14] for r in rows[t] if r[c.name + "_idx"] and not r[c.name + "_tok"].startswith(f"tok:{c.cls}:")]
                 if wrong:
                     check(False, f"{t}.{c.name}: token of another class", wrong[:3])
+    check(partial, f"{len(partial)} columns with partial values: tokens only, none has an index")
+    idx_less = [m[0] for x in texts for m in normalize.TOKEN.finditer(x) if m[1] in lake.ds.no_index_classes and m[2]]
+    check(not idx_less, "no token of a partial value carries an index, in text neither", idx_less[:2])
     reasons = {r["reason"] for r in rows[normalize.UNMAPPED_TABLE]}
     check(reasons == {"no_route"}, "unmapped records only lack a route; no bad values", reasons)
     return rows
@@ -128,9 +157,10 @@ def endpoint(lake, planted, rows):
 
     s = p["sid_only"]
     # As-of join: the newest directory version not after the event.
+    hx = lake.idx("hostname", s["device_hostname"], "alice")
     sql = f"""SELECT e.user_name_tok event_name, detok(d.user_name_tok, '{case}') u, detok(d.user_full_name_tok, '{case}') n, detok(e.user_sid_tok, '{case}') s
               FROM $account_change e JOIN $user_directory d ON d.user_sid_idx = e.user_sid_idx AND d.valid_from <= e.event_time
-              WHERE e.user_name_tok IS NULL AND e.metadata_event_code = '{s['event_code']}' AND e.device_hostname = '{s['device_hostname']}'
+              WHERE e.user_name_tok IS NULL AND e.metadata_event_code = '{s['event_code']}' AND e.device_hostname_idx = '{hx}'
               AND d.valid_from = (SELECT max(v.valid_from) FROM $user_directory v WHERE v.user_sid_idx = e.user_sid_idx AND v.valid_from <= e.event_time)"""
     r = lake.q(sql, "alice")
     check([(x["event_name"], x["u"], x["n"], x["s"]) for x in r] == [(None, s["resolves_to_username"], s["resolves_to_person_name"], s["sid"])],
@@ -142,19 +172,27 @@ def endpoint(lake, planted, rows):
     check({x["u"].lower() for x in r} == {m["old_username"], m["new_username"]}, "a renamed user: one SID, both logon names", r)
 
     f = p["brute_force"]
-    bx = lake.idx("username", f["username"], "tina")
-    r = lake.q(f"""SELECT count_if(status_id = 2) f, count_if(status_id = 1) s, detok(first(user_name_tok), '{case}') u
-                   FROM $authentication WHERE user_name_idx = '{bx}' AND src_endpoint_ip = '{f['src_endpoint_ip']}'""", "tina")
-    check(r == [{"f": f["failures"], "s": f["successes"], "u": f["username"]}], "soc-tier1 finds the brute force and the user name", r)
+    bx, ax = lake.idx("username", f["username"], "tina"), lake.idx("ip", f["src_endpoint_ip"], "tina")
+    r = lake.q(f"""SELECT count_if(status_id = 2) f, count_if(status_id = 1) s, detok(first(user_name_tok), '{case}') u,
+                   detok(first(src_endpoint_ip_tok), '{case}') ip, detok(first(device_hostname_tok), '{case}') h
+                   FROM $authentication WHERE user_name_idx = '{bx}' AND src_endpoint_ip_idx = '{ax}'""", "tina")
+    check(r == [{"f": f["failures"], "s": f["successes"], "u": f["username"], "ip": f["src_endpoint_ip"], "h": f["device_hostname"]}],
+          "soc-tier1 finds the brute force by address; sees user, address and host", r)
+    lake.rows_by_index(p["one_address"]["rows"], "ip", p["one_address"]["ip"], "tina", "one IP address")
+    lake.rows_by_index(p["one_machine"]["rows"], "hostname", p["one_machine"]["hostname"], "tina", "one machine, short and full name")
+    v6 = p["one_ipv6_two_spellings"]
+    check(len({lake.idx("ip", x, "tina") for x in v6["spellings"]}) == 1, "two spellings of one IPv6 address have one index")
+    e = lake.idx_error("sid", a["sid"], "tina")
+    check(e is not None and "lacks this right" in e, "soc-tier1 may not search by SID", e)
 
     cols = f"detok(user_name_tok, '{case}') u, detok(user_sid_tok, '{case}') s, detok(user_full_name_tok, '{case}') n, detok(user_email_addr_tok, '{case}') e"
     r = lake.q(f"SELECT {cols} FROM $user_directory", "tina")
     check(all(not x["u"].startswith("tok:") for x in r) and all(x[c].startswith("tok:") for x in r for c in "sne" if x[c]),
           "soc-tier1 sees user names; SID, name and email stay tokens", r[:1])
-    want = set(p["stays_clear"]["user_name_tok"])
-    got = {x["user_name_tok"] for t in ("authentication", "process_activity") for x in rows[t] if x["user_name_idx"] is None and x["user_name_tok"]}
-    check(want <= got, "built-in accounts stay readable", want - got)
-    nobody(lake, f"SELECT {cols} FROM $user_directory", "$user_directory", "user_name_tok")
+    for col, vals in p["stays_clear"].items():
+        got = {x[col] for t in rows for x in rows[t] if x.get(col) in vals and x[col[:-4] + "_idx"] is None}
+        check(got == set(vals), f"exceptions stay readable in {col}: {len(vals)}", set(vals) - got)
+    refusals(lake, "$user_directory", "user_name_tok")
     r = lake.q(f"SELECT detok_text(message, '{case}') m FROM $authentication WHERE user_name_idx = '{ix}' AND source = 'syslog'", "tina")
     check(r and any(a["username"] in (x["m"] or "") for x in r), "tokens inside free text are revealed by detok_text", r[:1])
     sample(rows["user_directory"][0]["user_name_tok"])
@@ -166,7 +204,8 @@ def payments(lake, planted, rows):
         check(len(rows[t]) == want, f"{t}: {want} rows", len(rows[t]))
 
     c = p["one_card"]
-    r = lake.q(f"SELECT card_idx, source, detok(card_tok, '{case}') v FROM $payment_events WHERE card_bin = '{c['bin']}' AND card_last4 = '{c['last4']}' AND card_idx IS NOT NULL", "pam")
+    known = c["event_ids"]["payment_gateway"][0]   # start from one event: BIN and last four cannot be searched
+    r = lake.q(f"SELECT card_idx, source, detok(card_tok, '{case}') v FROM $payment_events WHERE card_idx = (SELECT card_idx FROM $payment_events WHERE event_id = '{known}')", "pam")
     hit = [x for x in r if x["v"].replace(" ", "").replace("-", "") == c["card"]]
     ids = {x["card_idx"] for x in hit}
     want = {k: v for k, v in c["expected_rows_by_source"].items() if k != "dispute_service"}
@@ -196,29 +235,34 @@ def payments(lake, planted, rows):
     check(len(r) == 1 and all((None if r[0][k] is None else str(r[0][k])) == v for k, v in m["clear_columns"].items()) and r[0]["message"] == m["clear_message"],
           "order IDs, amounts and nanosecond times that look like cards stay clear", r)
     tp = p["truncated_pan"]
-    r = lake.q(f"SELECT card_tok, card_idx FROM $payment_events WHERE event_id = '{tp['event_id']}'")
-    check(r == [{"card_tok": tp["card_tok"], "card_idx": None}], "an already truncated card number is kept as it is", r)
+    r = lake.q(f"SELECT card_tok, card_idx, detok(card_tok, '{case}') v FROM $payment_events WHERE event_id = '{tp['event_id']}'", "pam")
+    check(len(r) == 1 and r[0]["card_tok"].startswith("tok:card_part:") and r[0]["card_idx"] is None and r[0]["v"] == tp["card"],
+          "an already truncated card number is a token without an index", r)
+    pt = p["partial_in_text"]
+    r = lake.q(f"SELECT message FROM ${pt['table']} WHERE event_id = '{pt['event_id']}'")
+    got = normalize.TOKEN.sub(lambda m: f"<{m[1]}>", r[0]["message"]) if r else None
+    check(got == pt["message_with_each_token_as_its_class"], "partial values inside text are tokens", got)
     raw = [r for r in rows["payment_events"] if r["event_id"] in p["masked_fields"]["event_ids"].values()]
     check(len(raw) == 2 and all("[REDACTED:" in str(r) for r in raw), "security codes, PIN blocks and track data are masked, not tokenized", len(raw))
 
-    cols = f"detok(card_tok, '{case}') c, detok(card_expiry_tok, '{case}') x, detok(customer_email_tok, '{case}') e, detok(cardholder_name_tok, '{case}') n"
-    sql = f"SELECT {cols} FROM $payment_events WHERE card_idx IS NOT NULL AND card_expiry_idx IS NOT NULL AND customer_email_idx IS NOT NULL AND cardholder_name_idx IS NOT NULL LIMIT 50"
+    cols = f"detok(card_last4_tok, '{case}') l, detok(client_ip_tok, '{case}') i, detok(card_tok, '{case}') c, detok(card_expiry_tok, '{case}') x, detok(customer_email_tok, '{case}') e, detok(cardholder_name_tok, '{case}') n"
+    sql = f"SELECT {cols} FROM $payment_events WHERE card_idx IS NOT NULL AND card_expiry_tok IS NOT NULL AND card_last4_tok IS NOT NULL AND client_ip_tok LIKE 'tok:%' AND customer_email_idx IS NOT NULL AND cardholder_name_idx IS NOT NULL LIMIT 50"
     r = lake.q(sql, "frank")
-    check(r and all(x["c"].startswith("tok:card:") and x["x"].startswith("tok:card_expiry:") and "@" in x["e"] and not x["n"].startswith("tok:") for x in r),
-          "fraud-analyst sees email and name; card and expiry stay tokens", r[:1])
+    check(r and all(x["c"].startswith("tok:card:") and x["x"].startswith("tok:card_expiry:") and x["l"].startswith("tok:card_part:")
+                  and "@" in x["e"] and not x["n"].startswith("tok:") and not x["i"].startswith("tok:") for x in r),
+          "fraud-analyst sees email, name and IP; card, last four and expiry stay tokens", r[:1])
     r = lake.q(sql, "pam")
-    check(r and all(not v.startswith("tok:") for x in r for v in x.values()), "payments-investigator sees card and expiry too", r[:1])
+    check(r and all(not v.startswith("tok:") for x in r for v in x.values()), "payments-investigator sees card, last four and expiry too", r[:1])
     e = lake.idx_error("card", c["card"], "pam")
     check(e is not None and "lacks this right" in e, "nobody may look up a guessed card number by index", e)
-    nobody(lake, sql, "$payment_events", "card_tok")
+    e = lake.idx_error("card_part", "4242", "pam")
+    check(e is not None, "nobody can get an index for the last four digits", e)
+    refusals(lake, "$payment_events", "card_tok")
     sample(next(r["card_tok"] for r in rows["payment_events"] if r["card_idx"]))
 
 
-def nobody(lake, sql, table, column):
+def refusals(lake, table, column):
     case = CASE[TENANT]
-    for who, why in (("nora", "a user without grants"), ("mallory", "an unknown user"), ("svc.spark-lakehouse", "the Spark service itself")):
-        r = lake.q(sql, who)
-        check(r and all(v is None or v.startswith("tok:") for x in r for v in x.values()), f"{why} gets tokens only", r[:1])
     ok = "alice" if TENANT == "endpoint" else "pam"
     one = f"SELECT detok({column}, %s) v FROM {table} WHERE {column} LIKE 'tok:%%'"
     for label, arg in (("no case ID", "NULL"), ("a malformed case ID", "'just looking'")):
@@ -227,8 +271,16 @@ def nobody(lake, sql, table, column):
     broken = f"SELECT detok(concat(substr({column}, 1, length({column}) - 9), 'AAAAAAAA~'), '{case}') v FROM {table} WHERE {column} LIKE 'tok:%' LIMIT 1"
     e = lake.error(broken, ok)
     check(e is not None and "tampered" in e, "a changed token fails the query", e)
-    e = lake.error(f"SELECT detok({column}, '{case}') v FROM {table} WHERE {column} LIKE 'tok:%'", None)
-    check(e is not None, "no signed-in user: the query fails", e)
+    # Another person's token beside one's own certificate, as a thief of the token alone would have it.
+    other = "tina" if TENANT == "endpoint" else "frank"
+    mixed = detok.Config(os.environ["DETOK_URL"], detok.CredentialFiles(f"/creds/{other}/cert.pem", f"/creds/{other}/key.pem", f"/creds/{ok}/token"),
+                         ca_file=os.environ["DETOK_CA_FILE"])
+    try:
+        detok.token_index("email", "x@example.com", mixed, lake.spark)
+        e = None
+    except detok.DetokError as x:
+        e = str(x)
+    check(e is not None and "not bound" in e, "a token with somebody else's certificate is refused", e)
 
 
 def sample(token):
@@ -249,7 +301,6 @@ def main():
     what, TENANT = sys.argv[1:3]
     lake = Lake()
     import detok
-    detok.register(lake.spark)
 
     def idx_error(cls, value, user):
         try:
