@@ -7,8 +7,9 @@ query. What a query reveals depends on who runs it. The encryption keys never re
       -> ingest.py -> Iceberg tables (Parquet, zstd)
       -> SELECT detok(user_name_tok, 'CASE-123') -> detokenizer POST /v1/reveal -> KMS
 
-**Status.** Tested end to end on open-source Spark 4.0.1 with a local S3 and a local KMS. **Not run on Databricks or
-AWS.** Databricks needs two decisions first, on TLS and on caller identity: see [databricks/README.md](databricks/README.md).
+**Status.** Tested end to end on open-source Spark 4.0.1 with a local S3, a local KMS and a local stand-in for the
+identity service (ZTS). **Not run on Databricks, AWS or a real Athenz.** For Databricks see
+[databricks/README.md](databricks/README.md).
 
 ## Run it
 
@@ -21,27 +22,35 @@ Needs Docker, Go and, on macOS, `/usr/bin/python3` (it has PyYAML).
 The test uses its own compose project, volume and ports (18650-18659). `scripts/stack.sh up` starts a separate
 development stack.
 
+**To demonstrate it or to measure it**, use [demo](demo/README.md): a saved environment with 1,000,000 records per
+dataset, prepared queries that follow an incident, and a load test.
+
 ## Datasets
 
 Two datasets, two tenants. Each has its own bucket, S3 keys, reveal keys, policy, audit log and detokenizer process.
 
 | Dataset | Tables | Sources | Tokenized |
 |---|---|---|---|
-| `endpoint_security` | `authentication`, `process_activity`, `network_activity`, `account_change`, `user_directory` | Windows Security, Sysmon, osquery, syslog, Active Directory export | logon name, user SID, person name, email |
-| `payments` | `payment_events`, `chargebacks`, `payouts` | card gateway, legacy switch (ISO 8583), dispute service, payout journal | card, IBAN, expiry, email, phone, name, customer ID, address |
+| `endpoint_security` | `authentication`, `process_activity`, `network_activity`, `account_change`, `user_directory` | Windows Security, Sysmon, osquery, syslog, Active Directory export | logon name, user SID, person name, email, host name, IP address, device ID, parts of addresses and contacts |
+| `payments` | `payment_events`, `chargebacks`, `payouts` | card gateway, legacy switch (ISO 8583), dispute service, payout journal | card, IBAN, email, phone, name, customer ID, address, IP address, host name, device ID, and the parts below |
 
 - Endpoint columns use OCSF names. `datasets/*.yaml` lists every column with its meaning and how each source fills it.
 - A tokenized field `user_name` becomes two columns: `user_name_tok` (the token) and `user_name_idx` (its index).
   Equal values have equal indexes, so joins and filters need no reveal.
+- **Nothing is shortened or left partly readable.** A partial value (card BIN, last four digits, expiry, city, postcode,
+  bank code, user agent) is tokenized too, in a class *without* an index: it has only a `_tok` column, two equal values
+  look different, and nobody can group or join on it. The list is `no_index_classes` in the dataset file.
 - Fields without a column go to the `unmapped` map. Records without a table go to `unmapped_events`, with the reason.
-- Security codes, PIN blocks, track and chip data are masked and cannot be recovered.
-- Host names and IP addresses are stored in clear, and so are the card BIN and last four digits.
+- Security codes, PIN blocks, track and chip data, and passwords are the exception: they are masked and cannot be
+  recovered. PCI DSS 3.3.1 forbids keeping the card data among them after authorization, encrypted or not.
+- In clear: times, amounts, currencies, countries, result codes, process names, merchants, department and job title of a
+  user, and the IDs of transactions, disputes and payouts.
 
 ## Query
 
 Resolve the index once, filter on it, and reveal last:
 
-    -- query.py --user alice; {{index:...}} becomes the quoted index, computed once, so Iceberg can skip files
+    -- query.py --credential DIR; {{index:...}} becomes the quoted index, computed once, so Iceberg can skip files
     SELECT event_time, source, detok(user_name_tok, 'SEC-1001') AS user_name
     FROM endpoint.security.authentication
     WHERE user_name_idx = {{index:username:alice.johnson}};
@@ -59,24 +68,38 @@ case ID, a changed token or a request over the volume cap fails the query.
 
 ## Who sees what
 
-Set per tenant in `policy.yaml`; the test uses [test/policy-endpoint.yaml](test/policy-endpoint.yaml) and
+The user signs in once with a long-term certificate and gets a short-lived one (60 minutes) with an access token bound
+to it, the same way an agent does. Spark presents both to the detokenizer over mutual TLS. It names nobody, so a user
+cannot pretend to be another.
+
+    detokenizer user-login -user-cert alice.pem -user-key alice.key -tenant endpoint -role cyber-analyst -out DIR ...
+
+The role in the token decides, through the tenant's `policy.yaml`: [test/policy-endpoint.yaml](test/policy-endpoint.yaml),
 [test/policy-payments.yaml](test/policy-payments.yaml).
 
 | Role | Reveals |
 |---|---|
-| `soc-tier1` | logon name |
-| `cyber-analyst` | logon name, SID, person name, email |
-| `fraud-analyst` | email, phone, name, customer ID, address |
-| `payments-investigator` | the same, plus card, IBAN and expiry |
-| `spark-service` | nothing itself; may only ask on behalf of a user |
+| `soc-tier1` | logon name, host name, IP address |
+| `cyber-analyst` | the same, plus SID, person name, email, device ID, parts of addresses and contacts |
+| `fraud-analyst` | email, phone, name, customer ID, address, IP address, device |
+| `payments-investigator` | the same, plus card, IBAN, their parts and expiry, host name |
+
+Searching by value (`token_index`) is a separate right. No role has it for card or IBAN: it would allow testing guessed
+numbers.
 
 - A user can reveal 10,000 values an hour. The cap is all-or-nothing per request.
 - Every reveal is audited with user, case, query and a hash of the token, before the value is returned.
 
 ## Limits
 
-- **The detokenizer trusts Spark to name the user.** On Databricks the platform sets it. In open-source Spark anyone with
-  the session can set it, so the local setup demonstrates the roles but does not enforce them.
+- **A stolen credential works until it expires**, as that user, from anywhere that reaches the detokenizer. The local
+  identity stand-in cannot revoke a long-term certificate.
+- **Free text is found by rules, not understood.** Not found: a city standing alone, a person named in no other field of
+  the record, short or unknown host names, and values inside base64-encoded commands. In a shortened email such as
+  `d***a@example.com`, `a@example.com` is tokenized and `d***` stays.
+- Jobs without a person behind them (service principals) are refused. That is an open decision.
+- TLS from Spark is classical P-384: the image has OpenSSL 3.0. The detokenizer uses the post-quantum group with every
+  client that offers it. The keys that protect the data are post-quantum in any case.
 - A user who may reveal a value can also save it (`CREATE TABLE AS SELECT detok(...)`). Case IDs are checked for form,
   not for existence.
 - The volume cap is held in memory: a restart clears it, and two detokenizer processes would count separately. Repeated
@@ -96,4 +119,5 @@ Set per tenant in `policy.yaml`; the test uses [test/policy-endpoint.yaml](test/
 | [datasets](datasets), [samples](samples) | Schemas and rules; synthetic data generators with their checks |
 | [spark](spark) | `ingest.py`, `normalize.py`, `detok.py`, `query.py` |
 | [databricks](databricks) | Unity Catalog functions and grants (not run) |
-| [scripts](scripts), [test](test) | Local stack, collector run; end-to-end test |
+| [demo](demo) | Saved environment, prepared queries, load test and its results |
+| [scripts](scripts), [test](test) | Local stack, identity and key services, collector run; end-to-end test |

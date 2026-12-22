@@ -173,6 +173,8 @@ service:
 | `resource_attributes` | `true` | Also scan resource attribute values |
 | `rotation_interval` | `4h` | Data key lifetime. Minimum `1m`. |
 | `max_key_age` | `24h` | How long a data key stays in use if its successor can't be registered. After that, values of that class are masked. Must be at least `rotation_interval`. |
+| `field_rules` | none | Rules for named fields: tokenize or mask the whole value of a key, or what a pattern finds in it. Each rule has `id`, `class` or `action: mask`, and either `keys` or `pattern`. With `replace_elsewhere: true` the value is also replaced in the record's other text. |
+| `no_index_classes` | none | Classes whose tokens carry no index, for values that must not be linkable, such as the last four digits of a card |
 | `producer` | hostname | Identifies this machine on registered data keys |
 | `max_rules` | `1000` | Upper bound on the rules a pack can make the collector compile |
 | `max_pattern_length` | `4096` | Upper bound on any single regex |
@@ -317,7 +319,14 @@ To pivot without revealing, search your log store for the `<index>` part of a to
 
 ### Many tokens at once, from Spark
 
-`/v1/reveal` also takes a batch: `{"case_id","on_behalf_of","query_id","tokens":[...]}`, up to 5,000 tokens. A service with the `delegate` action sends it for a user, and the user's own grants decide what is revealed. The Spark functions `detok` and `detok_text` use it; see [lakehouse/README.md](../lakehouse/README.md) and the exact contract in [lakehouse/CONTRACTS.md](../lakehouse/CONTRACTS.md).
+`/v1/reveal` also takes a batch: `{"case_id","query_id","tokens":[...]}`, up to 5,000 tokens. Each user calls it with their own short-lived credential, which `detokenizer user-login` obtains from their long-term certificate:
+
+```sh
+_build/detokenizer user-login -user-cert alice.pem -user-key alice.key -tenant <tenant> -role cyber-analyst \
+  -zts-url <identity-service-url> -zts-ca <ca.pem> -out <dir>
+```
+
+The Spark functions `detok` and `detok_text` read that directory and send the batches; see [lakehouse/README.md](../lakehouse/README.md) and the exact contract in [lakehouse/CONTRACTS.md](../lakehouse/CONTRACTS.md). A service that asks on behalf of a user (`on_behalf_of`) is refused unless the detokenizer runs with `-allow-delegation`.
 
 ## 9. Monitor it
 
