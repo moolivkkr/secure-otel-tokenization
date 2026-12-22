@@ -19,7 +19,7 @@
 </div>
 </div>
 <p style="font-size:32px;line-height:1.4"><b>Next in the test plan:</b> the same load matrix on target EC2 instances, reading files, at peak rates.</p>
-<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 33 · Technical specification §12 and §14</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 35 · Technical specification §12 and §14</p>
 <aside>KEY MESSAGE: One case where the OpenTelemetry baseline is cheaper, and a CPU budget we sit right at for typical records.
 - Short, PII-dense records (10 values in 256 bytes) cost about 18% more than the OpenTelemetry baseline, because every value needs its own encryption. It was the only case out of 45 in October.
 - CPU budget: 5% of total CPU at peak. Measured directly at 1,000 logs/s on 2 vCPU, a 1 KiB record with two PII values comes to 5.1%, of which 3.7 points is forwarding. 8 KiB records come to about 9% by estimate.

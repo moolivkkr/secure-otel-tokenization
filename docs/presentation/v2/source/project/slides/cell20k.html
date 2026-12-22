@@ -31,7 +31,7 @@
 <p class="xt" style="left:476px">40 s</p>
 </div></div>
 <table class="mt"><tr><th>Config</th><th>Delivered</th><th>CPU µs per record</th><th>% of one core</th><th>Throttled</th><th>Peak MiB</th><th>p99 ms</th><th>Tokens per record</th><th>FP rejects per record</th><th>Decoys kept</th></tr><tr><td><span class="sw" style="background:#00A07E"></span>None</td><td>100%</td><td>4.4</td><td>8.8%</td><td>0%</td><td>111</td><td>211</td><td>–</td><td>–</td><td>100%</td></tr><tr><td><span class="sw" style="background:#C9A227"></span>Basic</td><td>100%</td><td>25.8</td><td>51.6%</td><td>0%</td><td>131</td><td>279</td><td>3.4</td><td>0.0</td><td>29%</td></tr><tr><td><span class="sw" style="background:#2A78B8"></span>Ours</td><td>100%</td><td>26.7</td><td>53.4%</td><td>0%</td><td>124</td><td>243</td><td>2.0</td><td>4.1</td><td>100%</td></tr></table>
-<p class="footer">Secure telemetry tokenization · 27 · perf-matrix run, 30 s per configuration, 2026-12-21</p>
+<p class="footer">Secure telemetry tokenization · 29 · perf-matrix run, 30 s per configuration, 2026-12-21</p>
 <aside>KEY MESSAGE: 20,000/s on 1 core: no loss, 53% of limit.
 - Cell: 1 core · 20,000/s · 1 KiB · 2 PII · 2 decoys; 30 s measured after warm-up, all three configurations on the same messages.
 - CPU per record: none 4.4 µs, basic 25.8 µs, advanced 26.7 µs (+3% vs basic). Tokenization adds 22.3 µs per record over forwarding alone.

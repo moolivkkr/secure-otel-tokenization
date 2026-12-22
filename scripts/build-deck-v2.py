@@ -131,24 +131,99 @@ def example(n, ex):
     return sec("example", body, notes, n, "real output, test/perf advanced pack")
 
 
-def keys(n):
-    cards = [
-        ("One data key per agent and class", "AES-256, random, held in memory only, rotated every 4 hours."),
-        ("Wrapped, then registered", "HPKE (X25519) to the class’s reveal public key, and registered with the detokenization service before its first token."),
-        ("Next key ready early", "Prepared and registered ahead of rotation, off the record path. If that fails, the current key serves up to 24 hours, then the class is masked."),
-        ("Only the service can reveal", "It alone holds the reveal private keys. A reveal needs a role and a case ID, is rate limited and audited."),
+def keyflow(n):
+    def flow(num, text, when, left=False):
+        return (f'<div class="fl"><p class="fn">{num} {E(text)}</p>'
+                f'<div class="ln{" l" if left else ""}"></div><p class="fw">{E(when)}</p></div>')
+    body = ('<p class="eyebrow">How tokenization works · key flows</p>'
+            '<h2>Data keys travel one way: the agent seals, only the detokenization service opens</h2>'
+            '<div class="kf">'
+            '<div class="zone"><h3>Endpoint agent</h3>'
+            '<p class="small">Creates its own data key for each class: random AES-256, in memory only, never written to disk.</p>'
+            '<p class="small"><b>Holds:</b> the class’s public key, the index key, its own data keys.</p>'
+            '<p class="small"><b>Cannot:</b> open any token, its own included.</p></div>'
+            '<div class="flows">'
+            + flow("①", "Public key and index key for the class", "At start and at each rotation", left=True)
+            + flow("②", "Data key, sealed to that public key", "Registered before its first token")
+            + '</div>'
+            '<div class="zone svc"><h3>Detokenization service</h3>'
+            '<p class="small">Accepts a sealed key only if it opens with the service’s private key and was sent by the agent it names.</p>'
+            '<p class="small"><b>Holds:</b> the private keys, the registry of sealed data keys, the audit log.</p>'
+            '<p class="small"><b>Only place</b> a data key is ever opened.</p></div>'
+            '</div>'
+            '<div class="fprow">'
+            '<div class="fpbox"><h3>③ Telemetry</h3><p class="small">Tokens and masks only. Each token names the data key that made it.</p></div>'
+            '<p class="arrow">→</p>'
+            '<div class="fpbox"><h3>Gateway and destinations</h3><p class="small">SIEM and log stores hold tokens. No key of any kind.</p></div>'
+            '<p class="arrow">→</p>'
+            '<div class="fpbox dk"><h3>④ Reveal, on request</h3><p class="small">An analyst sends one token to the service. Two slides on.</p></div>'
+            '</div>'
+            '<p class="callout"><b>The agent never retrieves a data key; it creates one.</b> A data key is retrieved and opened only inside the detokenization service, and only for an authorized reveal. '
+            'Key traffic is about 1 ms per class at start and rotation, never per record.</p>')
+    notes = ("KEY MESSAGE: Keys move in one direction. The agent can seal values but can never open them; only the detokenization service can.\n"
+             "- ① At start, and again at each rotation, the agent asks the service for each class’s public key and the index key. That is the only key the agent ever retrieves, and it is public.\n"
+             "- ② The agent creates a random data key in memory, seals it to the class’s public key, and registers the sealed copy with the service before it makes its first token. The service checks that it opens and that the sending agent is the one named on it.\n"
+             "- ③ Telemetry carries tokens only. Each token carries the ID of the data key that made it, which is how the service finds the key later.\n"
+             "- ④ Reveal is the only time a data key is opened; the next slides cover rotation, then reveal.\n"
+             "- Cost, measured in the development environment in October: 0.90 ms to fetch a class’s keys, 0.84 ms to register a data key. About 30 registrations per agent a day, about 8 KB of registry.\n"
+             "IF ASKED, why is the index key on the agent? It makes equal values produce equal tokens across the fleet, so analysts can correlate without revealing. The trade-off: someone who has taken over an agent could test guessed values against tokens. Per-tenant index keys bound that to one tenant.\n"
+             "IF ASKED, where do the private keys live? In the detokenization service only. Moving them into a managed key store is part of the production plan.")
+    return sec("keyflow", body, notes, n, "internal/tokencrypto, services/detokenizer; timings: technical specification §12")
+
+
+def keyrotate(n):
+    body = ('<p class="eyebrow">How tokenization works · rotation</p>'
+            '<h2>Keys rotate every 4 hours off the record path, and an outage is absorbed for 24 hours</h2>'
+            '<div class="tl">'
+            '<div class="tb start"><p class="tt">Agent starts</p><p class="small">Registers one data key per class. If any class has no keys, the agent does not start.</p></div>'
+            '<div class="tb"><p class="tt">Key 1 in use · 4 h</p><p class="small">5 minutes before it ends, key 2 is created and registered in the background.</p></div>'
+            '<div class="tb"><p class="tt">Key 2 in use · 4 h</p><p class="small">The switch is instant: key 2 is already registered.</p></div>'
+            '<div class="tb"><p class="tt">Key 3 …</p><p class="small">About 6 keys per class a day. A restart always starts a new key.</p></div>'
+            '</div>'
+            '<div class="tl">'
+            '<div class="tb warn"><p class="tt">Service unreachable at rotation</p><p class="small">The current key, already registered, stays in use. Retries back off from 1 second to 1 minute, with a warning per class.</p></div>'
+            '<div class="tb warn"><p class="tt">Service back</p><p class="small">The next key registers and rotation resumes. Nothing is lost and every token is revealable.</p></div>'
+            '<div class="tb stop"><p class="tt">Still down after 24 h</p><p class="small">That class is masked, never sent in cleartext. Counted in processor_tokenize_failures.</p></div>'
+            '</div>'
+            '<div class="cards">'
+            '<div class="card"><h3>Outage, tested</h3><p class="small">Service stopped for 130 s across a rotation, with 1-minute keys: 12,002 of 12,002 records arrived, 0 masked, every token’s key in the registry.</p></div>'
+            '<div class="card"><h3>Rotation under load, tested</h3><p class="small">15,002 of 15,002 records across a certificate and key rotation. A leaked data key exposes one agent, one class, at most one 4-hour window.</p></div>'
+            '</div>')
+    notes = ("KEY MESSAGE: Rotation never waits on the network, and a key-service outage costs nothing for a day; after that the agent masks rather than leaks.\n"
+             "- The rule that makes this safe: no token is ever made with a key the service has not accepted. The first key per class is registered at start; each next key is registered 5 minutes before it is needed.\n"
+             "- If registration fails, the agent keeps using the current key, which is already registered, so every token stays revealable. Default limit 24 hours (max_key_age), configurable.\n"
+             "- Past the limit, values of that class are masked with the rule ID: readable as ‘there was an SSN here’, but not revealable.\n"
+             "- Both tests ran live in the development environment against the real identity services (make live-keyoutage, make live-rotation).\n"
+             "IF ASKED, what about the service’s own key pair? Every token carries its key version (v1), so the service can hold old and new private keys side by side. Running a reveal-key rotation end to end is part of the larger test plan.")
+    return sec("keyrotate", body, notes, n, "internal/tokencrypto/sealer.go; tests: technical specification §13")
+
+
+def reveal(n):
+    steps = [
+        ("1", "Analyst asks", "One token and a case ID, with the analyst’s own workload identity."),
+        ("2", "Who is asking", "Identity verified; the analyst must hold the reveal role in their own tenant."),
+        ("3", "Rate limit", "30 reveals a minute per analyst by default."),
+        ("4", "Class allowed?", "Checked against the class in the token, before any decryption."),
+        ("5", "Find the data key", "The token names its data key; looked up in the caller’s tenant only."),
+        ("6", "Open the data key", "With the class’s private key; kept in memory for the next reveal."),
+        ("7", "Decrypt", "AES-GCM over the header too: a tampered or moved token fails here."),
     ]
-    body = ('<p class="eyebrow">How tokenization works · keys</p>'
-            '<h2>Each data key is registered before its first token</h2>'
-            '<div class="cards">' + "".join(f'<div class="card"><h3>{E(a)}</h3><p class="small">{E(b)}</p></div>' for a, b in cards) + '</div>'
-            '<p class="callout"><b>The agent can make tokens but never open them:</b> it holds the reveal public key and the index key, never a private key. '
-            'The detokenization service checks every wrapped key opens before it accepts it into the registry.</p>')
-    notes = ("KEY MESSAGE: No token is ever made with a key the service cannot open, and the agent can never reveal what it tokenized.\n"
-             "- Data keys are per agent and per class, so a leaked key exposes one machine, one class and one 4-hour window.\n"
-             "- Registration happens before first use: a crash between tokenizing and registering can no longer leave tokens nobody can reveal.\n"
-             "- Rotation is prepared in the background. A key-service outage of up to 24 hours costs nothing; after that the class is masked rather than leaked.\n"
-             "- Reveal: role, case ID, 30 reveals a minute, every attempt audited, value never logged.")
-    return sec("keys", body, notes, n, "internal/tokencrypto (sealer, opener)")
+    tiles = "".join(f'<div class="step"><h3><span class="sn">{a}</span> {E(b)}</h3><p class="small">{E(c)}</p></div>' for a, b, c in steps)
+    tiles += ('<div class="step last"><h3><span class="sn">→</span> Value and audit record</h3>'
+              '<p class="small">Who, case, class, key, producing agent, token hash. Never the value.</p></div>')
+    body = ('<p class="eyebrow">How tokenization works · detokenization</p>'
+            '<h2>A reveal is one audited request, and the data key is opened only inside the service</h2>'
+            f'<div class="steps cmp">{tiles}</div>'
+            '<p class="callout"><b>Measured in October:</b> 3,000 of 3,000 tokens revealed exactly; 19.8 ms end to end for an analyst’s first reveal, 0.83 ms after that. '
+            'Every attempt is audited, including refusals; a token from another tenant is simply unknown.</p>')
+    notes = ("KEY MESSAGE: Detokenization is a deliberate, per-value, audited act. Nothing in the telemetry path can do it.\n"
+             "- Steps 2–4 refuse before any cryptography: wrong identity, no role, over the rate limit, or not allowed this class.\n"
+             "- Step 5 is the data-key retrieval: the token carries its data-key ID, and the service finds the sealed key that agent registered.\n"
+             "- Step 6 opens it with the class’s private key, which never leaves the service. The opened key stays in memory for later reveals. Measured end to end: 19.8 ms for an analyst’s first reveal, which includes setting up the connection, and 0.83 ms after that.\n"
+             "- Step 7: the header (class, key version, index, data-key ID) is authenticated, so a token edited or pasted under another key fails.\n"
+             "- The audit record has the token’s SHA-256, not the token or the value, so the audit log is not a second copy of the PII.\n"
+             "IF ASKED, can a SIEM search without revealing? Yes: equal values have equal indexes, so pivots and joins work on tokens.")
+    return sec("reveal", body, notes, n, "services/detokenizer; timings: technical specification §12")
 
 
 def fpproblem(n):
@@ -415,7 +490,7 @@ def main():
     order = [
         ("cover", "old"), ("problem", "old"), ("baseline", "old"), ("results", "old"),
         ("iterations", "old"), ("iterations2", iterations2), ("engine", "old"), ("learnings", "old"),
-        ("architecture", "old"), ("flow", flow), ("example", lambda n: example(n, ex)), ("token", "old"), ("keys", keys),
+        ("architecture", "old"), ("flow", flow), ("example", lambda n: example(n, ex)), ("token", "old"), ("keyflow", keyflow), ("keyrotate", keyrotate), ("reveal", reveal),
         ("decisions", "old"), ("costpath", "old"),
         ("fpproblem", fpproblem), ("fpstage", fpstage), ("fpschema", fpschema), ("fparn", lambda n: fparn(n, ex)), ("sweepB", P["sweepB"]),
         ("method", P["method"]), ("outcome", P["outcome"]), ("sweepA", P["sweepA"]), ("sweepC", P["sweepC"]), ("budget", P["budget"]),

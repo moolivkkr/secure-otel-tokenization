@@ -16,7 +16,7 @@
 </div>
 </div>
 <p style="font-size:32px;line-height:1.4;color:#F7F6F2">Latency did not change: p99 201–279 ms in every configuration, set by the batch processor’s timeout.</p>
-<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#C9D8E8">Secure telemetry tokenization · 29 · CPU-limited Linux container, December 2026 matrix; target EC2 instances are in the test plan</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#C9D8E8">Secure telemetry tokenization · 31 · CPU-limited Linux container, December 2026 matrix; target EC2 instances are in the test plan</p>
 <aside>KEY MESSAGE: At 1,000 logs/s on 2 vCPU the agent uses 5.1% of total CPU; 3.7 points of that is forwarding, which any collector pays.
 - This replaces the October figure of 1.7%, which halved a 2,000 records/s measurement. Measured directly at 1,000 logs/s the forwarding floor is higher, because the agent pays per request as well as per record; the load generator sends 100 requests a second.
 - Tokenization itself adds 1.4 points. That is the part this project controls; the floor is the next thing to cut.

@@ -12,7 +12,7 @@ suppressions:
     applies_to_entity_types: [phone]
     prefix_patterns: [&#x27;(?i)(order|invoice|ticket|po)[\s#:]*$&#x27;]
     suppress_in_url: true</pre><div class="col"><div class="card"><h3>Same field names as composer</h3><p class="small">Proximity, suppressions, include and exclude patterns, whole word, known false-positive values.</p></div><div class="card"><h3>Stricter at load time</h3><p class="small">Every field is evaluated. A field the tokenizer cannot honour, such as a score penalty, is rejected when the pack loads, not silently ignored.</p></div><div class="card"><h3>Secrets are never suppressed by default</h3><p class="small">A suppression without entity types applies only to tokenize rules, never to masked secrets.</p></div></div></div>
-<p class="footer">Secure telemetry tokenization · 18 · test/perf/rulepacks/advanced.yaml</p>
+<p class="footer">Secure telemetry tokenization · 20 · test/perf/rulepacks/advanced.yaml</p>
 <aside>KEY MESSAGE: The tokenizer reads the same false-positive schema as the composer DLP rules, and refuses what it cannot do instead of pretending.
 - Left: the two advanced rules from the perf pack. The SSN-without-dashes rule only fires with SSN wording within 40 characters; phone numbers after ‘order’, ‘invoice’, ‘ticket’ or ‘PO’, or inside a URL, are not phones.
 - In composer’s runtime several of these fields are stored but not evaluated (prefix and suffix patterns, known values, keyword distance). Here every accepted field is evaluated, and unsupported ones fail the load.

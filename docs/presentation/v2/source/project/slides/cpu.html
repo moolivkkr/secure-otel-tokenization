@@ -33,11 +33,11 @@
 </div>
 </div>
 </div>
-<p style="font-size:24px;line-height:1.45;color:#14213D;background:#E3EBF4;padding:20px 28px;border-radius:12px;border-left:8px solid #2A78B8"><b>Per record, ours is 2–8× cheaper,</b> and the gap grows with record size. What that means against the 5% budget is measured directly, at the target rate, on slide 25.</p>
-<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 30 · make load-e2e, October 2026, 1-minute runs at 2,000 records/s</p>
+<p style="font-size:24px;line-height:1.45;color:#14213D;background:#E3EBF4;padding:20px 28px;border-radius:12px;border-left:8px solid #2A78B8"><b>Per record, ours is 2–8× cheaper,</b> and the gap grows with record size. What that means against the 5% budget is measured directly, at the target rate, on slide 27.</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 32 · make load-e2e, October 2026, 1-minute runs at 2,000 records/s</p>
 <aside>KEY MESSAGE: Per record, ours costs 2–8× less CPU than OpenTelemetry’s default redaction, and the gap grows with record size.
 - Green is the floor: what any collector pays just to forward. Orange is OpenTelemetry’s redaction processor; blue is ours.
 - The baseline grows with record size because it runs every regex over every byte; ours barely moves.
 - 8 KiB is the money shot: 673 µs against 81 µs per record, about 8× less, and ours is reversible.
-- These are per-record costs at 2,000 records/s. The earlier version of this slide halved them to estimate 1,000 logs/s; the December matrix showed that understates the cost, because part of the agent’s CPU is per request, not per record. Slide 25 has the direct measurement.</aside>
+- These are per-record costs at 2,000 records/s. The earlier version of this slide halved them to estimate 1,000 logs/s; the December matrix showed that understates the cost, because part of the agent’s CPU is per request, not per record. Slide 27 has the direct measurement.</aside>
 </section>

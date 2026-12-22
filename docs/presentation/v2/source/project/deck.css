@@ -64,4 +64,30 @@ section.r.dark .card .small { color:#C9D3E0; }
 .r .two { display:flex; gap:40px; align-items:flex-start; }
 .r .col { flex:1; display:flex; flex-direction:column; gap:20px; }
 .r .yaml { font-family:'JetBrains Mono', 'Courier New', monospace; font-size:24px; line-height:1.4; background:#14213D; color:#F7F6F2; border-radius:12px; padding:24px 28px; margin:0; white-space:pre; flex:none; }
+.r .kf { display:grid; grid-template-columns:600px 1fr 600px; gap:28px; align-items:stretch; }
+.r .zone { background:#FDFCFA; border-radius:12px; border-top:6px solid #2A78B8; padding:22px 28px; box-sizing:border-box; display:flex; flex-direction:column; gap:8px; }
+.r .zone.svc { background:#14213D; border-top-color:#F0A374; }
+.r .zone.svc h3 { color:#F7F6F2; }
+.r .zone.svc .small { color:#C9D3E0; }
+.r .flows { display:flex; flex-direction:column; justify-content:center; gap:36px; }
+.r .fl { display:flex; flex-direction:column; gap:6px; }
+.r .fn { font-size:24px; font-weight:600; color:#14213D; margin:0; line-height:1.3; }
+.r .fw { font-size:24px; color:#5B6475; margin:0; }
+.r .ln { position:relative; height:4px; background:#2A78B8; margin:6px 14px; }
+.r .ln::after { content:""; position:absolute; right:-14px; top:-8px; border-left:16px solid #2A78B8; border-top:10px solid transparent; border-bottom:10px solid transparent; }
+.r .ln.l::after { right:auto; left:-14px; border-left:none; border-right:16px solid #2A78B8; }
+.r .fpbox.dk { background:#14213D; border-top-color:#F0A374; }
+.r .fpbox.dk h3 { color:#F7F6F2; }
+.r .fpbox.dk .small { color:#C9D3E0; }
+.r .tl { display:flex; gap:8px; }
+.r .tb { flex:1; background:#E3EBF4; border-radius:12px; padding:18px 22px; box-sizing:border-box; display:flex; flex-direction:column; gap:6px; }
+.r .tb.start { background:#14213D; }
+.r .tb.start .tt { color:#F0A374; }
+.r .tb.start .small { color:#C9D3E0; }
+.r .tb.warn { background:#F6EDCF; }
+.r .tb.stop { background:#F6E3D8; }
+.r .tt { font-size:28px; font-weight:600; color:#14213D; margin:0; }
+.r .steps.cmp .step { padding:18px 22px; gap:6px; }
+.r .steps.cmp .sn { font-size:28px; }
+.r .steps.cmp h3 .sn { font-size:32px; margin-right:6px; }
 
