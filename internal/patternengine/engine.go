@@ -73,8 +73,8 @@ type rule struct {
 	id          string
 	re          *regexp.Regexp
 	secretGroup int // capture group index to redact; 0 = whole match
-	// anchored is ^(?:regex), used to retry inside a match its validator rejected (validated
-	// rules only). Without it, "qty 42 4111 1111 1111 1111" could match "42 4111…" as one
+	// anchored is ^(?:regex), used to retry inside a match its validator or false-positive
+	// checks rejected (rules with either only). Without it, "qty 42 4111 1111 1111 1111" could match "42 4111…" as one
 	// candidate, fail Luhn, and leave the real card number in cleartext.
 	anchored    *regexp.Regexp
 	validate    validator
@@ -83,7 +83,8 @@ type rule struct {
 	class       string
 	scopes      Scope
 	pf          prefilter
-	runGroup    int // index into Engine.runGroups, -1 if none
+	runGroup    int       // index into Engine.runGroups, -1 if none
+	fp          *fpChecks // false-positive checks after the regex; nil if none
 }
 
 // Engine is immutable after Compile and safe for concurrent use.
@@ -103,6 +104,7 @@ type Engine struct {
 
 	allowLiteral map[string]struct{}
 	allowRegex   []*regexp.Regexp
+	supps        []suppression
 
 	hashPool  sync.Pool
 	tokenizer Tokenizer
@@ -134,6 +136,11 @@ type scratch struct {
 	spans []span
 	runs  [][]window // per run group, valid when runOK[g]
 	runOK []bool
+	// zones holds each suppression's inside-pattern spans in the current value, valid when
+	// zoneOK[i]; computed only when a match needs them.
+	zones  [][]window
+	zoneOK []bool
+	st     *Stats
 }
 
 // Stats accumulates per-call counters for metrics (FR-REDACT-04). It never holds matched values.
@@ -145,10 +152,14 @@ type Stats struct {
 	RegexRuns    uint64 // rules that passed the prefilter and ran their regex
 	// TokenizeErrors counts values that were masked because tokenization failed (fail closed).
 	TokenizeErrors uint64
+	// Suppressed counts candidate matches dropped by false-positive checks, indexed like RuleIDs().
+	Suppressed []uint64
 }
 
 // NewStats returns a Stats sized for e.
-func (e *Engine) NewStats() *Stats { return &Stats{Matches: make([]uint64, len(e.rules))} }
+func (e *Engine) NewStats() *Stats {
+	return &Stats{Matches: make([]uint64, len(e.rules)), Suppressed: make([]uint64, len(e.rules))}
+}
 
 // RuleIDs returns rule ids in index order.
 func (e *Engine) RuleIDs() []string {
@@ -194,8 +205,21 @@ func Compile(packs []*RulePack, opts Options) (*Engine, error) {
 	seen := map[string]bool{}
 	var errs []error
 	var specs []RuleSpec
+	suppSeen := map[string]bool{}
 	for _, p := range packs {
 		specs = append(specs, p.Rules...)
+		for _, ss := range p.Suppressions {
+			sp, err := compileSuppression(ss, maxPattern)
+			if err == nil && suppSeen[ss.ID] {
+				err = errors.New("duplicate suppression id")
+			}
+			if err != nil {
+				errs = append(errs, fmt.Errorf("pack %s: suppression %q: %w", p.Name, ss.ID, err))
+				continue
+			}
+			suppSeen[ss.ID] = true
+			e.supps = append(e.supps, sp)
+		}
 		for _, a := range p.Allow {
 			switch {
 			case a.Literal != "" && a.Regex == "":
@@ -220,6 +244,7 @@ func Compile(packs []*RulePack, opts Options) (*Engine, error) {
 	}
 
 	needHash := false
+	var kept []RuleSpec
 	for _, s := range specs {
 		r, err := compileRule(s, maxPattern)
 		if err == nil && seen[s.ID] {
@@ -236,9 +261,13 @@ func Compile(packs []*RulePack, opts Options) (*Engine, error) {
 		needHash = needHash || r.action == ActionHash
 		seen[s.ID] = true
 		e.rules = append(e.rules, r)
+		kept = append(kept, s)
 	}
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
+	}
+	if err := e.linkSuppressions(kept); err != nil {
+		return nil, err
 	}
 
 	e.words = (len(e.rules) + 63) / 64
@@ -303,9 +332,10 @@ func Compile(packs []*RulePack, opts Options) (*Engine, error) {
 			}
 		}
 	}
-	words, groups := e.words, len(e.runGroups)
+	words, groups, supps := e.words, len(e.runGroups), len(e.supps)
 	e.scratch.New = func() any {
-		return &scratch{cand: make([]uint64, words), runs: make([][]window, groups), runOK: make([]bool, groups)}
+		return &scratch{cand: make([]uint64, words), runs: make([][]window, groups), runOK: make([]bool, groups),
+			zones: make([][]window, supps), zoneOK: make([]bool, supps)}
 	}
 	return e, nil
 }
@@ -435,7 +465,10 @@ func compileRule(s RuleSpec, maxPattern int) (rule, error) {
 	if r.validate, err = newValidator(s.Validator, s.MinEntropy); err != nil {
 		return r, err
 	}
-	if r.validate != nil {
+	if r.fp, err = compileFP(s, maxPattern); err != nil {
+		return r, err
+	}
+	if r.validate != nil || r.fp != nil {
 		if r.anchored, err = regexp.Compile(`^(?:` + s.Regex + `)`); err != nil {
 			return r, err
 		}
@@ -503,6 +536,8 @@ func (e *Engine) Redact(s string, scope Scope, st *Stats) (string, bool) {
 	defer e.scratch.Put(sc)
 	cand := sc.cand
 	clear(cand)
+	clear(sc.zoneOK)
+	sc.st = st
 
 	// Stage 1: one pass over the value evaluates every literal prefilter.
 	nonASCII := false
@@ -543,11 +578,11 @@ func (e *Engine) Redact(s string, scope Scope, st *Stats) (string, bool) {
 				litCheck := r.pf.kind == filterLiteral && !(r.pf.foldUnsafe && nonASCII)
 				for _, w := range sc.runs[r.runGroup] {
 					if w.end-w.start >= r.pf.minLen && (!litCheck || containsAnyFold(s[w.start:w.end], r.pf.literals)) {
-						spans = e.collect(r, uint16(i), s, max(w.start-1, 0), min(w.end+1, len(s)), spans)
+						spans = e.collect(r, uint16(i), s, max(w.start-1, 0), min(w.end+1, len(s)), spans, sc)
 					}
 				}
 			} else {
-				spans = e.collect(r, uint16(i), s, 0, len(s), spans)
+				spans = e.collect(r, uint16(i), s, 0, len(s), spans, sc)
 			}
 		}
 	}
@@ -666,7 +701,7 @@ func (e *Engine) applyRunAndClassFilters(s string, sc *scratch, mask []uint64) {
 }
 
 // collect appends r's accepted matches within s[lo:hi], as offsets into s.
-func (e *Engine) collect(r *rule, idx uint16, s string, lo, hi int, spans []span) []span {
+func (e *Engine) collect(r *rule, idx uint16, s string, lo, hi int, spans []span, sc *scratch) []span {
 	sub := s[lo:hi]
 	g := 2 * r.secretGroup
 	var locs [][]int
@@ -679,10 +714,10 @@ func (e *Engine) collect(r *rule, idx uint16, s string, lo, hi int, spans []span
 		if loc[g] < 0 || loc[g] == loc[g+1] {
 			continue
 		}
-		if e.accept(r, sub[loc[g]:loc[g+1]]) {
+		if e.accept(r, idx, s, lo+loc[g], lo+loc[g+1], sc) {
 			spans = append(spans, span{lo + loc[g], lo + loc[g+1], idx})
 		} else if r.anchored != nil && !e.allowed(sub[loc[g]:loc[g+1]]) {
-			spans = e.retryInside(r, idx, sub, lo, loc[0], loc[1], spans)
+			spans = e.retryInside(r, idx, s, sub, lo, loc[0], loc[1], spans, sc)
 		}
 	}
 	return spans
@@ -692,7 +727,7 @@ func (e *Engine) collect(r *rule, idx uint16, s string, lo, hi int, spans []span
 // FindAll resumes after b, so without this a valid value that a longer invalid candidate
 // swallowed would be missed. Only starts preceded by a non-word byte are tried: there, matching
 // ^(?:re) against the rest of sub sees the same \b context as a search over the whole of sub.
-func (e *Engine) retryInside(r *rule, idx uint16, sub string, lo, a, b int, spans []span) []span {
+func (e *Engine) retryInside(r *rule, idx uint16, s, sub string, lo, a, b int, spans []span, sc *scratch) []span {
 	g := 2 * r.secretGroup
 	for p := a + 1; p < b; p++ {
 		if isWordByte(sub[p-1]) || !utf8.RuneStart(sub[p]) {
@@ -702,7 +737,7 @@ func (e *Engine) retryInside(r *rule, idx uint16, sub string, lo, a, b int, span
 		if loc == nil || loc[g] < 0 || loc[g] == loc[g+1] {
 			continue
 		}
-		if m := sub[p+loc[g] : p+loc[g+1]]; e.accept(r, m) {
+		if e.accept(r, idx, s, lo+p+loc[g], lo+p+loc[g+1], sc) {
 			spans = append(spans, span{lo + p + loc[g], lo + p + loc[g+1], idx})
 			p += loc[1] - 1 // continue after this match
 		}
@@ -727,17 +762,21 @@ func (e *Engine) allowed(m string) bool {
 	return false
 }
 
-func (e *Engine) accept(r *rule, m string) bool {
+// accept reports whether the candidate s[start:end] of rule idx is a real match: validated, not
+// allow-listed, and past the rule's false-positive checks.
+func (e *Engine) accept(r *rule, idx uint16, s string, start, end int, sc *scratch) bool {
+	m := s[start:end]
 	if r.validate != nil && !r.validate(m) {
 		return false
 	}
-	if _, ok := e.allowLiteral[m]; ok {
+	if e.allowed(m) {
 		return false
 	}
-	for _, re := range e.allowRegex {
-		if re.MatchString(m) {
-			return false
+	if r.fp != nil && !e.passesFP(r, s, start, end, sc) {
+		if sc.st != nil {
+			sc.st.Suppressed[idx]++
 		}
+		return false
 	}
 	return true
 }
