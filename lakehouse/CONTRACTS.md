@@ -172,3 +172,75 @@ ranges for public addresses. Every column of every table must be non-null in at 
 - UDFs are non-deterministic (never cached or reordered across users), and only distinct tokens in a
   batch are sent, at most 5000 a request.
 - No value, token or credential is logged or put in an exception message.
+
+## 6. Version 2: no partial values in clear, users with their own identity
+
+Where this section differs from sections 1-5, this section wins.
+
+### 6.1 Tokenized in addition
+
+Principle: nothing is masked or shortened to stay readable; whatever identifies a person, a card or a machine, whole or
+in part, is a token. A partial or low-variety value gets a token **without an index**, because its index would link
+records by the partial value and reveal it by frequency. (Unchanged: secrets, security codes, PIN blocks, track and chip
+data are masked and never stored in any form. PCI DSS 3.3.1 forbids keeping them after authorization, also encrypted.)
+
+| Class | Index | Values |
+|---|---|---|
+| `hostname` | yes | host names of any machine, short or full, also inside text, SPNs and URLs |
+| `ip` | yes | IPv4 and IPv6 addresses, also inside text. Clear: loopback, unspecified (`127.0.0.1`, `::1`, `0.0.0.0`, `::`) |
+| `device_id` | yes | hardware UUID and serial number, device fingerprint |
+| `card_part` | **no** | first six, last four, issuer name, a card number already truncated by the source |
+| `card_expiry` | **no** | expiry |
+| `address_part` | **no** | address line 2, city, region, postcode, postcode region (of a person, not of a merchant) |
+
+`Normalize`: `hostname` lower-case, no trailing dot; `ip` canonical form (RFC 5952; IPv4-mapped IPv6 becomes IPv4);
+`device_id` upper-case. A short and a full host name have different indexes, so a source that logs short names must
+complete them in its operators (marked `SITE`).
+
+Tokenize processor: `no_index_classes: [card_part, ...]`. A token of such a class has an empty index part:
+`tok:card_part:v1:.<dek-id>.<ciphertext>~`.
+
+Dataset YAML: `no_index_classes: [...]` beside `classes` (a subset of it). A column of such a class has only
+`<name>_tok`, no `<name>_idx`. It cannot be a partition or sort column.
+
+### 6.2 Policy
+
+| Tenant | Role | Reveal | Search |
+|---|---|---|---|
+| endpoint | `soc-tier1` | username, hostname, ip | the same |
+| endpoint | `cyber-analyst` | username, sid, person_name, email, hostname, ip, device_id | username, sid, email, hostname, ip, device_id |
+| payments | `fraud-analyst` | email, phone, person_name, customer_id, address, address_part, ip, device_id | email, customer_id, ip, device_id |
+| payments | `payments-investigator` | fraud-analyst's, plus card, card_part, card_expiry, iban, hostname | fraud-analyst's |
+
+### 6.3 User identity
+
+The end user authenticates to the detokenizer directly, with a workload identity obtained like an agent's. Spark names
+nobody: it only carries the user's short-lived credential.
+
+    long-term user certificate -> attestation signed with its key + CSR -> ZTS
+      -> short-lived workload certificate (default 60 min) -> access token bound to it (RFC 8705)
+      -> Spark tasks: mTLS + bound token -> detokenizer: verifies both, reads the roles from the token
+
+- Long-term certificate: issued by the tenant's CA, clientAuth, exactly one URI SAN
+  `spiffe://<tenant>.<base-domain>/user/<name>`; `<name>` matches `^[a-z0-9][a-z0-9_-]{0,62}$`.
+- Instance provider `sys.auth.vertix-user`: accepts only such a certificate, and only for the Athenz service of that
+  very user. Principal: `<tenant>.user.<name>` (domain `<tenant>.user`, service `<name>`). It never confirms a device
+  certificate, and the device provider never confirms a user certificate.
+- Roles are Athenz roles in the tenant domain. The detokenizer maps them to classes with policy.yaml (section 6.2: role
+  name = group name).
+- A user credential is a directory: `cert.pem`, `key.pem`, `token` (0600). The long-term key never goes to Spark.
+- Delegation (`on_behalf_of`) is off unless the detokenizer runs with `-allow-delegation`. The lakehouse does not use it.
+- The audit principal is the certificate's principal, `auth_method` is `bound-token`.
+
+### 6.4 TLS
+
+`serve -tls-kex pq-required` (default, unchanged for agents) accepts only SecP384r1MLKEM1024. `pq-preferred` uses it when
+the client offers it, otherwise classical P-384. TLS 1.3 only in both. The audit record holds the negotiated group
+(`tls_kex`), so it is visible when every client has moved and `pq-required` can be switched on.
+
+### 6.5 Command-line interfaces
+
+    detokenizer user-login -user-cert F -user-key F -zts-url U -zts-ca F -tenant T -role R[,R] -out DIR [-expiry 60m]
+    ztslocal -listen 127.0.0.1:PORT -dir DIR          development only: a stand-in for ZTS and both providers
+
+`detok.py` reads the credential from DETOK_CERT_FILE, DETOK_KEY_FILE and DETOK_TOKEN_FILE.
