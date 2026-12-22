@@ -47,7 +47,7 @@ func (h host) GetExtensions() map[component.ID]component.Component { return h.ex
 
 var keysID = component.MustNewID("keys")
 
-func newHost(b *testing.B) component.Host {
+func newHost(b testing.TB) component.Host {
 	a, _, err := tokencrypto.GenerateKeysets([]string{"card", "ssn", "email", "iban", "phone"}, 1)
 	if err != nil {
 		b.Fatal(err)

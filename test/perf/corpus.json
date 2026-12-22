@@ -1,0 +1,14 @@
+{
+  "_comment": "Perf corpus shared by loadgen (-corpus) and the perf tests. valid: real-looking PII that must be tokenized (public test numbers and reserved examples). decoys: text that looks like PII but is not; needle is the part that must reach the sink unchanged. Needles must not contain each other or any valid value.",
+  "valid": ["4111 1111 1111 1111", "123-45-6789", "alice.smith@example.com", "GB82 WEST 1234 5698 7654 32", "+14155550123",
+            "5555555555554444", "219-09-9999", "Bob_O+tag@sub.example.co.uk", "DE89370400440532013000", "+447911123456"],
+  "decoys": [
+    {"kind": "arn-account-id",   "text": "role arn:aws:iam::123456789012:role/deploy", "needle": "123456789012"},
+    {"kind": "order-number",     "text": "order #2125550142",                          "needle": "order #2125550142"},
+    {"kind": "id-in-url",        "text": "GET https://api.example.com/orders/3105550188", "needle": "/orders/3105550188"},
+    {"kind": "luhn-invalid-card","text": "card 4111 1111 1111 1112",                   "needle": "4111 1111 1111 1112"},
+    {"kind": "invalid-ssn-area", "text": "id 666-12-3456",                             "needle": "666-12-3456"},
+    {"kind": "known-test-ssn",   "text": "sample 078-05-1120",                         "needle": "078-05-1120"},
+    {"kind": "ref-no-context",   "text": "ref 234567891",                              "needle": "234567891"}
+  ]
+}

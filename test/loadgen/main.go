@@ -1,9 +1,11 @@
 // Command loadgen drives sustained end-to-end load: it sends log records over OTLP/gRPC at a
 // fixed rate to the agent and runs the OTLP/gRPC sink the gateway exports to. Each record carries
 // its send time, so the sink measures end-to-end latency; the sink also checks that no planted PII
-// value arrives in cleartext. Result: one JSON object on stdout.
+// value arrives in cleartext and, with -decoys, how many planted decoys (text that looks like PII
+// but is not) arrive unchanged. Result: one JSON object on stdout.
 //
 //	loadgen -target 127.0.0.1:4317 -sink 127.0.0.1:4330 -rate 2000 -duration 5m -size 1024 -pii 2
+//	loadgen ... -corpus test/perf/corpus.json -decoys 3
 package main
 
 import (
@@ -38,18 +40,54 @@ const filler = `{"ts":"2026-10-15T08:00:00.123Z","level":"info","service":"check
 	`"status":200,"duration_ms":12.5,"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","msg":"order item reservation completed",` +
 	`"user_agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15","inventory":42,"cache":"hit"} `
 
-// body builds a message of exactly size bytes with nPII values spread through it.
-func body(seq, size, nPII int) (string, []string) {
+// decoy is text that looks like PII but is not; needle is the part that must arrive unchanged.
+type decoy struct {
+	Kind, Text, Needle string
+}
+
+var decoys []decoy
+
+// loadCorpus replaces the built-in PII values and sets the decoys from a JSON corpus file.
+func loadCorpus(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var c struct {
+		Valid  []string `json:"valid"`
+		Decoys []decoy  `json:"decoys"`
+	}
+	if err := json.Unmarshal(data, &c); err != nil {
+		return fmt.Errorf("corpus %s: %w", path, err)
+	}
+	if len(c.Valid) == 0 {
+		return fmt.Errorf("corpus %s: no valid values", path)
+	}
+	pii, decoys = c.Valid, c.Decoys
+	return nil
+}
+
+// body builds a message of size bytes (longer only if the planted items alone exceed it) with
+// nPII values and nDecoy decoys interleaved and spread through it.
+func body(seq, size, nPII, nDecoy int) (string, []string) {
+	var items, planted []string
+	for i, v, d := 0, 0, 0; i < nPII+nDecoy; i++ {
+		if v < nPII && (d >= nDecoy || i%2 == 0) {
+			pv := pii[(seq+v)%len(pii)]
+			items, planted = append(items, " pii=\""+pv+"\" "), append(planted, pv)
+			v++
+		} else {
+			items = append(items, " "+decoys[(seq+d)%len(decoys)].Text+" ")
+			d++
+		}
+	}
 	var sb strings.Builder
-	var planted []string
-	slot := max(size/(nPII+1), 1)
-	for i := 0; i < nPII; i++ {
+	slot := max(size/(len(items)+1), 1)
+	for i, it := range items {
 		for sb.Len() < (i+1)*slot-40 {
 			sb.WriteString(filler[:min(len(filler), (i+1)*slot-40-sb.Len())])
 		}
-		v := pii[(seq+i)%len(pii)]
-		sb.WriteString(" pii=\"" + v + "\" ")
-		planted = append(planted, v)
+		sb.WriteString(it)
 	}
 	for sb.Len() < size {
 		sb.WriteString(filler[:min(len(filler), size-sb.Len())])
@@ -64,6 +102,7 @@ type sink struct {
 	received  atomic.Int64
 	leaks     atomic.Int64
 	tokens    atomic.Int64
+	intact    atomic.Int64 // decoy needles that arrived unchanged
 	planted   map[string]bool
 	sampleN   int
 	sampled   []map[string]any // first sampleN records as received at the sink
@@ -87,6 +126,9 @@ func (s *sink) Export(_ context.Context, req plogotlp.ExportRequest) (plogotlp.E
 					}
 				}
 				s.tokens.Add(int64(strings.Count(b, "tok:")))
+				for _, d := range decoys {
+					s.intact.Add(int64(strings.Count(b, d.Needle)))
+				}
 				s.received.Add(1)
 				if s.sampleN > 0 {
 					s.mu.Lock()
@@ -119,6 +161,10 @@ type result struct {
 	CleartextLeaks  int64
 	TokensPerRecord float64
 	SendErrors      int64
+	Decoys          int
+	DecoysPlanted   int64   // decoys in received records
+	DecoysIntact    int64   // of those, arrived unchanged (not tokenized, masked or cut)
+	DecoyIntactPct  float64 // 100 = no false positives
 }
 
 func main() {
@@ -132,7 +178,20 @@ func main() {
 	sampleOut := flag.String("sample-out", "", "write the first -sample-n received records to this JSONL file")
 	sampleN := flag.Int("sample-n", 20, "records to sample with -sample-out")
 	warmup := flag.Duration("warmup", 15*time.Second, "records sent in this initial period count for loss but not latency")
+	corpus := flag.String("corpus", "", "JSON corpus of valid PII values and decoys (default: built-in values, no decoys)")
+	nDecoy := flag.Int("decoys", 0, "decoys per record (needs -corpus)")
 	flag.Parse()
+	if *corpus != "" {
+		if err := loadCorpus(*corpus); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if *nDecoy > 0 && len(decoys) == 0 {
+		log.Fatal("-decoys needs a -corpus with decoys")
+	}
+	if *nDecoy == 0 {
+		decoys = nil // count no needles when none are planted
+	}
 
 	s := &sink{planted: map[string]bool{}}
 	if *sampleOut != "" {
@@ -159,10 +218,10 @@ func main() {
 	}
 	client := plogotlp.NewGRPCClient(conn)
 
-	// Pre-build one body per PII rotation so generation cost stays out of the measurement.
-	bodies := make([]string, len(pii))
+	// Pre-build one body per PII/decoy rotation so generation cost stays out of the measurement.
+	bodies := make([]string, len(pii)*max(len(decoys), 1))
 	for i := range bodies {
-		bodies[i], _ = body(i, *size, *nPII)
+		bodies[i], _ = body(i, *size, *nPII, *nDecoy)
 	}
 
 	const tick = 10 * time.Millisecond
@@ -231,6 +290,10 @@ func main() {
 		AchievedRate: float64(s.received.Load()) / elapsed.Seconds(),
 		LatencyP50ms: pct(0.50), LatencyP95ms: pct(0.95), LatencyP99ms: pct(0.99), LatencyMaxms: pct(1)}
 	r.Lost = r.Sent - r.Received
+	r.Decoys, r.DecoysPlanted, r.DecoysIntact = *nDecoy, r.Received*int64(*nDecoy), s.intact.Load()
+	if r.DecoysPlanted > 0 {
+		r.DecoyIntactPct = 100 * float64(r.DecoysIntact) / float64(r.DecoysPlanted)
+	}
 	if r.Received > 0 {
 		r.TokensPerRecord = float64(s.tokens.Load()) / float64(r.Received)
 	}
