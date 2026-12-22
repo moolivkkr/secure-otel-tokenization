@@ -1,19 +1,28 @@
 """Detokenize-on-select for Spark: detok(token, case_id), detok_text(text, case_id), token_index(class, value).
 
-Contract: lakehouse/CONTRACTS.md sections 2 and 5. Everything above the line "OPEN-SOURCE SPARK ONLY" is
-copied verbatim into Databricks Unity Catalog functions by lakehouse/databricks/build_functions.py, so it
-uses only the standard library and pandas, reads no files or environment, and must not contain two
-consecutive dollar signs.
+Contract: lakehouse/CONTRACTS.md sections 2, 5 and 6 (6 wins). Every request is authenticated by the end user's own
+short-lived workload identity: a client certificate and the access token bound to it. Nothing here names a user to
+the detokenizer; it decides who is asking from what it verified.
+
+Everything above the line "OPEN-SOURCE SPARK ONLY" is copied verbatim into Databricks Unity Catalog functions by
+lakehouse/databricks/build_functions.py, so it uses only the standard library and pandas, takes no settings from
+files or the environment, and must not contain two consecutive dollar signs.
 
 No value, token, user or credential is ever logged or put in an exception message. Errors are raised
 outside `except` blocks so the original exception, which may quote such data, is not attached either.
 """
+import base64
+import calendar
+import copy
+import hashlib
+import hmac
 import http.client
-import ipaddress
 import json
+import os
 import random
 import re
 import ssl
+import tempfile
 import time
 import uuid
 from typing import Iterator, Tuple
@@ -26,6 +35,12 @@ TOKEN_RE = re.compile(r"tok:[a-z0-9_-]{1,32}:v[0-9]{1,6}:[A-Za-z0-9_-]*\.[A-Za-z
 CASE_RE = re.compile(r"[A-Z][A-Z0-9]{1,15}-[0-9]{1,12}")
 CLASS_RE = re.compile(r"[a-z0-9_-]{1,32}")
 INDEX_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+PRINCIPAL_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}\.user\.([a-z0-9][a-z0-9_-]{0,62})")  # <tenant>.user.<name>
+JWT_RE = re.compile(r"[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+")
+PEM_CERT_RE = re.compile(r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----")
+
+# Post-quantum first, classical P-384 while the server still accepts it (CONTRACTS.md 6.4).
+TLS_GROUPS = "SecP384r1MLKEM1024:secp384r1"
 
 MAX_TOKENS = 5000
 MAX_BODY = (8 << 20) - (64 << 10)  # the server's limit is 8 MiB; leave room for the envelope
@@ -36,8 +51,8 @@ FATAL_KINDS = ("malformed", "unknown_key", "tampered")
 
 STATUS_HINT = {
     400: "request or case ID rejected",
-    401: "caller not authenticated",
-    403: "caller is not a delegate, the user lacks this right, or the tenant is not served",
+    401: "the user credential was not accepted",
+    403: "the user lacks this right, or the tenant is not served",
     404: "no such endpoint, or no index key for this class",
     413: "request too large",
     429: "volume cap or rate limit reached",
@@ -50,98 +65,232 @@ class DetokError(RuntimeError):
 
 
 class Config:
-    """Where the detokenizer is and how this caller proves who it is."""
+    """Where the detokenizer is, and the credential of the one user this session belongs to.
 
-    def __init__(self, url, credential, allow_insecure_dev=False, ca_file=None, tls_groups=None,
-                 connect_timeout=5.0, read_timeout=30.0, attempts=3, backoff=0.2):
+    ca_file or ca_pem   the only CA trusted for the detokenizer; without either, the system's public CAs
+    principal           if set, the only principal the credential may have
+    session_users       how the platform's user name relates to a principal. Either a template with one "{name}",
+                        e.g. "{name}@example.com", or a dict {platform user: principal}. If set, a request is refused
+                        unless the platform reports a user and that user owns the credential. Never guessed.
+    tls_groups          key exchange groups. None: post-quantum if this Python can offer it, else OpenSSL's defaults,
+                        which include P-384. A value set here is enforced or the query fails.
+    """
+
+    def __init__(self, url, credential, ca_file=None, ca_pem=None, principal=None, session_users=None,
+                 tls_groups=None, connect_timeout=5.0, read_timeout=30.0, attempts=3, backoff=0.2):
         try:
             u = urlsplit(url)
             host, port = u.hostname, u.port
         except ValueError:
             u = host = port = None
-        if not host or u.scheme not in ("http", "https") or u.username or u.password or u.query or u.fragment:
+        if not host or u.scheme != "https" or u.username or u.password or u.query or u.fragment:
             raise DetokError("detokenizer URL must be https://host[:port][/prefix]")
-        insecure = u.scheme == "http" or credential.dev_only
-        if insecure and not (allow_insecure_dev and _is_dev_host(host)):
-            raise DetokError("plain HTTP and dev credentials need allow_insecure_dev=True and a loopback or "
-                             "host.docker.internal host")
-        self.https = u.scheme == "https"
-        self.host, self.port, self.prefix = host, port or (443 if self.https else 80), u.path.rstrip("/")
-        self.credential, self.ca_file, self.tls_groups = credential, ca_file, tls_groups
+        if principal is not None and not PRINCIPAL_RE.fullmatch(principal):
+            raise DetokError("principal must be <tenant>.user.<name>")
+        if isinstance(session_users, dict):
+            valid = session_users and all(isinstance(k, str) and k and isinstance(v, str) and PRINCIPAL_RE.fullmatch(v)
+                                          for k, v in session_users.items())
+        else:
+            valid = session_users is None or (isinstance(session_users, str) and session_users.count("{name}") == 1)
+        if not valid:
+            raise DetokError("session_users must be a template with one {name}, or a map of platform user to principal")
+        self.host, self.port, self.prefix = host, port or 443, u.path.rstrip("/")
+        self.credential, self.ca_file, self.ca_pem = credential, ca_file, ca_pem
+        self.principal, self.session_users, self.tls_groups = principal, session_users, tls_groups
         self.connect_timeout, self.read_timeout = connect_timeout, read_timeout
         self.attempts, self.backoff = max(1, attempts), backoff
 
+    def pinned(self, principal):
+        other = copy.copy(self)
+        other.principal = principal
+        return other
+
     def tls_context(self):
-        ctx = ssl.create_default_context(cafile=self.ca_file)
+        """TLS 1.3 with server verification, no client certificate yet."""
+        # Not ssl.create_default_context: that writes session keys to a file if SSLKEYLOGFILE is set.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # verifies the chain and the host name
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-        if self.tls_groups:
-            if not hasattr(ctx, "set_groups"):  # Python 3.15+
-                raise DetokError("this Python cannot select TLS groups; see lakehouse/databricks/README.md")
-            ctx.set_groups(self.tls_groups)
-        self.credential.configure_tls(ctx)
+        if self.ca_file or self.ca_pem:
+            ctx.load_verify_locations(cafile=self.ca_file, cadata=self.ca_pem)
+        else:
+            ctx.load_default_certs()
+        # set_groups is new in Python 3.15; the post-quantum group is new in OpenSSL 3.5. Older versions keep the
+        # defaults. set_ecdh_curve would work there but would shut the post-quantum group out for good.
+        if hasattr(ctx, "set_groups") and (self.tls_groups or ssl.OPENSSL_VERSION_INFO >= (3, 5)):
+            ctx.set_groups(self.tls_groups or TLS_GROUPS)
+        elif self.tls_groups:
+            raise DetokError("this Python cannot select TLS groups: use Python 3.15 or OPENSSL_CONF")
         return ctx
 
-
-def _is_dev_host(host):
-    if host in ("localhost", "host.docker.internal"):
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-class CallerCredential:
-    """How this service, not the end user, authenticates to the detokenizer."""
-
-    dev_only = False
-
-    def headers(self):
-        return {}
-
-    def configure_tls(self, ctx):
-        pass
+    def check_owner(self, principal, session_user):
+        """Refuse a credential that is not the session user's. Called before anything is sent."""
+        if self.principal is not None and principal != self.principal:
+            raise DetokError("the credential belongs to a different user than when the functions were registered")
+        if self.session_users is None:
+            return
+        if not isinstance(session_user, str) or not session_user:
+            raise DetokError("the platform did not report the session user")
+        if isinstance(self.session_users, dict):
+            ok = self.session_users.get(session_user) == principal
+        else:
+            ok = session_user == self.session_users.replace("{name}", PRINCIPAL_RE.fullmatch(principal)[1])
+        if not ok:
+            raise DetokError("the credential does not belong to the session user")
 
 
-class DatabricksServiceCredential(CallerCredential):
-    """PROPOSED: the detokenizer does not accept this yet (lakehouse/databricks/README.md, "Caller identity").
+class UserCredential:
+    """The end user's certificate, key and bound token. Subclasses say where they are kept.
 
-    Turns a Unity Catalog service credential (an AWS role) into a short-lived JWT signed by AWS STS for one
-    audience. `alias` is the name in the function's CREDENTIALS clause.
+    Instances are shipped to executors, so they hold a location, never the secret itself.
     """
 
-    def __init__(self, alias, audience, region, duration=300, sts_client=None):
-        self.alias, self.audience, self.region, self.duration = alias, audience, region, duration
-        self._sts, self._token, self._until = sts_client, None, 0.0
+    pauses = (0.1, 0.4, 1.0)  # seconds before reading an unusable credential again
 
-    def _client(self):
-        if self._sts is None:
-            import boto3
-            from databricks.service_credentials import getServiceCredentialsProvider
-            session = boto3.Session(botocore_session=getServiceCredentialsProvider(self.alias))
-            self._sts = session.client("sts", region_name=self.region,
-                                       endpoint_url="https://sts.%s.amazonaws.com" % self.region)
-        return self._sts
+    def read(self):
+        """(certificate chain PEM, key PEM, token). May raise anything; the text is never shown."""
+        raise NotImplementedError
 
-    def headers(self):
-        if time.monotonic() >= self._until:
-            out = self._client().get_web_identity_token(
-                Audience=[self.audience], SigningAlgorithm="ES384", DurationSeconds=self.duration)
-            self._token, self._until = out["WebIdentityToken"], time.monotonic() + self.duration / 2
-        return {"Authorization": "Bearer " + self._token}
+    def forget(self):
+        """Drop anything cached: what read() returned was expired or inconsistent."""
+
+    def principal(self):
+        return self._load(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))[0]
+
+    def present(self, ctx):
+        """Load the certificate into ctx; return (principal, headers)."""
+        principal, token = self._load(ctx)
+        return principal, {"Authorization": "Bearer " + token}
+
+    def _load(self, ctx):
+        # A renewal replaces three items one after the other, so a mix of old and new is read again.
+        for pause in (*self.pauses, None):
+            try:
+                cert, key, token = self.read()
+                token = token.strip()
+                problem = _credential_problem(cert, token)
+                if problem is None:
+                    _use_certificate(ctx, cert, key)
+                    return json.loads(_unb64(JWT_RE.fullmatch(token)[1]))["sub"], token
+            except DetokError as e:  # not a renewal in progress
+                problem, pause = str(e), None
+            except ssl.SSLError:
+                problem = "the certificate and key do not match or cannot be read"
+            except Exception as e:
+                problem = "it cannot be read (%s)" % type(e).__name__
+            self.forget()
+            if pause is None:
+                break
+            time.sleep(pause)
+        raise DetokError("user credential: " + problem)
+
+
+def _unb64(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def _der(data, i):
+    """(tag, start, end) of the DER element at i."""
+    tag, n, i = data[i], data[i + 1], i + 2
+    if n & 0x80:
+        k = n & 0x7F
+        n, i = int.from_bytes(data[i:i + k], "big"), i + k
+    return tag, i, i + n
+
+
+def _not_after(der):
+    """A certificate's expiry in Unix seconds. The standard library has no public way to read it."""
+    i = _der(der, _der(der, 0)[1])[1]  # Certificate, TBSCertificate
+    if der[i] == 0xA0:  # version
+        i = _der(der, i)[2]
+    for _ in range(3):  # serial number, signature algorithm, issuer
+        i = _der(der, i)[2]
+    i = _der(der, _der(der, i)[1])[2]  # validity: skip notBefore
+    tag, start, end = _der(der, i)
+    text = der[start:end].decode("ascii")
+    if tag == 0x17:  # UTCTime has a two-digit year
+        text = ("19" if text[:2] >= "50" else "20") + text
+    return calendar.timegm(time.strptime(text, "%Y%m%d%H%M%SZ"))
+
+
+def _credential_problem(cert, token):
+    """None if usable. Only spares the server useless requests and names the cause: it verifies all of this itself."""
+    pem, jwt = PEM_CERT_RE.search(cert), JWT_RE.fullmatch(token)
+    if not pem or not jwt:
+        return "the certificate or token is malformed"
+    der, claims = ssl.PEM_cert_to_DER_cert(pem[0]), json.loads(_unb64(jwt[1]))
+    if not isinstance(claims.get("sub"), str) or not PRINCIPAL_RE.fullmatch(claims["sub"]):
+        return "it is not a user's (<tenant>.user.<name>)"
+    if min(_not_after(der), float(claims["exp"])) <= time.time():
+        return "it has expired; run `detokenizer user-login` again"
+    bound = (claims.get("cnf") or {}).get("x5t#S256")
+    if not isinstance(bound, str) or not hmac.compare_digest(
+            bound.encode(), base64.urlsafe_b64encode(hashlib.sha256(der).digest()).rstrip(b"=")):
+        return "the token is not bound to the certificate"
+    return None
+
+
+def _use_certificate(ctx, cert, key):
+    """ssl loads a key only from a file: use one in memory, or where that is missing one only this user can read."""
+    data = (key.strip() + "\n" + cert).encode()
+    try:
+        fd = os.memfd_create("credential", os.MFD_CLOEXEC)
+    except (AttributeError, OSError):  # not Linux, or a sandbox without it
+        fd, path = tempfile.mkstemp()
+    else:
+        path = "/proc/self/fd/%d" % fd
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            ctx.load_cert_chain(path, password=lambda: "")  # never prompt for an encrypted key
+    finally:
+        if not path.startswith("/proc/"):
+            os.unlink(path)
+
+
+class DatabricksSecret(UserCredential):
+    """The credential in one Unity Catalog secret, `catalog.schema.name`, that only its user may read.
+
+    The secret is JSON: {"cert": "<PEM>", "key": "<PEM>", "token": "<JWT>"}. In a session-scoped UDF Databricks
+    reads it with the caller's rights. Re-read every minute, so a renewed one is used without a restart.
+    """
+
+    max_age = 60.0
+
+    def __init__(self, name):
+        if not re.fullmatch(r"\w+\.\w+\.\w+", name, re.ASCII):
+            raise DetokError("the secret name must be catalog.schema.name")
+        self.name, self._cached, self._until = name, None, 0.0
+
+    def __getstate__(self):
+        return {"name": self.name, "_cached": None, "_until": 0.0}
+
+    def read(self):
+        if self._cached is None or time.monotonic() >= self._until:
+            from databricks.secrets import get
+            catalog, schema, key = self.name.split(".")
+            item = json.loads(get(catalog=catalog, schema=schema, key=key))
+            self._cached, self._until = (item["cert"], item["key"], item["token"]), time.monotonic() + self.max_age
+        return self._cached
+
+    def forget(self):
+        self._cached = None
 
 
 class Client:
-    """Reveals for one end user. One instance per Spark task; holds no revealed values."""
+    """Reveals for the owner of the credential. One instance per Spark task; holds no revealed values.
 
-    def __init__(self, config, user, query_id):
-        self.config, self.user, self.query_id = config, user, query_id
+    session_user is what the platform reports. It is only compared with the credential, never sent.
+    """
+
+    def __init__(self, config, session_user, query_id):
+        self.config, self.session_user, self.query_id = config, session_user, query_id
 
     def reveal(self, case_id, tokens):
         """{token: value} for distinct tokens; a token the user may not reveal maps to itself."""
         out = {}
         for chunk in _chunks(tokens):
-            body = {"case_id": case_id, "on_behalf_of": self.user, "query_id": self.query_id, "tokens": chunk}
+            body = {"case_id": case_id, "query_id": self.query_id, "tokens": chunk}
             results = self._post("/v1/reveal", body).get("results")
             if not isinstance(results, list) or len(results) != len(chunk):
                 raise DetokError("detokenizer returned the wrong number of results")
@@ -162,7 +311,7 @@ class Client:
         out = {}
         for i in range(0, len(values), MAX_INDEX_VALUES):
             chunk = values[i:i + MAX_INDEX_VALUES]
-            got = self._post("/v1/index", {"class": data_class, "values": chunk, "on_behalf_of": self.user}).get("indexes")
+            got = self._post("/v1/index", {"class": data_class, "values": chunk}).get("indexes")
             if not isinstance(got, list) or len(got) != len(chunk):
                 raise DetokError("detokenizer returned the wrong number of indexes")
             # Strict: callers put the index in SQL literals, and "" would match rows without an index.
@@ -196,15 +345,14 @@ class Client:
 
     def _once(self, path, data):
         """(status, payload, problem, retry). http.client uses no proxy settings and follows no redirect."""
-        cfg, conn, step = self.config, None, "caller credential"
+        cfg, conn, step = self.config, None, "TLS setup"
         try:
-            headers = dict(cfg.credential.headers(), **{"Content-Type": "application/json", "Connection": "close"})
-            step = "TLS setup"
-            if cfg.https:
-                conn = http.client.HTTPSConnection(cfg.host, cfg.port, timeout=cfg.connect_timeout,
-                                                   context=cfg.tls_context())
-            else:
-                conn = http.client.HTTPConnection(cfg.host, cfg.port, timeout=cfg.connect_timeout)
+            ctx = cfg.tls_context()
+            step = "user credential"
+            principal, headers = cfg.credential.present(ctx)  # read for every request: it may have been renewed
+            cfg.check_owner(principal, self.session_user)
+            headers.update({"Content-Type": "application/json", "Connection": "close"})
+            conn = http.client.HTTPSConnection(cfg.host, cfg.port, timeout=cfg.connect_timeout, context=ctx)
             step = "connect"
             conn.connect()
             step = "request"
@@ -234,9 +382,12 @@ class Client:
             return None, b"", "detokenizer TLS certificate is not trusted", False
         except ssl.SSLEOFError:
             return None, b"", "detokenizer connection lost", True
-        except ssl.SSLError:
-            return None, b"", ("detokenizer TLS handshake failed (it may require SecP384r1MLKEM1024 or a client "
-                               "certificate; this Python has %s)" % ssl.OPENSSL_VERSION), False
+        except ssl.SSLError as e:
+            # With TLS 1.3 the server judges the client certificate after the handshake, so this can follow a request.
+            if re.search("ALERT_(BAD_CERT|CERTIFICATE|UNKNOWN_CA|UNSUPPORTED_CERT)", e.reason or ""):
+                return None, b"", "detokenizer refused the client certificate", False
+            return None, b"", ("detokenizer TLS handshake failed (it accepts TLS 1.3 with SecP384r1MLKEM1024 and possibly "
+                               "P-384; this Python has %s)" % ssl.OPENSSL_VERSION), False
         except TimeoutError:
             # After the request was sent the server may already have revealed, audited and counted it against
             # the volume cap, so only a connect timeout is retried.
@@ -280,22 +431,15 @@ def _chunks(tokens):
         yield chunk
 
 
-def _check_user(user):
-    if not isinstance(user, str) or not user.strip() or len(user) > 256 or not user.isprintable():
-        raise DetokError("the platform did not provide a usable end user identity")
-    return user
-
-
 def task_client(config):
-    """A client for the user running this task, as reported by the platform. There is no default user."""
     from pyspark.taskcontext import TaskContext
     tc = TaskContext.get()
     if tc is None:
-        raise DetokError("not running inside a Spark task: no end user identity")
+        raise DetokError("not running inside a Spark task")
     query_id = tc.getLocalProperty("spark.jobGroup.id") or ""
     if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", query_id):
         query_id = str(uuid.uuid4())
-    return Client(config, _check_user(tc.getLocalProperty("user")), query_id)
+    return Client(config, tc.getLocalProperty("user"), query_id)
 
 
 def _cells(series):
@@ -362,62 +506,90 @@ def token_index_batches(batches, config):
 
 # ---- OPEN-SOURCE SPARK ONLY: nothing below this line is copied into Databricks functions ----
 
-import contextlib  # noqa: E402
-import os  # noqa: E402
+import stat  # noqa: E402
 
 
-class DevHeader(CallerCredential):
-    """LOCAL TESTS ONLY: an unauthenticated name in X-Dev-Principal. Config refuses it for a non-local host."""
+class CredentialFiles(UserCredential):
+    """cert.pem, key.pem and token as written by `detokenizer user-login`.
 
-    dev_only = True
+    Holds paths, so nothing secret is in the UDF closure, the plan, the event log or Spark's own file transfer. The
+    files must exist at the same paths wherever a Python worker runs. With local[*] that is the case. On a cluster run
+    one application per user and let the cluster manager deliver the directory to driver and executors, for example a
+    Kubernetes secret volume in the pod templates with defaultMode 0440 and an fsGroup, which also follows renewals.
+    Do not use SparkContext.addFile: it copies the key to every node's disk, once.
 
-    def __init__(self, principal="svc.spark-lakehouse"):
-        self.principal = principal
-
-    def headers(self):
-        return {"X-Dev-Principal": self.principal}
-
-
-class MtlsBoundToken(CallerCredential):
-    """Client certificate plus the access token bound to it (the detokenizer's athenz mode).
-
-    Holds paths, not secrets, so it is safe to ship to executors, where the files must exist. They are read
-    for every request, so rotation needs no restart.
+    Everyone who can run code in the application can use the credential until it expires, as can root on its nodes.
     """
 
     def __init__(self, cert_file, key_file, token_file):
         self.cert_file, self.key_file, self.token_file = cert_file, key_file, token_file
 
-    def configure_tls(self, ctx):
-        ctx.load_cert_chain(self.cert_file, self.key_file)
-
-    def headers(self):
-        with open(self.token_file, encoding="ascii") as f:
-            return {"Authorization": "Bearer " + f.read().strip()}
+    def read(self):
+        return (_read_file(self.cert_file, "certificate", private=False), _read_file(self.key_file, "key"),
+                _read_file(self.token_file, "token"))
 
 
-def config_from_env(env=os.environ):
-    """DETOK_URL, DETOK_CA_FILE and either DETOK_CERT_FILE + DETOK_KEY_FILE + DETOK_TOKEN_FILE, or for local
-    tests DETOK_ALLOW_INSECURE_DEV=1 (optional DETOK_DEV_PRINCIPAL)."""
+def _read_file(path, what, private=True):
+    """Check the opened file, not the path, so it cannot be swapped in between."""
+    with open(os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK), encoding="ascii") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise DetokError("the %s file is not a regular file" % what)
+        # PostgreSQL's rule: 0600, or group-readable if root owns it, as a Kubernetes secret volume with fsGroup is.
+        if private and st.st_mode & (0o037 if st.st_uid == 0 else 0o077):
+            raise DetokError("the %s file must be readable by its owner only (chmod 600)" % what)
+        return f.read(1 << 18)
+
+
+def config_from_env(env=os.environ, credential_dir=None):
+    """DETOK_URL, DETOK_CA_FILE and DETOK_CERT_FILE, DETOK_KEY_FILE, DETOK_TOKEN_FILE; credential_dir replaces the
+    last three. Optional: DETOK_SESSION_USERS (template, or JSON object) and DETOK_TLS_GROUPS, see Config."""
     if not env.get("DETOK_URL"):
         raise DetokError("DETOK_URL is not set")
-    dev = env.get("DETOK_ALLOW_INSECURE_DEV") == "1"
-    files = [env.get(k) for k in ("DETOK_CERT_FILE", "DETOK_KEY_FILE", "DETOK_TOKEN_FILE")]
-    if all(files):
-        credential = MtlsBoundToken(*files)
-    elif dev and not any(files):
-        credential = DevHeader(env.get("DETOK_DEV_PRINCIPAL") or "svc.spark-lakehouse")
+    if credential_dir:
+        files = [os.path.join(credential_dir, f) for f in ("cert.pem", "key.pem", "token")]
     else:
-        raise DetokError("set DETOK_CERT_FILE, DETOK_KEY_FILE and DETOK_TOKEN_FILE")
-    return Config(env["DETOK_URL"], credential, allow_insecure_dev=dev, ca_file=env.get("DETOK_CA_FILE"))
+        files = [env.get(k) for k in ("DETOK_CERT_FILE", "DETOK_KEY_FILE", "DETOK_TOKEN_FILE")]
+        if not all(files):
+            raise DetokError("set DETOK_CERT_FILE, DETOK_KEY_FILE and DETOK_TOKEN_FILE")
+    users = env.get("DETOK_SESSION_USERS") or None
+    if users and users.lstrip().startswith("{") and not users.startswith("{name}"):
+        try:
+            users = json.loads(users)
+        except ValueError:
+            users = ""
+    return Config(env["DETOK_URL"], CredentialFiles(*(os.path.abspath(f) for f in files)),
+                  ca_file=env.get("DETOK_CA_FILE") or None, session_users=users,
+                  tls_groups=env.get("DETOK_TLS_GROUPS") or None)
 
 
 def register(spark, config=None):
-    """Register detok and detok_text as SQL functions. Configuration is read here, on the driver."""
+    """Register detok, detok_text and token_index as SQL functions of this session, for one user.
+
+    The configuration is read here, on the driver. With files, the credential's owner is fixed here too: a renewed
+    credential is picked up, another person's is refused.
+    """
     from pyspark.sql.functions import pandas_udf
 
     config = config or config_from_env()
-    spark.sparkContext.addPyFile(os.path.abspath(__file__))  # executors import this module by name
+    if os.environ.get("DATABRICKS_RUNTIME_VERSION"):
+        # Several people share a Databricks workspace and it reports who runs a query: use that.
+        if config.session_users is None:
+            raise DetokError("set session_users (DETOK_SESSION_USERS): how a Databricks user name relates to a "
+                             "principal. See lakehouse/databricks/README.md")
+    if isinstance(config.credential, CredentialFiles):
+        principal = config.credential.principal()
+        if config.principal not in (None, principal):
+            raise DetokError("the credential does not belong to the configured principal")
+        config = config.pinned(principal)
+
+    here = os.path.abspath(__file__)  # executors import this module by name
+    try:
+        sc = spark.sparkContext
+    except Exception:  # Spark Connect: Databricks standard and serverless compute
+        spark.addArtifacts(here, pyfile=True)
+    else:
+        sc.addPyFile(here)
 
     def detok(batches: Iterator[Tuple[pd.Series, pd.Series]]) -> Iterator[pd.Series]:
         yield from detok_batches(batches, config)
@@ -425,36 +597,25 @@ def register(spark, config=None):
     def detok_text(batches: Iterator[Tuple[pd.Series, pd.Series]]) -> Iterator[pd.Series]:
         yield from detok_text_batches(batches, config)
 
-    for f in (detok, detok_text):
+    def token_index(batches: Iterator[Tuple[pd.Series, pd.Series]]) -> Iterator[pd.Series]:
+        yield from token_index_batches(batches, config)
+
+    for f in (detok, detok_text, token_index):
         spark.udf.register(f.__name__, pandas_udf(f, "string").asNondeterministic())
 
 
 def token_index(data_class, value, config=None, spark=None):
-    """The index of a known value, for `WHERE <column>_idx = '<index>'`. One call, on the driver."""
-    if spark is None:
-        from pyspark.sql import SparkSession
-        spark = SparkSession.getActiveSession()
-    if spark is None:
-        raise DetokError("no active Spark session: no end user identity")
-    user = _check_user(spark.sparkContext.getLocalProperty("user"))
-    client = Client(config or config_from_env(), user, str(uuid.uuid4()))
-    return _index_batch(client, [data_class], [value])[0]
+    """The index of a known value, for `WHERE <column>_idx = '<index>'`. One call, on the driver.
 
-
-@contextlib.contextmanager
-def as_user(spark, name):
-    """SIMULATION FOR LOCAL TESTS, NOT AUTHENTICATION: run the enclosed Spark actions as `name`.
-
-    On Databricks the platform sets "user". In open-source Spark any code holding the SparkContext can set
-    it, as this helper does, so there it proves nothing. Spark is lazy: the action (collect, write), not
-    just the query definition, must be inside the `with` block.
+    On Databricks use the SQL function instead: SET VAR idx = (SELECT token_index('username', 'alice.johnson')).
     """
-    if os.environ.get("DATABRICKS_RUNTIME_VERSION"):
-        raise DetokError("as_user is for local tests only")
-    sc = spark.sparkContext
-    before = sc.getLocalProperty("user")
-    sc.setLocalProperty("user", name)
-    try:
-        yield
-    finally:
-        sc.setLocalProperty("user", before)
+    config, user = config or config_from_env(), None
+    if config.session_users is not None:
+        if spark is None:
+            from pyspark.sql import SparkSession
+            spark = SparkSession.getActiveSession()
+        try:
+            user = spark.sparkContext.getLocalProperty("user")
+        except Exception:
+            user = None  # check_owner refuses
+    return _index_batch(Client(config, user, str(uuid.uuid4())), [data_class], [value])[0]

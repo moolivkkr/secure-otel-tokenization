@@ -47,6 +47,9 @@ Index normalization (`tokencrypto.Normalize`), so one person has one index acros
 
 ## 2. Detokenizer: same endpoint, batch form
 
+> Users now authenticate themselves (section 6.3). `on_behalf_of`, the delegate and the `groups` with
+> user names below apply only with `-allow-delegation` and in dev mode; the lakehouse uses neither.
+
 `POST /v1/reveal`. The single form (`{"token","case_id"}`) is unchanged. Batch form:
 
     {"case_id":"CASE-123","on_behalf_of":"alice","query_id":"<opaque, audit only>","tokens":["tok:...~", ...]}
@@ -231,7 +234,11 @@ nobody: it only carries the user's short-lived credential.
   certificate, and the device provider never confirms a user certificate.
 - Roles are Athenz roles in the tenant domain. The detokenizer maps them to classes with policy.yaml (section 6.2: role
   name = group name).
-- A user credential is a directory: `cert.pem`, `key.pem`, `token` (0600). The long-term key never goes to Spark.
+- A user credential is a directory: `cert.pem`, `key.pem`, `token` (0600, or readable by a group if root owns it, as in a
+  Kubernetes secret volume). The long-term key never goes to Spark. Each file is replaced atomically, not the three
+  together: a reader that finds a mixture reads again.
+- Service principals and scheduled jobs have no user identity and are refused. Open decision, see the Databricks README.
+- Services attested by a device, such as `<tenant>.analyst`, cannot reveal unless `-analyst-services` names them.
 - Delegation (`on_behalf_of`) is off unless the detokenizer runs with `-allow-delegation`. The lakehouse does not use it.
 - The audit principal is the certificate's principal, `auth_method` is `bound-token`.
 
@@ -239,11 +246,15 @@ nobody: it only carries the user's short-lived credential.
 
 `serve -tls-kex pq-required` (default, unchanged for agents) accepts only SecP384r1MLKEM1024. `pq-preferred` uses it when
 the client offers it, otherwise classical P-384. TLS 1.3 only in both. The audit record holds the negotiated group
-(`tls_kex`), so it is visible when every client has moved and `pq-required` can be switched on.
+(`tls_kex`), for reveals and index searches; key requests of agents (always post-quantum) and refused handshakes are not audited.
+Python offers the post-quantum group by itself from 3.15 with OpenSSL 3.5. The Spark image (Python 3.10, OpenSSL 3.0)
+uses P-384.
 
 ### 6.5 Command-line interfaces
 
     detokenizer user-login -user-cert F -user-key F -zts-url U -zts-ca F -tenant T -role R[,R] -out DIR [-expiry 60m]
-    ztslocal -listen 127.0.0.1:PORT -dir DIR          development only: a stand-in for ZTS and both providers
+    ztslocal -listen 127.0.0.1:PORT -dir DIR [-config FILE]     development only: a stand-in for ZTS and both providers
 
-`detok.py` reads the credential from DETOK_CERT_FILE, DETOK_KEY_FILE and DETOK_TOKEN_FILE.
+`-zts-url` ends in `/zts/v1`. `detok.py` reads DETOK_URL (https), DETOK_CA_FILE and the credential from DETOK_CERT_FILE,
+DETOK_KEY_FILE and DETOK_TOKEN_FILE. Optional: DETOK_TLS_GROUPS, and DETOK_SESSION_USERS, which maps the platform's user
+names to principals and is required on Databricks.

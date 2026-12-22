@@ -1,9 +1,11 @@
-"""Tests for detok.py against a stub detokenizer that follows CONTRACTS.md section 2. No Spark needed.
+"""Tests for detok.py against a stub detokenizer (mTLS plus bound token, CONTRACTS.md section 6).
 
-    docker run --rm -v "$PWD:/repo:ro" -w /repo -e PYTHONDONTWRITEBYTECODE=1 python:3.12-slim-trixie \
-      sh -c 'pip install -q pandas==2.3.3 && python lakehouse/spark/test_detok.py -v'
+From the repository root:
 
-SparkTest also runs where pyspark is installed (the Spark image).
+    docker run --rm -v "$PWD:/repo:ro" -w /repo/lakehouse/spark -e PYTHONDONTWRITEBYTECODE=1 \
+      --entrypoint python3 otel-lakehouse/spark:dev -m unittest test_detok
+
+SparkTest needs pyspark; the rest runs with pandas and the openssl command.
 """
 import base64
 import contextlib
@@ -17,6 +19,7 @@ import re
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,8 +35,90 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import detok as d  # noqa: E402
 
-DELEGATE = "svc.spark-lakehouse"
 GRANTS = {"alice": {"username", "email"}, "tina": {"username"}, "nora": set()}
+PKI = None  # directory with the test CA, the server certificate and one credential directory per user
+
+
+def principal(name):
+    return "endpoint.user." + name
+
+
+def openssl(*args):
+    subprocess.run(["openssl", *args], cwd=PKI, check=True, capture_output=True)
+
+
+def self_signed(name, *extra):
+    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-nodes", "-days", "2",
+            "-keyout", name + ".key", "-out", name + ".pem", "-subj", "/CN=" + name, *extra)
+
+
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def bound_token(cert_pem, sub, exp=None, **claims):
+    """Unsigned: only the detokenizer checks signatures. "SECRET" makes a leak visible."""
+    der = ssl.PEM_cert_to_DER_cert(cert_pem)
+    claims = {"sub": sub, "exp": int(time.time()) + 3600 if exp is None else exp,
+              "cnf": {"x5t#S256": b64(hashlib.sha256(der).digest())}, **claims}
+    return "%s.%s.SECRET-signature" % (b64(b'{"alg":"none"}'), b64(json.dumps(claims).encode()))
+
+
+def write_private(path, text):
+    path.write_text(text)
+    path.chmod(0o600)
+
+
+def issue(where, sub, ca="ca", exp=None, cert_end=None):
+    """A credential directory as `detokenizer user-login` writes it."""
+    out = pathlib.Path(PKI, where)
+    out.mkdir(exist_ok=True)
+    csr, crt = str(out / "csr"), str(out / "cert.pem")
+    openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+            "-keyout", str(out / "key.pem"), "-out", csr, "-subj", "/CN=" + sub)
+    if cert_end is None:
+        openssl("x509", "-req", "-in", csr, "-CA", ca + ".pem", "-CAkey", ca + ".key", "-CAcreateserial",
+                "-days", "1", "-out", crt)
+    else:
+        pathlib.Path(PKI, "index.txt").write_text("")
+        pathlib.Path(PKI, "ca.cnf").write_text(
+            "[ca]\ndefault_ca=c\n[c]\ndatabase=index.txt\nnew_certs_dir=.\ndefault_md=sha256\npolicy=p\n"
+            "rand_serial=yes\n[p]\ncommonName=supplied\n")
+        openssl("ca", "-batch", "-config", "ca.cnf", "-in", csr, "-cert", ca + ".pem", "-keyfile", ca + ".key",
+                "-startdate", "20200101000000Z", "-enddate", cert_end, "-notext", "-out", crt)
+    (out / "key.pem").chmod(0o600)
+    write_private(out / "token", bound_token((out / "cert.pem").read_text(), sub, exp) + "\n")
+    return str(out)
+
+
+def copy_dir(src, dst):
+    shutil.copytree(src, dst, dirs_exist_ok=True)  # keeps modes
+    return str(dst)
+
+
+def setUpModule():
+    global PKI
+    tmp = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(tmp.cleanup)
+    PKI = tmp.name
+    for name in ("ca", "otherca"):
+        self_signed(name)
+    self_signed("server", "-addext", "subjectAltName=IP:127.0.0.1")
+    for name in GRANTS:
+        issue(name, principal(name))
+
+
+def path(*names):
+    return os.path.join(PKI, *names)
+
+
+def files(name):
+    return d.CredentialFiles(*(path(name, f) for f in ("cert.pem", "key.pem", "token")))
+
+
+def config(port, credential, **kw):
+    kw = {"ca_file": path("server.pem"), "backoff": 0.001, **kw}
+    return d.Config("https://127.0.0.1:%d" % port, credential, **kw)
 
 
 def tok(value, cls="username", kind="ok"):
@@ -61,6 +146,16 @@ class Stub(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def user(self):
+        """The name in the token, if the token is bound to the certificate of this connection."""
+        try:
+            claims = json.loads(d._unb64(self.headers["Authorization"][7:].split(".")[1]))
+            der = self.connection.getpeercert(binary_form=True)
+            bound = claims["cnf"]["x5t#S256"] == b64(hashlib.sha256(der).digest())
+            return claims["sub"].rsplit(".", 1)[1] if bound else None
+        except Exception:
+            return None
+
     def do_GET(self):
         self.server.requests.append(("GET", self.path, None, {}))
         self.reply(200, {})
@@ -75,13 +170,11 @@ class Stub(http.server.BaseHTTPRequestHandler):
             if callable(step):
                 return step(self, body)
             return self.reply(step, {"error": "stub SECRET-BODY"})
-        if self.headers.get("X-Dev-Principal") != DELEGATE:
+        user = self.user()
+        if user is None:
             return self.reply(401, {})
-        user = body.get("on_behalf_of")
-        if not user:
-            return self.reply(403, {})
-        allowed = {"class", "values"} if self.path == "/v1/index" else {"case_id", "query_id", "tokens"}
-        if set(body) - allowed - {"on_behalf_of"}:  # the server refuses unknown fields
+        # The server refuses unknown fields; on_behalf_of must be gone.
+        if set(body) - ({"class", "values"} if self.path == "/v1/index" else {"case_id", "query_id", "tokens"}):
             return self.reply(400, {})
         if self.path == "/v1/index":
             if len(body["values"]) > 100:
@@ -107,14 +200,25 @@ class Stub(http.server.BaseHTTPRequestHandler):
         self.reply(200, {"results": results, "revealed": 0, "denied": 0})
 
 
+class TlsServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def finish_request(self, request, client_address):
+        with self.tls.wrap_socket(request, server_side=True) as s:  # in the connection's own thread
+            super().finish_request(s, client_address)
+
+    def handle_error(self, *a):
+        pass
+
+
 @contextlib.contextmanager
-def serve(tls=None):
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
-    srv.daemon_threads = True
+def serve():
+    srv = TlsServer(("127.0.0.1", 0), Stub)
     srv.requests, srv.script = [], []
-    if tls:
-        srv.socket = tls.wrap_socket(srv.socket, server_side=True)
-        srv.handle_error = lambda *a: None
+    srv.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv.tls.load_cert_chain(path("server.pem"), path("server.key"))
+    srv.tls.verify_mode = ssl.CERT_REQUIRED
+    srv.tls.load_verify_locations(path("ca.pem"))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         yield srv
@@ -145,13 +249,13 @@ class TestCase(unittest.TestCase):
 class Base(TestCase):
     def setUp(self):
         self.srv = self.enterContext(serve())
-        self.props = {"user": "alice"}
+        self.enterContext(mock.patch.object(d.UserCredential, "pauses", ()))
+        self.props = {}
         self.cfg = self.config()
         self.with_context(self.props)
 
-    def config(self, **kw):
-        kw = {"credential": d.DevHeader(), "allow_insecure_dev": True, "backoff": 0.001, **kw}
-        return d.Config("http://127.0.0.1:%d" % self.srv.server_port, **kw)
+    def config(self, who="alice", **kw):
+        return config(self.srv.server_port, files(who) if isinstance(who, str) else who, **kw)
 
     def with_context(self, props):
         tc = None if props is None else types.SimpleNamespace(getLocalProperty=props.get)
@@ -175,7 +279,7 @@ class Base(TestCase):
         e = cm.exception
         self.assertIsNone(e.__cause__)
         self.assertIsNone(e.__context__)
-        for s in ("tok:", "SECRET", "alice", DELEGATE, *secrets):
+        for s in ("tok:", "SECRET", "alice", "BEGIN", *secrets):
             self.assertNotIn(s, str(e))
         return e
 
@@ -216,7 +320,7 @@ class SemanticsTest(Base):
         self.assertEqual(got, ["ann ran bob as ann_x", None, "nothing", "annbob", "/home/bob/f"])
 
     def test_text_mixes_forbidden_and_allowed(self):
-        self.props["user"] = "tina"
+        self.cfg = self.config("tina")
         u, e = tok("ann"), tok("ann@x", "email")
         self.assertEqual(self.text(["%s=%s" % (u, e)], ["CASE-1"]), ["ann=" + e])
 
@@ -231,9 +335,18 @@ class SemanticsTest(Base):
         self.assertEqual(self.srv.requests, [])
 
     def test_forbidden_is_unchanged(self):
-        self.props["user"] = "nora"
+        self.cfg = self.config("nora")
         a = tok("ann")
         self.assertEqual(self.detok([a, a], ["CASE-1"] * 2), [a, a])
+
+    def test_token_without_index(self):
+        """Classes such as card_part have tokens with an empty index part."""
+        t = "tok:card_part:v1:." + tok("424242", "card_part").split(".", 1)[1]
+        self.assertTrue(d.TOKEN_RE.fullmatch(t))
+        with mock.patch.dict(GRANTS, alice={"card_part"}):
+            self.assertEqual(self.detok([t], ["CASE-1"]), ["424242"])
+            self.assertEqual(self.text(["bin %s." % t], ["CASE-1"]), ["bin 424242."])
+        self.assertEqual(self.detok([t], ["CASE-1"]), [t])
 
     def test_item_failures(self):
         for kind in d.FATAL_KINDS:
@@ -278,7 +391,7 @@ class SemanticsTest(Base):
                                (series("username", "email", "username", "username"), series("ann", "bob", None, "ann")))[0]
         want = [tok(v).split(":")[3].split(".")[0] for v in ("ann", "bob")]
         self.assertEqual(got, [want[0], want[1], None, want[0]])
-        self.assertEqual(self.srv.requests[0][2], {"class": "username", "values": ["ann"], "on_behalf_of": "alice"})
+        self.assertEqual(self.srv.requests[0][2], {"class": "username", "values": ["ann"]})
         self.srv.requests.clear()
         names = ["n%d" % i for i in range(101)]
         got = self.run_batches(d.token_index_batches, (series(*["username"] * 101), series(*names)))[0]
@@ -291,26 +404,182 @@ class SemanticsTest(Base):
 
 
 class IdentityTest(Base):
-    def test_request_identity(self):
-        self.props["spark.jobGroup.id"] = "job-7"
-        self.detok([tok("a")], ["CASE-1"])
-        _, path, body, headers = self.srv.requests[0]
-        self.assertEqual((path, body["on_behalf_of"], body["query_id"]), ("/v1/reveal", "alice", "job-7"))
-        self.assertEqual(headers["X-Dev-Principal"], DELEGATE)
+    def one(self, cfg=None):
+        return self.detok([tok("ann")], ["CASE-1"], cfg)
 
-    def test_missing_user_is_an_error(self):
-        for user in (None, "", "  ", "alice\nx", 7):
-            self.props["user"] = user
-            self.fails("identity", self.detok, [tok("a")], ["CASE-1"])
-        self.with_context(None)
-        self.fails("identity", self.detok, ["no token"], ["CASE-1"])
+    def refused(self, pattern, cfg):
+        self.fails(pattern, self.one, cfg)
         self.assertEqual(self.srv.requests, [])
+
+    def test_request_names_nobody(self):
+        self.props.update({"spark.jobGroup.id": "job-7", "user": "mallory"})
+        self.assertEqual(self.one(), ["ann"])
+        _, where, body, headers = self.srv.requests[0]
+        self.assertEqual((where, set(body), body["query_id"]), ("/v1/reveal", {"case_id", "query_id", "tokens"}, "job-7"))
+        self.assertEqual(headers["Authorization"], "Bearer " + pathlib.Path(path("alice", "token")).read_text().strip())
+        self.assertNotIn("mallory", json.dumps([body, headers]))
+
+    def test_the_credential_decides(self):
+        e = tok("ann@x", "email")
+        self.assertEqual(self.detok([e], ["CASE-1"], self.config("alice")), ["ann@x"])
+        self.assertEqual(self.detok([e], ["CASE-1"], self.config("tina")), [e])
+
+    def test_session_user_must_own_the_credential(self):
+        template = {"session_users": "{name}@example.com"}
+        table = {"session_users": {"a.smith@example.com": principal("alice"), "tina@example.com": principal("tina")}}
+        for user, how, ok in [("alice@example.com", template, True), ("tina@example.com", template, False),
+                              ("alice@other.example.com", template, False), ("alice", template, False),
+                              ("Alice@example.com", template, False), (None, template, False), ("", template, False),
+                              ("a.smith@example.com", table, True), ("tina@example.com", table, False),
+                              ("alice@example.com", table, False), (None, table, False)]:
+            with self.subTest(user=user, how=how):
+                self.srv.requests.clear()
+                self.props["user"] = user
+                if ok:
+                    self.assertEqual(self.one(self.config(**how)), ["ann"])
+                else:
+                    self.refused("session user", self.config(**how))
+        for bad in ("alice@example.com", "{name}{name}", {}, {"a": "alice"}, {"a": 1}, 7, ""):
+            self.fails("session_users must be", self.config, session_users=bad)
+
+    def test_pinned_principal(self):
+        self.assertEqual(self.one(self.config(principal=principal("alice"))), ["ann"])
+        self.srv.requests.clear()
+        self.refused("different user", self.config("tina", principal=principal("alice")))
+        self.fails("principal must be", self.config, principal="alice")
+
+    def test_only_a_user_credential(self):
+        for sub in ("endpoint.cyber-otel", "endpoint.user", "endpoint.user.", "alice", "endpoint.user.a.b"):
+            with self.subTest(sub):
+                self.refused("not a user's", self.config(files_of(self, token={"sub": sub})))
+
+    def test_expired(self):
+        self.assertEqual(d._not_after(ssl.PEM_cert_to_DER_cert(pathlib.Path(path("server.pem")).read_text())),
+                         ssl.cert_time_to_seconds(openssl_enddate(path("server.pem"))))
+        for where, kw in (("oldtoken", {"exp": 1}), ("oldcert", {"cert_end": "20210101000000Z"})):
+            issue(where, principal("alice"), **kw)
+            self.refused("has expired", self.config(where))
+        issue("latecert", principal("alice"), cert_end="20700101000000Z")  # GeneralizedTime
+        self.assertEqual(self.one(self.config("latecert")), ["ann"])
+
+    def test_token_bound_to_another_certificate(self):
+        mixed = d.CredentialFiles(path("alice", "cert.pem"), path("alice", "key.pem"), path("tina", "token"))
+        self.refused("not bound", self.config(mixed))
+        mixed = d.CredentialFiles(path("alice", "cert.pem"), path("tina", "key.pem"), path("alice", "token"))
+        self.refused("do not match", self.config(mixed))
+
+    def test_malformed(self):
+        for name, text in (("token", "SECRET"), ("token", "a.b.c"), ("token", "a.W10.c"), ("token", "x\r\nSECRET: y"),
+                           ("cert.pem", "SECRET"), ("key.pem", "SECRET"), ("token", "\u00e9SECRET")):
+            with self.subTest(name=name, text=text):
+                self.refused("user credential: ", self.config(files_of(self, **{name.split(".")[0]: text})))
+
+    def test_file_permissions(self):
+        where = copy_dir(path("alice"), pathlib.Path(self.tmp(), "c"))
+        cfg = self.config(d.CredentialFiles(*(os.path.join(where, f) for f in ("cert.pem", "key.pem", "token"))))
+        for name in ("key.pem", "token"):
+            f = pathlib.Path(where, name)
+            for mode in (0o644, 0o604, 0o620, 0o640):
+                if os.getuid() == 0 and mode == 0o640:
+                    continue
+                f.chmod(mode)
+                self.refused("readable by its owner only", cfg)
+            f.chmod(0o400)
+            self.assertEqual(self.one(cfg), ["ann"])
+            self.srv.requests.clear()
+            f.unlink()
+            self.refused(r"cannot be read \(FileNotFoundError\)$", cfg)
+            os.mkfifo(f)
+            self.refused("not a regular file|cannot be read", cfg)
+            f.unlink()
+            shutil.copy(path("alice", name), f)
+        if os.getuid() != 0:  # as mounted from a Kubernetes secret with fsGroup
+            real = os.fstat
+            with mock.patch.object(os, "fstat", lambda fd: types.SimpleNamespace(st_mode=stat.S_IFREG | mode, st_uid=0, st_size=real(fd).st_size)):
+                for mode, ok in ((0o440, True), (0o640, True), (0o444, False), (0o660, False)):
+                    if ok:
+                        self.assertTrue(d._read_file(path("alice", "token"), "token"))
+                    else:
+                        self.fails("owner only", d._read_file, path("alice", "token"), "token")
+
+    def tmp(self):
+        return self.enterContext(tempfile.TemporaryDirectory())
+
+    def test_renewal_is_picked_up(self):
+        where = copy_dir(path("alice"), pathlib.Path(self.tmp(), "c"))
+        cfg = self.config(d.CredentialFiles(*(os.path.join(where, f) for f in ("cert.pem", "key.pem", "token"))),
+                          principal=principal("alice"))
+        renewed = issue("renewed", principal("alice"))
+
+        def batches():
+            yield series(tok("a")), series("CASE-1")
+            copy_dir(renewed, where)
+            yield series(tok("b")), series("CASE-1")
+            copy_dir(path("tina"), where)
+            yield series(tok("c")), series("CASE-1")
+
+        out = d.detok_batches(batches(), cfg)
+        self.assertEqual([next(out).tolist(), next(out).tolist()], [["a"], ["b"]])
+        used = [r[3]["Authorization"] for r in self.srv.requests]
+        self.assertEqual(used, ["Bearer " + pathlib.Path(p, "token").read_text().strip() for p in (path("alice"), renewed)])
+        self.fails("different user", next, out)
+        self.assertEqual(len(self.srv.requests), 2)
+
+    def test_half_renewed_is_read_again(self):
+        where = copy_dir(path("alice"), pathlib.Path(self.tmp(), "c"))
+        renewed = issue("renewed2", principal("alice"))
+        shutil.copy(os.path.join(renewed, "cert.pem"), where)
+        os.unlink(os.path.join(where, "token"))
+        self.enterContext(mock.patch.object(d.UserCredential, "pauses", (0.1, 0.4, 1.0)))
+        timer = threading.Timer(0.3, copy_dir, (renewed, where))
+        timer.start()
+        self.addCleanup(timer.join)
+        self.assertEqual(self.one(self.config(
+            d.CredentialFiles(*(os.path.join(where, f) for f in ("cert.pem", "key.pem", "token"))))), ["ann"])
+
+    def test_nothing_secret_is_pickled_or_printed(self):
+        cred = files("alice")
+        cfg = self.config(cred)
+        self.one(cfg)
+        seen = pickle.dumps(cfg) + repr((cfg, vars(cfg), cred)).encode()
+        for name in ("key.pem", "token"):
+            text = pathlib.Path(path("alice", name)).read_bytes().split(b"\n")
+            self.assertNotIn(max(text, key=len), seen)
+
+    def test_without_memfd(self):
+        with mock.patch.object(os, "memfd_create", side_effect=OSError), \
+                mock.patch.object(tempfile, "tempdir", self.tmp()):
+            self.assertEqual(self.one(), ["ann"])
+            self.assertEqual(os.listdir(tempfile.tempdir), [])
+
+    def test_not_in_a_task(self):
+        self.with_context(None)
+        self.fails("not running inside a Spark task", self.detok, ["no token"], ["CASE-1"])
 
     def test_driver_token_index(self):
         spark = types.SimpleNamespace(sparkContext=types.SimpleNamespace(getLocalProperty=self.props.get))
-        self.assertEqual(d.token_index("username", "ann", self.cfg, spark), tok("ann").split(":")[3].split(".")[0])
-        self.props["user"] = None
-        self.fails("identity", d.token_index, "username", "ann", self.cfg, spark)
+        want = tok("ann").split(":")[3].split(".")[0]
+        self.assertEqual(d.token_index("username", "ann", self.cfg), want)
+        cfg = self.config(session_users="{name}@example.com")
+        self.fails("did not report", d.token_index, "username", "ann", cfg, spark)
+        self.fails("did not report", d.token_index, "username", "ann", cfg, object())
+        self.props["user"] = "alice@example.com"
+        self.assertEqual(d.token_index("username", "ann", cfg, spark), want)
+
+
+def files_of(test, **changed):
+    """Alice's credential with parts replaced; token may be a dict of claims."""
+    where = pathlib.Path(copy_dir(path("alice"), pathlib.Path(test.enterContext(tempfile.TemporaryDirectory()), "c")))
+    for part, text in changed.items():
+        if isinstance(text, dict):
+            text = bound_token((where / "cert.pem").read_text(), **text)
+        write_private(where / {"token": "token", "cert": "cert.pem", "key": "key.pem"}[part], text)
+    return d.CredentialFiles(*(str(where / f) for f in ("cert.pem", "key.pem", "token")))
+
+
+def openssl_enddate(pem):
+    out = subprocess.run(["openssl", "x509", "-noout", "-enddate", "-in", pem], capture_output=True, text=True, check=True)
+    return out.stdout.strip().split("=")[1]
 
 
 class TransportTest(Base):
@@ -338,7 +607,7 @@ class TransportTest(Base):
 
     def test_retry_when_connection_drops(self):
         def drop(h, body):
-            h.connection.shutdown(socket.SHUT_RDWR)
+            socket.socket.shutdown(h.connection, socket.SHUT_RDWR)
 
         def cut(h, body):
             h.send_response(200)
@@ -353,7 +622,7 @@ class TransportTest(Base):
     def test_connection_refused(self):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
-            cfg = d.Config("http://127.0.0.1:%d" % s.getsockname()[1], d.DevHeader(), True, backoff=0.001)
+            cfg = config(s.getsockname()[1], files("alice"))
             self.fails(r"connect failed \(ConnectionRefusedError\) after 3", self.one, cfg)
 
     def test_read_timeout_is_not_retried(self):
@@ -374,7 +643,7 @@ class TransportTest(Base):
         self.fails("response timed out", self.one, self.config(read_timeout=0.3))
 
     def test_redirect_refused(self):
-        where = [("Location", "http://127.0.0.1:%d/elsewhere" % self.srv.server_port)]
+        where = [("Location", "https://127.0.0.1:%d/elsewhere" % self.srv.server_port)]
         for status in (301, 302, 303, 307, 308):
             self.srv.requests.clear()
             self.srv.script[:] = [lambda h, b, s=status: h.reply(s, {}, where)]
@@ -396,83 +665,73 @@ class TransportTest(Base):
             self.srv.script[:] = [lambda h, b, r=raw: h.reply(200, r)]
             self.fails("invalid response", self.one)
 
-    def test_credential_never_in_errors(self):
-        cred = d.DevHeader("SECRET-token\r\nX: y")  # http.client's own message would quote this
-        self.fails(r"request failed \(ValueError\)", self.one, self.config(credential=cred))
+    def test_unexpected_errors_are_not_quoted(self):
+        class Broken(d.UserCredential):
+            def read(self):
+                raise ValueError("SECRET")
+
+        self.fails(r"user credential: it cannot be read \(ValueError\)$", self.one, self.config(Broken()))
 
     def test_url_policy(self):
-        dev, real = d.DevHeader(), d.CallerCredential()
-        for url, cred, flag in [
-                ("http://detok.example.com", real, True), ("http://127.0.0.1", real, False),
-                ("http://127.0.0.1.example.com", real, True), ("http://10.0.0.1", real, True),
-                ("https://detok.example.com", dev, True), ("https://127.0.0.1", dev, False),
-                ("ftp://127.0.0.1", real, True), ("https://SECRET:pw@h", real, True), ("https://h:SECRET", real, True),
-                ("https://h/?a=SECRET", real, True), ("127.0.0.1:80", real, True), ("https://", real, True)]:
+        cred = files("alice")
+        for url in ("http://detok.example.com", "http://127.0.0.1", "ftp://127.0.0.1", "https://SECRET:pw@h", "https://h:SECRET",
+                    "https://h/?a=SECRET", "127.0.0.1:80", "https://"):
             with self.subTest(url):
-                self.fails("URL must|need allow_insecure_dev", d.Config, url, cred, flag)
-        for url in ("http://localhost:1", "http://[::1]:1", "http://host.docker.internal:1"):
-            d.Config(url, dev, True)
-        self.assertEqual(d.Config("https://detok.example.com", real).port, 443)
+                self.fails("URL must", d.Config, url, cred)
+        self.assertEqual(d.Config("https://detok.example.com", cred).port, 443)
 
     def test_config_from_env(self):
-        self.assertTrue(d.config_from_env({"DETOK_URL": "http://localhost:1", "DETOK_ALLOW_INSECURE_DEV": "1"}).credential.dev_only)
-        for env in ({}, {"DETOK_URL": "https://h"}, {"DETOK_URL": "http://localhost:1"},
-                    {"DETOK_URL": "http://localhost:1", "DETOK_ALLOW_INSECURE_DEV": "1", "DETOK_CERT_FILE": "x"}):
-            self.fails("DETOK_", d.config_from_env, env)
+        env = {"DETOK_URL": "https://h", "DETOK_CERT_FILE": "/c", "DETOK_KEY_FILE": "/k", "DETOK_TOKEN_FILE": "/t"}
+        cfg = d.config_from_env(env)
+        self.assertEqual(vars(cfg.credential), {"cert_file": "/c", "key_file": "/k", "token_file": "/t"})
+        self.assertIsNone(cfg.session_users)
+        self.assertEqual(d.config_from_env(env, "/run/alice").credential.key_file, "/run/alice/key.pem")
+        for text, want in (("{name}@example.com", "{name}@example.com"),
+                           ('{"a@example.com": "endpoint.user.alice"}', {"a@example.com": "endpoint.user.alice"})):
+            self.assertEqual(d.config_from_env(dict(env, DETOK_SESSION_USERS=text)).session_users, want)
+        for missing in env:
+            self.fails("DETOK_", d.config_from_env, {k: v for k, v in env.items() if k != missing})
+        for bad in ("{", "alice@example.com", "[]", "{}"):
+            self.fails("session_users must be", d.config_from_env, dict(env, DETOK_SESSION_USERS=bad))
 
 
-@unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
 class TlsTest(Base):
-    @classmethod
-    def setUpClass(cls):
-        cls.dir = cls.enterClassContext(tempfile.TemporaryDirectory())
-        for name in ("server", "client", "other"):
-            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-nodes",
-                            "-days", "2", "-keyout", name + ".key", "-out", name + ".pem", "-subj", "/CN=" + name,
-                            "-addext", "subjectAltName=IP:127.0.0.1"], cwd=cls.dir, check=True, capture_output=True)
-        pathlib.Path(cls.dir, "token").write_text("SECRET.jwt\n")
-
-    def path(self, name):
-        return os.path.join(self.dir, name)
-
-    def server(self, mtls=False):
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(self.path("server.pem"), self.path("server.key"))
-        if mtls:
-            ctx.verify_mode = ssl.CERT_REQUIRED
-            ctx.load_verify_locations(self.path("client.pem"))
-        return self.enterContext(serve(ctx))
-
-    def reveal(self, srv, cred=None, ca="server.pem", host="127.0.0.1"):
-        cfg = d.Config("https://%s:%d" % (host, srv.server_port), cred or d.CallerCredential(), ca_file=self.path(ca),
-                       backoff=0.001)
+    def reveal(self, cfg):
         return self.detok([tok("ann")], ["CASE-1"], cfg)
 
-    def test_mtls_and_bound_token(self):
-        srv = self.server(mtls=True)
-        srv.script[:] = [lambda h, b: h.reply(200, {"results": [{"value": "ann", "class": "username"}]})]
-        cred = d.MtlsBoundToken(self.path("client.pem"), self.path("client.key"), self.path("token"))
-        self.assertEqual(self.reveal(srv, cred), ["ann"])
-        self.assertEqual(srv.requests[0][3]["Authorization"], "Bearer SECRET.jwt")
-        self.assertNotIn(b"SECRET", pickle.dumps(cred))
-        self.fails("handshake failed|connection lost", self.reveal, srv)
-        missing = d.MtlsBoundToken(self.path("client.pem"), self.path("client.key"), self.path("SECRET-no"))
-        self.fails(r"caller credential failed \(FileNotFoundError\)$", self.reveal, srv, missing)
-
     def test_untrusted_or_wrong_name(self):
-        srv = self.server()
-        self.fails("certificate is not trusted$", self.reveal, srv, ca="other.pem")
-        self.fails("certificate is not trusted$", self.reveal, srv, host="localhost")
-        self.assertEqual(srv.requests, [])
+        for kw in ({"ca_file": path("otherca.pem")}, {"ca_file": None}):
+            self.fails("certificate is not trusted$", self.reveal, self.config(**kw))
+        cfg = d.Config("https://localhost:%d" % self.srv.server_port, files("alice"), ca_file=path("server.pem"))
+        self.fails("certificate is not trusted$", self.reveal, cfg)
+        self.assertEqual(self.srv.requests, [])
+        pem = pathlib.Path(path("server.pem")).read_text()
+        self.assertEqual(self.reveal(self.config(ca_file=None, ca_pem=pem)), ["ann"])
 
-    @unittest.skipIf(ssl.OPENSSL_VERSION_INFO < (3, 5), "needs OpenSSL 3.5")
-    def test_post_quantum_only_server(self):
-        """A server like the detokenizer: default Python is refused; OPENSSL_CONF makes it work."""
+    def test_client_certificate_of_another_ca(self):
+        issue("foreign", principal("alice"), ca="otherca")
+        self.fails("refused the client certificate|connection lost|failed .ConnectionResetError", self.reveal,
+                   self.config("foreign"))
+        self.assertEqual(self.srv.requests, [])
+
+    def test_no_older_tls(self):
+        self.srv.tls.maximum_version = ssl.TLSVersion.TLSv1_2
+        self.fails("handshake failed", self.reveal, self.cfg)
+
+    def test_session_keys_are_not_logged(self):
+        log = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "keys")
+        with mock.patch.dict(os.environ, SSLKEYLOGFILE=log):
+            self.assertEqual(self.reveal(self.cfg), ["ann"])
+        self.assertFalse(os.path.exists(log))
+
+    def s_server(self, groups):
+        """A server that accepts one key exchange group. Returns (port, group used by a handshake)."""
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        p = subprocess.Popen(["openssl", "s_server", "-accept", "127.0.0.1:%d" % port, "-key", "server.key", "-cert",
-                              "server.pem", "-groups", "SecP384r1MLKEM1024", "-tls1_3", "-www"], cwd=self.dir,
+        p = subprocess.Popen(["openssl", "s_server", "-accept", "127.0.0.1:%d" % port, "-key", path("server.key"), "-cert",
+                              path("server.pem"), "-groups", groups, "-tls1_3", "-Verify", "1", "-CAfile", path("ca.pem"),
+                              "-verify_return_error", "-quiet"], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(p.wait)
         self.addCleanup(p.terminate)
@@ -480,62 +739,148 @@ class TlsTest(Base):
             with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), 1):
                 break
             time.sleep(0.05)
-        self.fails("SecP384r1MLKEM1024", self.reveal, types.SimpleNamespace(server_port=port))
-        pathlib.Path(self.dir, "pq.cnf").write_text(
-            "openssl_conf=a\n[a]\nssl_conf=b\n[b]\nsystem_default=c\n[c]\nGroups=SecP384r1MLKEM1024\n")
+        return port
+
+    def handshake(self, port, **kw):
+        cfg = config(port, files("alice"), **kw)
+        ctx = cfg.tls_context()
+        cfg.credential.present(ctx)
+        with ctx.wrap_socket(socket.create_connection(("127.0.0.1", port)), server_hostname="127.0.0.1") as s:
+            return s.version()
+
+    def test_server_with_p384_only(self):
+        """The default first key share is X25519, so this also covers the retry the server asks for."""
+        self.assertEqual(self.handshake(self.s_server("P-384")), "TLSv1.3")
+
+    @unittest.skipIf(ssl.OPENSSL_VERSION_INFO < (3, 5), "needs OpenSSL 3.5")
+    def test_post_quantum_only_server(self):
+        port = self.s_server("SecP384r1MLKEM1024")
+        if hasattr(ssl.SSLContext, "set_groups"):  # Python 3.15: used without any configuration
+            self.assertEqual(self.handshake(port), "TLSv1.3")
+            self.assertEqual(self.handshake(port, tls_groups="SecP384r1MLKEM1024"), "TLSv1.3")
+            with self.assertRaises(ssl.SSLError):
+                self.handshake(port, tls_groups="secp384r1")
+            return
+        with self.assertRaises(ssl.SSLError):
+            self.handshake(port)
+        pathlib.Path(path("pq.cnf")).write_text(
+            "openssl_conf=a\n[a]\nssl_conf=b\n[b]\nsystem_default=c\n[c]\nGroups=SecP384r1MLKEM1024:secp384r1\n")
         code = ("import sys,socket;sys.path.insert(0,%r);import detok as d\n"
-                "c=d.Config('https://127.0.0.1:%d',d.CallerCredential(),ca_file='server.pem').tls_context()\n"
-                "print(c.wrap_socket(socket.create_connection(('127.0.0.1',%d)),server_hostname='127.0.0.1').version())"
-                % (str(HERE), port, port))
-        out = subprocess.run([sys.executable, "-c", code], cwd=self.dir, capture_output=True, text=True,
-                             env=dict(os.environ, OPENSSL_CONF=self.path("pq.cnf")))
+                "c=d.Config('https://127.0.0.1:%d',d.CredentialFiles(*sys.argv[1:]),ca_file=%r)\n"
+                "x=c.tls_context();c.credential.present(x)\n"
+                "print(x.wrap_socket(socket.create_connection(('127.0.0.1',%d)),server_hostname='127.0.0.1').version())"
+                % (str(HERE), port, path("server.pem"), port))
+        out = subprocess.run([sys.executable, "-c", code, *vars(files("alice")).values()], capture_output=True, text=True,
+                             env=dict(os.environ, OPENSSL_CONF=path("pq.cnf")))
         self.assertEqual(out.stdout.strip(), "TLSv1.3", out.stderr)
+
+    @unittest.skipIf(hasattr(ssl.SSLContext, "set_groups"), "this Python can select groups")
+    def test_explicit_groups_are_never_ignored(self):
+        self.fails("cannot select TLS groups", self.reveal, self.config(tls_groups="SecP384r1MLKEM1024"))
 
 
 class DatabricksTest(Base):
     def test_sql_is_current(self):
         subprocess.run([sys.executable, str(HERE.parent / "databricks/build_functions.py"), "--check"], check=True)
 
+    def secrets(self, store):
+        """databricks.secrets as documented: get(catalog=, schema=, key=)."""
+        mod, reads = types.ModuleType("databricks.secrets"), []
+
+        def get(catalog, schema, key):
+            reads.append("%s.%s.%s" % (catalog, schema, key))
+            return store[reads[-1]]
+
+        mod.get = get
+        self.enterContext(mock.patch.dict(sys.modules, {"databricks": types.ModuleType("databricks"), "databricks.secrets": mod}))
+        return reads
+
+    def bundle(self, where):
+        return json.dumps({k: pathlib.Path(path(where, f)).read_text()
+                           for k, f in (("cert", "cert.pem"), ("key", "key.pem"), ("token", "token"))})
+
+    def test_secret(self):
+        name = "endpoint.detok_alice.credential"
+        store = {name: self.bundle("alice")}
+        reads = self.secrets(store)
+        cred = d.DatabricksSecret(name)
+        cfg = self.config(cred, session_users="{name}@example.com")
+        self.props["user"] = "alice@example.com"
+        for _ in range(3):
+            self.assertEqual(self.detok([tok("ann")], ["CASE-1"], cfg), ["ann"])
+        self.assertEqual(reads, [name])
+        self.assertNotIn(b"PRIVATE", pickle.dumps(cfg))
+        issue("renewed3", principal("alice"))
+        store[name] = self.bundle("renewed3")
+        cred._until = 0  # a minute later
+        self.detok([tok("ann")], ["CASE-1"], cfg)
+        self.assertEqual(self.srv.requests[-1][3]["Authorization"], "Bearer " + json.loads(store[name])["token"].strip())
+        self.srv.requests.clear()
+        self.props["user"] = "tina@example.com"
+        self.fails("session user", self.detok, [tok("ann")], ["CASE-1"], cfg)
+        for value in ("SECRET", "{}", '{"cert": 1, "key": 2, "token": 3}'):
+            store[name] = value
+            cred.forget()
+            self.fails("user credential", self.detok, [tok("ann")], ["CASE-1"], cfg)
+        store.clear()
+        cred.forget()
+        self.fails(r"cannot be read \(KeyError\)", self.detok, [tok("ann")], ["CASE-1"], cfg)
+        self.assertEqual(self.srv.requests, [])
+        self.fails("catalog.schema.name", d.DatabricksSecret, "a.b")
+
+    def test_expired_cache_is_read_again(self):
+        issue("expired3", principal("alice"), exp=1)
+        store = {"a.b.c": self.bundle("alice")}
+        self.secrets(store)
+        cred = d.DatabricksSecret("a.b.c")
+        cred.pauses = (0,)
+        old = json.loads(self.bundle("expired3"))
+        cred._cached, cred._until = (old["cert"], old["key"], old["token"]), time.monotonic() + 60
+        self.assertEqual(self.detok([tok("ann")], ["CASE-1"], self.config(cred)), ["ann"])
+
+    def test_register_needs_the_name_rule_on_databricks(self):
+        with mock.patch.dict(os.environ, DATABRICKS_RUNTIME_VERSION="19.0"), \
+                mock.patch.dict(sys.modules, {"pyspark.sql": types.ModuleType("pyspark.sql"),
+                                              "pyspark.sql.functions": types.SimpleNamespace(pandas_udf=None)}):
+            self.fails("set session_users", d.register, None, self.cfg)
+
     def test_generated_bodies_run(self):
-        """Executes the exact code between the dollar signs, with Databricks and AWS replaced by fakes."""
+        """Executes the exact code between the dollar signs with a fake databricks.secrets."""
         sql = (HERE.parent / "databricks/create_functions.sql").read_text()
-        bodies = re.findall(r"FUNCTION endpoint\.functions\.(\w+)\(.*?AS \$\$\n(.*?)\$\$;", sql, re.S)
+        bodies = re.findall(r"FUNCTION endpoint\.detok_alice\.(\w+)\(.*?AS \$\$\n(.*?)\$\$;", sql, re.S)
         self.assertEqual([n for n, _ in bodies], ["detok", "detok_text", "token_index"])
-        calls = []
-
-        def mint(**kw):
-            calls.append(kw)
-            return {"WebIdentityToken": "SECRET.jwt"}
-
-        creds = types.ModuleType("databricks.service_credentials")
-        creds.getServiceCredentialsProvider = lambda alias: "session:" + alias
-        boto3 = types.ModuleType("boto3")
-        boto3.Session = lambda botocore_session: types.SimpleNamespace(
-            client=lambda *a, **kw: types.SimpleNamespace(get_web_identity_token=mint))
-        self.enterContext(mock.patch.dict(sys.modules, {
-            "boto3": boto3, "databricks": types.ModuleType("databricks"), "databricks.service_credentials": creds}))
+        self.assertEqual(sql.count("SECRETS (endpoint.detok_alice.credential)"), 3)
+        reads = self.secrets({"endpoint.detok_alice.credential": self.bundle("alice")})
         index = tok("ann").split(":")[3].split(".")[0]
         args = {"detok": ((tok("ann"), "CASE-1"), "ann"), "detok_text": (("<%s>" % tok("ann"), "CASE-1"), "<ann>"),
                 "token_index": (("username", "ann"), index)}
         for name, body in bodies:
             with self.subTest(name):
-                for absent in ("X-Dev-Principal", "as_user", "import os"):
+                for absent in ("CredentialFiles", "config_from_env", "on_behalf_of", "os.environ"):
                     self.assertNotIn(absent, body)
                 ns = {}
                 exec(compile(body, name, "exec"), ns)
                 cfg = ns["CONFIG"]
-                self.assertEqual((cfg.https, cfg.port), (True, 443))
-                cfg.https, cfg.host, cfg.port = False, "127.0.0.1", self.srv.server_port  # reach the stub
-                reply = ({"indexes": [index]} if name == "token_index"
-                         else {"results": [{"value": "ann", "class": "username"}]})
-                self.srv.script[:] = [lambda h, b, r=reply: h.reply(200, r)] * 2
+                self.assertEqual((cfg.port, cfg.principal), (443, principal("alice")))
+                cfg.host, cfg.port, cfg.ca_file = "127.0.0.1", self.srv.server_port, path("server.pem")  # the stub
                 row, want = args[name]
                 batch = tuple(series(x) for x in row)
+                self.props["user"] = "alice@example.com"
                 self.assertEqual([s.tolist() for s in ns["handler"](iter([batch, batch]))], [[want]] * 2)
-                self.assertEqual(self.srv.requests[-1][3]["Authorization"], "Bearer SECRET.jwt")
-        self.assertEqual(len(calls), 3)  # one per function: cached across requests
-        self.assertEqual(calls[0], {"Audience": ["https://detok.endpoint.example.internal"],
-                                    "SigningAlgorithm": "ES384", "DurationSeconds": 300})
+                self.props["user"] = "tina@example.com"
+                with self.assertRaisesRegex(Exception, "session user"):
+                    list(ns["handler"](iter([batch])))
+        self.assertEqual(len(reads), 3)  # one per function: cached across requests
+
+    def test_generator_settings(self):
+        out = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "f.sql")
+        run = [sys.executable, str(HERE.parent / "databricks/build_functions.py"), "--out", out]
+        subprocess.run(run + ["--ca-file", path("server.pem"), "--user", "bob", "--databricks-user", "o'b@example.com"], check=True)
+        sql = pathlib.Path(out).read_text()
+        self.assertIn('"o\'b@example.com": "endpoint.user.bob"', sql)
+        self.assertIn("BEGIN CERTIFICATE", sql)
+        for bad in (["--ca-file", path("server.key")], ["--user", "Bob"], ["--url", "http://h"], ["--databricks-user", "a$$b"]):
+            self.assertNotEqual(subprocess.run(run + bad, capture_output=True).returncode, 0, bad)
 
 
 try:
@@ -550,11 +895,12 @@ class SparkTest(TestCase):
     def setUpClass(cls):
         from pyspark.sql import SparkSession
         cls.srv = cls.enterClassContext(serve())
+        cls.events = cls.enterClassContext(tempfile.TemporaryDirectory())
         cls.spark = (SparkSession.builder.master("local[4]").config("spark.ui.enabled", "false")
+                     .config("spark.eventLog.enabled", "true").config("spark.eventLog.dir", "file://" + cls.events)
+                     .config("spark.eventLog.compress", "false")
                      .config("spark.sql.shuffle.partitions", "4").getOrCreate())
         cls.addClassCleanup(cls.spark.stop)
-        cls.cfg = d.Config("http://127.0.0.1:%d" % cls.srv.server_port, d.DevHeader(), True, backoff=0.01)
-        d.register(cls.spark, cls.cfg)
         cls.rows = [(i, tok("u%d" % (i % 700)) if i % 5 else None, "cmd %s /x" % tok("u%d" % i), "CASE-%d" % (i % 3 + 1))
                     for i in range(3000)]
         cls.spark.createDataFrame(cls.rows, "id int, t string, txt string, c string").repartition(8) \
@@ -562,42 +908,91 @@ class SparkTest(TestCase):
 
     def setUp(self):
         self.srv.requests.clear()
+        self.login("alice")
+
+    def login(self, who):
+        cred = files(who) if who in GRANTS else d.CredentialFiles(*(os.path.join(who, f) for f in ("cert.pem", "key.pem", "token")))
+        d.register(self.spark, config(self.srv.server_port, cred))
 
     def test_values_by_row(self):
-        with d.as_user(self.spark, "alice"):
-            got = self.spark.sql("SELECT id, detok(t, c) t, detok_text(txt, c) x FROM ev").collect()
+        got = self.spark.sql("SELECT id, detok(t, c) t, detok_text(txt, c) x FROM ev").collect()
         self.assertEqual(len(got), 3000)
         for r in got:
             self.assertEqual(r.t, "u%d" % (r.id % 700) if r.id % 5 else None)
             self.assertEqual(r.x, "cmd u%d /x" % r.id)
-        self.assertEqual({r[2]["on_behalf_of"] for r in self.srv.requests}, {"alice"})
+        self.assertFalse(any("on_behalf_of" in r[2] for r in self.srv.requests))
 
-    def test_users_do_not_share_results(self):
-        q = self.spark.sql("SELECT id, t, detok(t, c) v FROM ev WHERE t IS NOT NULL")
-        with d.as_user(self.spark, "nora"):
-            self.assertTrue(all(r.v == r.t for r in q.collect()))
-        with d.as_user(self.spark, "alice"):
-            self.assertTrue(all(r.v == "u%d" % (r.id % 700) for r in q.collect()))
+    def test_a_query_keeps_the_user_it_was_built_with(self):
+        text = "SELECT id, t, detok(t, c) v FROM ev WHERE t IS NOT NULL"
+        alice = self.spark.sql(text)
+        self.login("nora")
+        self.assertTrue(all(r.v == r.t for r in self.spark.sql(text).collect()))
+        self.assertTrue(all(r.v == "u%d" % (r.id % 700) for r in alice.collect()))
 
-    def test_no_user_fails(self):
-        self.assertIsNone(self.spark.sparkContext.getLocalProperty("user"))
-        with self.assertRaisesRegex(Exception, "end user identity"):
-            self.spark.sql("SELECT detok(t, c) FROM ev").collect()
+    def test_renewed_and_replaced_during_a_session(self):
+        where = copy_dir(path("alice"), pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()), "c"))
+        self.login(where)
+        q = self.spark.sql("SELECT detok(t, c) v FROM ev WHERE id = 1")
+        self.assertEqual(q.collect()[0].v, "u1")
+        copy_dir(issue("renewed4", principal("alice")), where)
+        self.assertEqual(q.collect()[0].v, "u1")
+        self.assertEqual(len({r[3]["Authorization"] for r in self.srv.requests}), 2)
+        copy_dir(path("tina"), where)
+        with self.assertRaisesRegex(Exception, "different user"):
+            q.collect()
+        os.chmod(os.path.join(where, "key.pem"), 0o644)
+        with self.assertRaisesRegex(Exception, "readable by its owner only"):  # a new query: Spark keeps q's failure
+            self.spark.sql("SELECT detok(t, c) v FROM ev WHERE id = 2").collect()
+
+    def test_session_user(self):
+        sc = self.spark.sparkContext
+        self.addCleanup(sc.setLocalProperty, "user", None)
+        d.register(self.spark, config(self.srv.server_port, files("alice"), session_users="{name}@example.com"))
+        for user, error in (("tina@example.com", "does not belong"), (None, "did not report")):
+            sc.setLocalProperty("user", user)
+            with self.assertRaisesRegex(Exception, error):
+                self.spark.sql("SELECT detok(t, c) FROM ev").collect()
         self.assertEqual(self.srv.requests, [])
+        sc.setLocalProperty("user", "alice@example.com")
+        self.assertEqual(self.spark.sql("SELECT detok(t, c) v FROM ev WHERE id = 1").collect()[0].v, "u1")
+
+    def test_register_fails_early(self):
+        with self.assertRaisesRegex(d.DetokError, "FileNotFoundError"):
+            self.login("/nowhere")
 
     def test_tampered_fails_without_leaking(self):
         bad = tok("SECRETVALUE", kind="tampered")
-        with d.as_user(self.spark, "alice"), self.assertRaisesRegex(Exception, "tampered x1") as cm:
+        with self.assertRaisesRegex(Exception, "tampered x1") as cm:
             self.spark.createDataFrame([(bad,)], "t string").selectExpr("detok(t, 'CASE-1')").collect()
         self.assertNotIn(bad, str(cm.exception))
         self.assertNotIn("SECRETVALUE", str(cm.exception))
 
-    def test_index_on_driver(self):
-        with d.as_user(self.spark, "alice"):
-            idx = d.token_index("username", "u1", self.cfg)
-            n = self.spark.sql("SELECT * FROM ev WHERE split_part(split_part(t, ':', 4), '.', 1) = '%s'" % idx).count()
+    def test_index(self):
+        idx = d.token_index("username", "u1", config(self.srv.server_port, files("alice")))
+        self.assertEqual(self.spark.sql("SELECT token_index('username', 'u1') i").collect()[0].i, idx)
+        n = self.spark.sql("SELECT * FROM ev WHERE split_part(split_part(t, ':', 4), '.', 1) = '%s'" % idx).count()
         self.assertEqual(n, sum(1 for r in self.rows if r[1] == tok("u1")))
-        self.assertEqual(len(self.srv.requests), 1)
+
+    def test_credential_in_no_plan_or_event_log(self):
+        q = self.spark.sql("SELECT detok(t, c) v FROM ev")
+        q.collect()
+        plan = self.spark._jvm.PythonSQLUtils.explainString(q._jdf.queryExecution(), "extended")
+        conf = json.dumps(self.spark.sparkContext.getConf().getAll())
+        with self.assertRaises(Exception) as cm:
+            self.srv.script[:] = [401] * 8
+            q.collect()
+        self.srv.script.clear()
+        time.sleep(1)  # the event log is written in the background
+        logs = "".join(p.read_text(errors="replace") for p in pathlib.Path(self.events).rglob("*") if p.is_file())
+        self.assertIn("detok(t", plan)
+        self.assertIn("SparkListenerSQLExecutionStart", logs)
+        self.assertIn("HTTP 401", str(cm.exception))
+        parts = [pathlib.Path(path("alice", "token")).read_text().strip()]
+        parts += parts[0].split(".")[1:]
+        parts += [x for x in pathlib.Path(path("alice", "key.pem")).read_text().split("\n") if x and "-----" not in x]
+        for where, text in (("plan", plan), ("conf", conf), ("log", logs), ("error", str(cm.exception))):
+            for part in parts:
+                self.assertFalse(part in text, "credential text in " + where)
 
 
 if __name__ == "__main__":
