@@ -189,7 +189,10 @@ data are masked and never stored in any form. PCI DSS 3.3.1 forbids keeping them
 | `hostname` | yes | host names of any machine, short or full, also inside text, SPNs and URLs |
 | `ip` | yes | IPv4 and IPv6 addresses, also inside text. Clear: loopback, unspecified (`127.0.0.1`, `::1`, `0.0.0.0`, `::`) |
 | `device_id` | yes | hardware UUID and serial number, device fingerprint |
-| `card_part` | **no** | first six, last four, issuer name, a card number already truncated by the source |
+| `card_part` | **no** | first six, last four, issuer name, a card number already truncated by the source, card vault reference |
+| `iban_part` | **no** | bank BIC, bank name, last digits of an IBAN |
+| `contact_part` | **no** | shortened phone or email, surname alone |
+| `device_part` | **no** | user agent |
 | `card_expiry` | **no** | expiry |
 | `address_part` | **no** | address line 2, city, region, postcode, postcode region (of a person, not of a merchant) |
 
@@ -209,8 +212,8 @@ Dataset YAML: `no_index_classes: [...]` beside `classes` (a subset of it). A col
 |---|---|---|---|
 | endpoint | `soc-tier1` | username, hostname, ip | the same |
 | endpoint | `cyber-analyst` | username, sid, person_name, email, hostname, ip, device_id | username, sid, email, hostname, ip, device_id |
-| payments | `fraud-analyst` | email, phone, person_name, customer_id, address, address_part, ip, device_id | email, customer_id, ip, device_id |
-| payments | `payments-investigator` | fraud-analyst's, plus card, card_part, card_expiry, iban, hostname | fraud-analyst's |
+| payments | `fraud-analyst` | email, phone, person_name, customer_id, address, address_part, contact_part, ip, device_id, device_part | email, customer_id, ip, device_id |
+| payments | `payments-investigator` | fraud-analyst's, plus card, card_part, card_expiry, iban, iban_part, hostname | fraud-analyst's |
 
 ### 6.3 User identity
 
