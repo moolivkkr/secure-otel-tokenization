@@ -46,9 +46,11 @@ trap cleanup EXIT
 arch=$(docker info --format '{{.Architecture}}')
 case "$arch" in aarch64|arm64) goarch=arm64 ;; x86_64|amd64) goarch=amd64 ;; *) echo "unsupported $arch"; exit 1 ;; esac
 mkdir -p "$B/bin" "$B/keys" "$B/runs" "$B/rulepacks"
-(cd "$root/distributions/redact-dev" && go run go.opentelemetry.io/collector/cmd/builder@v0.163.0 --config manifest.yaml --skip-compilation >/dev/null)
-(cd "$root/_build/redact-dev" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -trimpath -o "$B/bin/otelcol" .)
-(cd "$root/services/detokenizer" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -trimpath -o "$B/bin/detokenizer" .)
+(cd "$root/distributions/redact-dev" && go run go.opentelemetry.io/collector/cmd/builder@v0.163.0 --config manifest.yaml --skip-compilation >/dev/null 2>&1)
+(cd "$root/_build/redact-dev" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -mod=mod -trimpath -o "$B/bin/otelcol" .)
+# Build against a copy of go.mod/go.sum, so resolving a stale requirement never edits tracked files.
+cp "$root/services/detokenizer/go.mod" "$B/detokenizer.mod"; cp "$root/services/detokenizer/go.sum" "$B/detokenizer.sum"
+(cd "$root/services/detokenizer" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -mod=mod -modfile="$B/detokenizer.mod" -trimpath -o "$B/bin/detokenizer" .)
 (cd "$root/test/loadgen" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -trimpath -o "$B/bin/loadgen" .)
 cp "$root/test/perf/corpus.json" "$B/corpus.json"
 cp "$root/test/perf/rulepacks/"*.yaml "$B/rulepacks/"
