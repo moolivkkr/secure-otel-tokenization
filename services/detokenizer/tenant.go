@@ -20,13 +20,31 @@ type Tenant struct {
 	Opener   *tokencrypto.Opener                  // reveal private keys
 	Registry *Registry                            // wrapped data keys registered by this tenant's agents
 	Agent    map[string]tokencrypto.AgentClassKey // per class (latest version): served by GET /v1/keys
+	Policy   *Policy                              // <dir>/policy.yaml; nil if the tenant has none
+
+	flights unwrapFlights
 }
 
 // LoadTenant opens <dir>/registry.jsonl and loads the tenant's keys from one of:
 //   - <dir>/kms.json: reveal private keys held in AWS KMS (production); public and index keys are
 //     served from KMS too, so no key material is on disk;
 //   - <dir>/service.json (+ optional agent.json): static key files, dev only.
+//
+// <dir>/policy.yaml, when present, holds the tenant's grants.
 func LoadTenant(name, dir string, api kmskeys.API) (*Tenant, error) {
+	policy, err := LoadTenantPolicy(filepath.Join(dir, "policy.yaml"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("tenant %s policy: %w", name, err)
+	}
+	t, err := loadTenantKeys(name, dir, api)
+	if err != nil {
+		return nil, err
+	}
+	t.Policy = policy
+	return t, nil
+}
+
+func loadTenantKeys(name, dir string, api kmskeys.API) (*Tenant, error) {
 	if _, err := os.Stat(filepath.Join(dir, "kms.json")); err == nil {
 		return loadKMSTenant(name, dir, api)
 	}
@@ -87,7 +105,7 @@ func loadKMSTenant(name, dir string, api kmskeys.API) (*Tenant, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("tenant %s kms.json: %w", name, err)
 	}
-	loaded, err := kmskeys.Load(context.Background(), api, &cfg)
+	loaded, err := kmskeys.Load(context.Background(), kmsAPI{api}, &cfg)
 	if err != nil {
 		return nil, fmt.Errorf("tenant %s: %w", name, err)
 	}

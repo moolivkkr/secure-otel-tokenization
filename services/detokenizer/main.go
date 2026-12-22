@@ -5,7 +5,7 @@
 //
 //	detokenizer keygen -agent agent-keys.json -service service-keys.json [-classes card,ssn,...]
 //	detokenizer serve  -keys service-keys.json -policy policy.yaml [-listen 127.0.0.1:8480]
-//	detokenizer serve  -tenant-dir dir -policy policy.yaml   (dir/kms.json: reveal keys in KMS)
+//	detokenizer serve  -tenant-dir dir [-policy policy.yaml] (dir/kms.json: reveal keys in KMS; dir/policy.yaml)
 //	detokenizer kms-setup -tenant t -out dir/kms.json        (key administrator)
 //	detokenizer agent-keyset -tenant-dir dir -out agent.json (dev collector key file, from KMS)
 package main
@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -86,7 +87,7 @@ func serve(args []string) error {
 	// dev
 	keys := fs.String("keys", "", "dev: service keyset (reveal private keys)")
 	agentKeys := fs.String("agent-keys", "", "dev: optional agent keyset, served by GET /v1/keys")
-	policyPath := fs.String("policy", "", "dev: authorization policy (groups + grants)")
+	policyPath := fs.String("policy", "", "dev: authorization policy (groups + grants); default: policy.yaml in -tenant-dir")
 	registryPath := fs.String("registry", "", "dev: append-only wrapped data key registry (JSONL); empty = memory only")
 	tenantDir := fs.String("tenant-dir", "", "dev: one tenant directory (kms.json or service.json, registry.jsonl), instead of -keys/-registry")
 	// athenz
@@ -100,8 +101,14 @@ func serve(args []string) error {
 	kmsEndpoint := fs.String("kms-endpoint", "", "KMS endpoint override, local KMS only (default: AWS_ENDPOINT_URL_KMS, else AWS)")
 	// both
 	auditPath := fs.String("audit", "", "audit log (JSONL); empty = stdout")
-	rate := fs.Int("rate", 30, "reveals per minute per principal")
+	rate := fs.Int("rate", 30, "single reveals per minute per principal; also index requests per minute per user")
+	batchRate := fs.Int("batch-rate", defaultBatchRate, "batch reveal requests per minute per delegate and user")
+	valuesPerHour := fs.Int("values-per-hour", defaultValuesPerHour, "values one user may reveal in a rolling hour")
 	_ = fs.Parse(args)
+
+	if *batchRate < 1 || *valuesPerHour < 1 {
+		return errors.New("serve: -batch-rate and -values-per-hour must be at least 1")
+	}
 
 	var auditOut io.Writer = os.Stdout
 	if *auditPath != "" {
@@ -124,9 +131,12 @@ func serve(args []string) error {
 		if err := requireLoopback(*listen); err != nil {
 			return err
 		}
-		policy, err := LoadPolicy(*policyPath)
-		if err != nil {
-			return err
+		var policy *Policy
+		var err error
+		if *policyPath != "" || *tenantDir == "" {
+			if policy, err = LoadPolicy(*policyPath); err != nil {
+				return err
+			}
 		}
 		var t *Tenant
 		if *tenantDir != "" {
@@ -145,6 +155,11 @@ func serve(args []string) error {
 			t = &Tenant{Opener: opener, Registry: reg, Agent: map[string]tokencrypto.AgentClassKey{}}
 		}
 		defer t.Close()
+		if policy == nil {
+			if policy = t.Policy; policy == nil {
+				return fmt.Errorf("no -policy given and no policy.yaml in %s", *tenantDir)
+			}
+		}
 		if *agentKeys != "" {
 			if err := loadAgentInto(t, *agentKeys); err != nil {
 				return err
@@ -168,6 +183,9 @@ func serve(args []string) error {
 				_ = t.Close()
 			}
 		}()
+		for _, w := range policyWarnings(tenants) {
+			log.Printf("WARNING: %s", w)
+		}
 		auth, err := newAthenzAuth(*idRegistry, *ztsCA, *namespace)
 		if err != nil {
 			return err
@@ -185,7 +203,9 @@ func serve(args []string) error {
 		return fmt.Errorf("unknown -mode %q", *mode)
 	}
 
-	hs := &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second, TLSConfig: tlsConfig}
+	srv.SetBatchLimits(*batchRate, *valuesPerHour)
+
+	hs := &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: time.Minute, TLSConfig: tlsConfig}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
@@ -205,6 +225,26 @@ func serve(args []string) error {
 		return err
 	}
 	return nil
+}
+
+// policyWarnings lists what an operator should know about athenz tenants' policies.
+func policyWarnings(tenants map[string]*Tenant) []string {
+	var out []string
+	for name, t := range tenants {
+		if t.Policy == nil {
+			out = append(out, fmt.Sprintf("tenant %s has no policy.yaml: role %s reveals EVERY class; delegation and search are refused",
+				name, DefaultRoles[ActionReveal]))
+			continue
+		}
+		for _, g := range t.Policy.Grants {
+			if g.Action == ActionDelegate && !slices.Contains(g.Classes, "*") {
+				out = append(out, fmt.Sprintf("tenant %s: the classes of the delegate grant to %q are ignored in athenz mode: role %s delegates every class",
+					name, g.Group, DefaultRoles[ActionDelegate]))
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func loadAgentInto(t *Tenant, path string) error {

@@ -85,11 +85,14 @@ const (
 	ActionReveal   = "reveal"
 	ActionKeys     = "keys"     // fetch a class's reveal public key + index key
 	ActionRegister = "register" // register a wrapped data key
+	ActionSearch   = "search"   // compute the index of a known value
+	ActionDelegate = "delegate" // act for the end user named in on_behalf_of; grants nothing else
 )
 
 // RoleAuthorizer maps actions to Athenz roles in the caller's own tenant domain:
 // <tenant>:role.cyber-analyst may reveal; <tenant>:role.otel-producers may fetch keys and
-// register data keys.
+// register data keys; <tenant>:role.reveal-delegate may act for end users. It ignores the class:
+// per-class grants come from the tenant's policy.yaml (Server.callerAllowed).
 type RoleAuthorizer struct {
 	Roles map[string]string // action -> role
 }
@@ -98,6 +101,7 @@ var DefaultRoles = map[string]string{
 	ActionReveal:   "cyber-analyst",
 	ActionKeys:     "otel-producers",
 	ActionRegister: "otel-producers",
+	ActionDelegate: "reveal-delegate",
 }
 
 func (a RoleAuthorizer) Allowed(c *Caller, action, _ string) bool {

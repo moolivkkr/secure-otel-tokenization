@@ -122,7 +122,7 @@ type athenzEnv struct {
 	kms   *kmslocal.Server
 }
 
-func newAthenzEnv(t *testing.T) *athenzEnv { return newAthenzEnvWith(t, false) }
+func newAthenzEnv(t *testing.T) *athenzEnv { return newAthenzEnvWith(t, false, nil) }
 
 // newAthenzEnvWith builds the environment; withKMS puts tenant acme's reveal keys in the local KMS
 // (kms.json) instead of service.json. The KMS client is configured only through the standard AWS
@@ -130,7 +130,9 @@ func newAthenzEnv(t *testing.T) *athenzEnv { return newAthenzEnvWith(t, false) }
 // identity creates the keys, and the service identity, which cannot create keys, loads them.
 //
 // Not parallel-safe: it sets process environment variables.
-func newAthenzEnvWith(t *testing.T, withKMS bool) *athenzEnv {
+//
+// policies maps a tenant to its policy.yaml; a tenant not in it has none.
+func newAthenzEnvWith(t *testing.T, withKMS bool, policies map[string]string) *athenzEnv {
 	zkey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	e := &athenzEnv{zts: &fakeZTS{key: zkey}, ca: map[string]*testCA{}, audit: &bytes.Buffer{}}
 	dir := t.TempDir()
@@ -165,6 +167,11 @@ func newAthenzEnvWith(t *testing.T, withKMS bool) *athenzEnv {
 		td := filepath.Join(dir, "tenants", tenant)
 		if err := os.MkdirAll(td, 0o700); err != nil {
 			t.Fatal(err)
+		}
+		if p, ok := policies[tenant]; ok {
+			if err := os.WriteFile(filepath.Join(td, "policy.yaml"), []byte(p), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if withKMS && tenant == "acme" {
 			t.Setenv("AWS_ACCESS_KEY_ID", "AKIDKEYADMIN")
@@ -284,7 +291,7 @@ func TestAthenzModeEndToEnd(t *testing.T) { athenzEndToEnd(t, newAthenzEnv(t)) }
 // The same flow with tenant acme's reveal keys in KMS: unwrapping calls KMS Decapsulate and
 // DeriveSharedSecret once per data key.
 func TestAthenzModeEndToEndKMS(t *testing.T) {
-	e := newAthenzEnvWith(t, true)
+	e := newAthenzEnvWith(t, true, nil)
 	athenzEndToEnd(t, e)
 	if c := e.kms.Calls(); c["Decapsulate"] == 0 || c["DeriveSharedSecret"] == 0 {
 		t.Fatalf("reveal did not go through KMS: %v", c)
@@ -394,5 +401,110 @@ func TestTLSRefusesClassicalOrOldPeers(t *testing.T) {
 			resp.Body.Close()
 			t.Errorf("%s: connection accepted", name)
 		}
+	}
+}
+
+// Delegation, search and per-class grants with a tenant policy.yaml: callers' Athenz roles are the
+// group names, end users are group members, and neither can stand in for the other.
+func TestAthenzPolicy(t *testing.T) {
+	const policy = `
+groups:
+  soc-tier1: [tina]
+  cyber-analyst: [alice, acme.spark]
+  spark-service: [acme.plain]
+  nobody: [nora]
+grants:
+  - {group: spark-service, action: delegate, classes: ["*"]}
+  - {group: soc-tier1, action: reveal, classes: [email]}
+  - {group: cyber-analyst, action: reveal, classes: [card, email]}
+  - {group: cyber-analyst, action: search, classes: [email]}
+`
+	e := newAthenzEnvWith(t, false, map[string]string{"acme": policy})
+	as := func(tenant, service string, roles ...string) caller {
+		cert := e.ca[tenant].workload(t, tenant, service, "m1")
+		return caller{&cert, e.zts.token(t, tenant, tenant+"."+service, roles, cert.Leaf, time.Hour)}
+	}
+	seal := func(tenant string) (card, email string) {
+		agent := as(tenant, "cyber-otel", "otel-producers")
+		s := tokencrypto.NewSealer(&athenzKeys{e: e, t: t, c: agent}, tenant+".cyber-otel/m1", time.Hour)
+		if err := s.Prepare(context.Background(), []string{"card", "email"}); err != nil {
+			t.Fatal(err)
+		}
+		card, _ = s.Tokenize("r", "card", "4111111111111111")
+		email, _ = s.Tokenize("r", "email", "bob@example.com")
+		return card, email
+	}
+	card, email := seal("acme")
+	betaCard, _ := seal("beta")
+	spark, betaSpark := as("acme", "spark", "reveal-delegate"), as("beta", "spark", "reveal-delegate")
+	analyst, tier1 := as("acme", "analyst", "cyber-analyst"), as("acme", "tier1", "soc-tier1")
+	single := func(tok string) any { return revealRequest{Token: tok, CaseID: "CASE-1"} }
+	index := map[string]any{"class": "email", "values": []string{"bob@example.com"}}
+
+	for _, c := range []struct {
+		name string
+		c    caller
+		path string
+		body any
+		code int
+		want string // results, for 200 batches
+	}{
+		{"delegate for alice", spark, "/v1/reveal", batch("alice", card, email, betaCard), 200, "4111111111111111/card bob@example.com/email !unknown_key/card"},
+		{"delegate for tina", spark, "/v1/reveal", batch("tina", card, email), 200, "!forbidden/card bob@example.com/email"},
+		{"delegate for nora", spark, "/v1/reveal", batch("nora", card, email), 200, "!forbidden/card !forbidden/email"},
+		{"a role name is not a user", spark, "/v1/reveal", batch("cyber-analyst", card), 200, "!forbidden/card"},
+		{"delegate without a user", spark, "/v1/reveal", batch("", card), 403, ""},
+		// The spark principal is listed under cyber-analyst, but callers are known by role only.
+		{"delegate, single form", spark, "/v1/reveal", single(card), 403, ""},
+		{"delegate and analyst, no user", as("acme", "both", "reveal-delegate", "cyber-analyst"), "/v1/reveal", batch("", card), 403, ""},
+		{"delegate and analyst, single form", as("acme", "both", "reveal-delegate", "cyber-analyst"), "/v1/reveal", single(card), 200, ""},
+		{"analyst may not delegate", analyst, "/v1/reveal", batch("alice", card), 403, ""},
+		// policy.yaml's delegate grant does not make a delegate: only the Athenz role does.
+		{"policy cannot make a delegate", as("acme", "plain", "spark-service"), "/v1/reveal", batch("alice", card), 403, ""},
+		{"agent may not delegate", as("acme", "cyber-otel", "otel-producers"), "/v1/reveal", batch("alice", card), 403, ""},
+		{"per-class grant: analyst", analyst, "/v1/reveal", batch("", card, email), 200, "4111111111111111/card bob@example.com/email"},
+		{"per-class grant: tier 1", tier1, "/v1/reveal", batch("", card, email), 200, "!forbidden/card bob@example.com/email"},
+		{"per-class grant: tier 1, single form", tier1, "/v1/reveal", single(card), 403, ""},
+		{"per-class grant: tier 1, single form, own class", tier1, "/v1/reveal", single(email), 200, ""},
+		{"no role", as("acme", "analyst", "other"), "/v1/reveal", batch("", card), 200, "!forbidden/card"},
+		{"index, analyst", analyst, "/v1/index", index, 200, ""},
+		{"index, tier 1", tier1, "/v1/index", index, 403, ""},
+		{"index, delegate for alice", spark, "/v1/index", map[string]any{"class": "email", "values": []string{"x"}, "on_behalf_of": "alice"}, 200, ""},
+		{"index, delegate for tina", spark, "/v1/index", map[string]any{"class": "email", "values": []string{"x"}, "on_behalf_of": "tina"}, 403, ""},
+		// beta has no policy.yaml: no delegation, no search, and the role reveals every class as before.
+		{"no policy: delegation refused", betaSpark, "/v1/reveal", batch("alice", betaCard), 403, ""},
+		{"no policy: analyst", as("beta", "analyst", "cyber-analyst"), "/v1/reveal", single(betaCard), 200, ""},
+		{"no policy: search refused", as("beta", "analyst", "cyber-analyst"), "/v1/index", index, 403, ""},
+		{"no token", caller{spark.cert, ""}, "/v1/reveal", batch("alice", card), 401, ""},
+	} {
+		code, body := e.do(t, c.c, http.MethodPost, c.path, c.body)
+		if code != c.code {
+			t.Errorf("%s: %d %s, want %d", c.name, code, body, c.code)
+			continue
+		}
+		if c.want != "" {
+			var r batchResponse
+			_ = json.Unmarshal(body, &r)
+			if show(r) != c.want {
+				t.Errorf("%s: %s, want %s", c.name, show(r), c.want)
+			}
+		}
+	}
+	if !strings.Contains(e.audit.String(), `"tenant":"acme","principal":"alice","auth_method":"bound-token"`) || !strings.Contains(e.audit.String(), `"delegate":"acme.spark"`) {
+		t.Error("audit lacks the end user or the delegate")
+	}
+	if strings.Contains(e.audit.String(), "4111") || strings.Contains(e.audit.String(), "bob@") {
+		t.Error("audit log contains a value")
+	}
+}
+
+func TestPolicyWarnings(t *testing.T) {
+	got := policyWarnings(map[string]*Tenant{
+		"open":   {},
+		"narrow": {Policy: &Policy{Grants: []Grant{{Group: "s", Action: ActionDelegate, Classes: []string{"card"}}}}},
+		"fine":   {Policy: &Policy{Grants: []Grant{{Group: "s", Action: ActionDelegate, Classes: []string{"*"}}}}},
+	})
+	if len(got) != 2 || !strings.Contains(got[0], "narrow") || !strings.Contains(got[1], "reveals EVERY class") {
+		t.Fatalf("%q", got)
 	}
 }
