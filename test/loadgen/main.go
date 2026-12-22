@@ -106,19 +106,29 @@ type sink struct {
 	planted   map[string]bool
 	sampleN   int
 	sampled   []map[string]any // first sampleN records as received at the sink
+	// Per-second series (-series-out), indexed by whole seconds since start: records received
+	// and their end-to-end latencies (warm-up included).
+	start  time.Time
+	secRcv map[int]int64
+	secLat map[int][]time.Duration
 }
 
 func (s *sink) Export(_ context.Context, req plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
 	now := time.Now().UnixNano()
-	var lats []time.Duration
+	sec := int(time.Since(s.start) / time.Second)
+	var lats, all []time.Duration
+	var n int64
 	for _, rl := range req.Logs().ResourceLogs().All() {
 		for _, sl := range rl.ScopeLogs().All() {
 			for _, lr := range sl.LogRecords().All() {
 				if v, ok := lr.Attributes().Get("loadgen.sent_ns"); ok {
+					l := time.Duration(now - v.Int())
+					all = append(all, l)
 					if _, warm := lr.Attributes().Get("loadgen.warmup"); !warm {
-						lats = append(lats, time.Duration(now-v.Int()))
+						lats = append(lats, l)
 					}
 				}
+				n++
 				b := lr.Body().Str()
 				for p := range s.planted {
 					if strings.Contains(b, p) {
@@ -142,6 +152,8 @@ func (s *sink) Export(_ context.Context, req plogotlp.ExportRequest) (plogotlp.E
 	}
 	s.mu.Lock()
 	s.latencies = append(s.latencies, lats...)
+	s.secRcv[sec] += n
+	s.secLat[sec] = append(s.secLat[sec], all...)
 	s.mu.Unlock()
 	return plogotlp.NewExportResponse(), nil
 }
@@ -165,6 +177,9 @@ type result struct {
 	DecoysPlanted   int64   // decoys in received records
 	DecoysIntact    int64   // of those, arrived unchanged (not tokenized, masked or cut)
 	DecoyIntactPct  float64 // 100 = no false positives
+	// StartUptimeS is /proc/uptime when sending began (Linux), to align -series-out with samples
+	// taken elsewhere on the same host; 0 where unavailable.
+	StartUptimeS float64
 }
 
 func main() {
@@ -180,6 +195,7 @@ func main() {
 	warmup := flag.Duration("warmup", 15*time.Second, "records sent in this initial period count for loss but not latency")
 	corpus := flag.String("corpus", "", "JSON corpus of valid PII values and decoys (default: built-in values, no decoys)")
 	nDecoy := flag.Int("decoys", 0, "decoys per record (needs -corpus)")
+	seriesOut := flag.String("series-out", "", "write per-second sent/received/latency to this JSONL file")
 	flag.Parse()
 	if *corpus != "" {
 		if err := loadCorpus(*corpus); err != nil {
@@ -193,7 +209,7 @@ func main() {
 		decoys = nil // count no needles when none are planted
 	}
 
-	s := &sink{planted: map[string]bool{}}
+	s := &sink{planted: map[string]bool{}, secRcv: map[int]int64{}, secLat: map[int][]time.Duration{}}
 	if *sampleOut != "" {
 		s.sampleN = *sampleN
 	}
@@ -227,7 +243,13 @@ func main() {
 	const tick = 10 * time.Millisecond
 	perTick := max(*rate/int(time.Second/tick), 1)
 	var sent, sendErr atomic.Int64
+	var secMu sync.Mutex
+	secSent := map[int]int64{}
+	startUp := uptime()
 	start := time.Now()
+	s.mu.Lock()
+	s.start = start
+	s.mu.Unlock()
 	t := time.NewTicker(tick)
 	seq := 0
 	var wg sync.WaitGroup
@@ -253,6 +275,7 @@ func main() {
 			seq++
 		}
 		n := int64(perTick)
+		sec := int(now.Sub(start) / time.Second)
 		sem <- struct{}{}
 		wg.Add(1)
 		go func() {
@@ -265,6 +288,9 @@ func main() {
 				return
 			}
 			sent.Add(n)
+			secMu.Lock()
+			secSent[sec] += n
+			secMu.Unlock()
 		}()
 	}
 	t.Stop()
@@ -290,6 +316,7 @@ func main() {
 		AchievedRate: float64(s.received.Load()) / elapsed.Seconds(),
 		LatencyP50ms: pct(0.50), LatencyP95ms: pct(0.95), LatencyP99ms: pct(0.99), LatencyMaxms: pct(1)}
 	r.Lost = r.Sent - r.Received
+	r.StartUptimeS = startUp
 	r.Decoys, r.DecoysPlanted, r.DecoysIntact = *nDecoy, r.Received*int64(*nDecoy), s.intact.Load()
 	if r.DecoysPlanted > 0 {
 		r.DecoyIntactPct = 100 * float64(r.DecoysIntact) / float64(r.DecoysPlanted)
@@ -308,7 +335,60 @@ func main() {
 			f.Close()
 		}
 	}
+	if *seriesOut != "" {
+		if err := writeSeries(*seriesOut, secSent, s); err != nil {
+			log.Print(err)
+		}
+	}
 	if err := json.NewEncoder(os.Stdout).Encode(r); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}
+}
+
+// writeSeries writes one JSON line per second since start: records sent (by send time), records
+// received (by receive time) and the p50/p99 end-to-end latency of those received.
+func writeSeries(path string, secSent map[int]int64, s *sink) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	last := 0
+	for k := range secSent {
+		last = max(last, k)
+	}
+	for k := range s.secRcv {
+		last = max(last, k)
+	}
+	enc := json.NewEncoder(f)
+	for t := 0; t <= last; t++ {
+		l := slices.Clone(s.secLat[t])
+		slices.Sort(l)
+		q := func(p float64) float64 {
+			if len(l) == 0 {
+				return 0
+			}
+			return float64(l[min(len(l)-1, int(float64(len(l))*p))].Microseconds()) / 1000
+		}
+		if err := enc.Encode(map[string]any{"t": t, "sent": secSent[t], "received": s.secRcv[t],
+			"p50ms": q(0.5), "p99ms": q(0.99)}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// uptime returns /proc/uptime in seconds, or 0 off Linux.
+func uptime() float64 {
+	data, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0
+	}
+	var up float64
+	if _, err := fmt.Sscanf(string(data), "%f", &up); err != nil {
+		return 0
+	}
+	return up
 }
