@@ -32,11 +32,11 @@ rules:
 
 suppressions:
   # An AWS account ID in an ARN is a 12-digit resource identifier, not PII. The rules above cannot
-  # match it; this keeps added rules of the same classes (looser SSN, phone or card patterns) from
-  # tokenizing all or part of it. Only the account field is a zone: the rest of an ARN can carry
-  # PII (an assumed-role session name is often an email), and that is still tokenized.
+  # match it; this keeps every added tokenize rule (a looser SSN or phone pattern, an account
+  # number class) from tokenizing all or part of it. No applies_to_entity_types: it covers every
+  # tokenize rule in every pack, never a secret (mask) rule. Only the account field is a zone: the
+  # rest of an ARN can carry PII (an IAM user name may be an email), and that is still tokenized.
   - id: aws-arn-account-id
     description: AWS account ID field of an ARN
-    applies_to_entity_types: [ssn, phone, card]
     suppress_inside_patterns:
       - '\barn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:(?P<zone>[0-9]{12}):'

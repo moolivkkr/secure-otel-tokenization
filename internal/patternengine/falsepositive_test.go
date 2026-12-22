@@ -35,6 +35,7 @@ func TestARNAccountIDNotTokenized(t *testing.T) {
 	loose := &RulePack{Name: "loose", Version: "1", Rules: []RuleSpec{
 		{ID: "ssn-nodash", Class: "ssn", Regex: `[0-8][0-9]{2}-?[0-9]{2}-?[0-9]{4}`, Validator: "us_ssn", Action: "tokenize"},
 		{ID: "us-phone", Class: "phone", Regex: `\(?[2-9][0-9]{2}\)?[-. ]?[0-9]{3}[-. ]?[0-9]{4}`, Action: "tokenize"},
+		{ID: "acct", Class: "account_number", Regex: `[0-9]{10,12}`, Action: "tokenize"},
 	}}
 	e := compileFPTest(t, pii, loose)
 	expectRedact(t, e, map[string]string{
@@ -44,7 +45,8 @@ func TestARNAccountIDNotTokenized(t *testing.T) {
 		// The session name of an assumed-role ARN is PII and is still tokenized.
 		"arn:aws:sts::123456789012:assumed-role/admin/alice@example.com": "arn:aws:sts::123456789012:assumed-role/admin/tok_email_A",
 	})
-	// Outside an ARN the loose patterns still cut into a longer number: whole_word_only fixes that.
+	// Outside an ARN the loose patterns still match a longer number: whole_word_only fixes partial
+	// matches, and the acct rule is meant to match there.
 	if got, _ := e.Redact("account 123456789012", ScopeLogBody, nil); got == "account 123456789012" {
 		t.Fatalf("expected the loose pattern to over-match without whole_word_only, got %q", got)
 	}
@@ -53,7 +55,7 @@ func TestARNAccountIDNotTokenized(t *testing.T) {
 	}
 	e = compileFPTest(t, pii, loose)
 	expectRedact(t, e, map[string]string{
-		"account 123456789012":          "account 123456789012",
+		"account 123456789012":          "account tok_account_number_1",
 		"ssn 123456789 on file":         "ssn tok_ssn_1 on file",
 		"call (212) 555-0142 today":     "call tok_phone_( today",
 		"ids:123456789,2125550142-done": "ids:tok_ssn_1,tok_phone_2-done",
