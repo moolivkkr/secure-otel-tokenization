@@ -46,6 +46,7 @@ type fieldRule struct {
 	mask        bool
 	elsewhere   bool
 	pattern     *regexp.Regexp
+	filter      prefilter
 	literals    []string // folded; a match contains one of them. nil = unknown
 	only        *regexp.Regexp
 	except      map[string]bool // folded
@@ -152,7 +153,7 @@ func compileFieldRule(s FieldRule, maxLen int) (fieldRule, error) {
 			return r, fmt.Errorf("pattern has %d capture groups, need exactly 1 (use (?:...) for the others)", n)
 		}
 		if ast, err := syntax.Parse(s.Pattern, syntax.Perl); err == nil {
-			r.literals = necessaryLiterals(ast)
+			r.filter, r.literals = newPrefilter(ast), necessaryLiterals(ast)
 		}
 	}
 	if len(s.Except) > 0 {
@@ -356,6 +357,15 @@ func (f *fieldRules) alreadyReplaced(s string) bool {
 
 const redactedPrefix = "[REDACTED:"
 
+// isToken reports whether s is exactly one token.
+func isToken(s string) bool {
+	if !strings.HasPrefix(s, tokencrypto.Prefix) {
+		return false
+	}
+	l := tokencrypto.TokenRegexp.FindStringIndex(s)
+	return l != nil && l[0] == 0 && l[1] == len(s)
+}
+
 // replace returns the token or placeholder for s. It never returns s: a failure masks.
 func (r *fieldRun) replace(rule int, s string) string {
 	fr := &r.rules[rule]
@@ -378,9 +388,16 @@ func (r *fieldRun) redact(rule int) string {
 
 // replacePatterns runs the pattern rules over one string.
 func (r *fieldRun) replacePatterns(s string, _ engine.Scope) (string, bool) {
+	if isToken(s) {
+		return s, false // protected as a whole
+	}
 	changed := false
+	set, ascii := chars(s)
 	for _, i := range r.patterns {
 		fr := &r.rules[i]
+		if !fr.filter.mayMatch(len(s), set, ascii) {
+			continue
+		}
 		if fr.literals != nil && !mayContain(s, fr.literals) {
 			continue
 		}
@@ -404,6 +421,7 @@ func (r *fieldRun) replacePatterns(s string, _ engine.Scope) (string, bool) {
 		if prev > 0 {
 			out.WriteString(s[prev:])
 			s, changed = out.String(), true
+			set, ascii = chars(s)
 		}
 	}
 	return s, changed
@@ -530,6 +548,9 @@ func (m *matcher) build(vs []foundValue) pdatawalk.Walker {
 }
 
 func (m *matcher) replace(s string, _ engine.Scope) (string, bool) {
+	if isToken(s) {
+		return s, false
+	}
 	m.spans = m.spans[:0]
 	for i := 0; i < len(s); {
 		end := wordEnd(s, i)
