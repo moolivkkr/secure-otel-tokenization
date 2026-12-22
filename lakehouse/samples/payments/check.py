@@ -374,15 +374,50 @@ def read_sample(folder):
     return out
 
 
-def generate(rows, seed):
+def generate(rows, seed, *more):
     """The sample, made twice: same arguments, same bytes."""
     got = []
     for _ in range(2):
         with tempfile.TemporaryDirectory() as d:
-            subprocess.check_call([sys.executable, "-B", os.path.join(HERE, "generate.py"), "--out", d, "--rows", str(rows), "--seed", str(seed)])
+            subprocess.check_call([sys.executable, "-B", os.path.join(HERE, "generate.py"), "--out", d, "--rows", str(rows), "--seed", str(seed), *more])
             got.append(read_sample(d))
     check(got[0] == got[1], "not deterministic")
     return got[0]
+
+
+def returning(per, tables, sample):
+    """--customers: stable customers, and money that follows from real transactions."""
+    demo, seen, usual = per["demo"], {}, {}
+    pays = sorted(tables["payment_events"], key=lambda r: r["event_time"])
+    for r in pays:
+        seen.setdefault(r["customer_id_idx"], []).append(r)
+    top = max(seen.values(), key=lambda rs: len({r["transaction_id"] for r in rs}))
+    check(len({r["transaction_id"] for r in top}) == demo["top_customers"][0]["payments"], "demo: the busiest customer")
+    for rs in seen.values():
+        check(len({r["customer_email_idx"] for r in rs if r["customer_email_idx"]}) <= 2 and len({r["billing_address_line1_idx"] for r in rs}) == 1, "demo: a customer changes")
+        if len(rs) > 20:
+            check(len({r["card_idx"] for r in rs}) <= 3 and len({r["device_id_idx"] for r in rs if r["source"] == "payment_gateway"}) <= 2, "demo: a customer has too many cards or devices")
+    events = {r["event_id"]: r for r in pays}
+    parents = [r for r in pays if r["event_type"] in ("capture", "refund", "void", "reversal")]
+    check(all(events.get(r["parent_event_id"], {}).get("transaction_id") == r["transaction_id"] for r in parents if r["parent_event_id"]), "demo: an operation without its payment")
+    check(all(events.get(r["original_event_id"], {}).get("transaction_id") == r["transaction_id"] for r in tables["chargebacks"]), "demo: a chargeback without its payment")
+    known = {x["payout_id"] for x in per["demo_fraud"]["payouts"]}
+    net, paid = {}, {}
+    for r in pays:
+        sign = {"capture": 1, "refund": -1}.get(r["event_type"], 0)
+        net[r["merchant_id"]] = net.get(r["merchant_id"], 0) + sign * r["amount"]
+    for r in tables["payouts"]:
+        if r["event_type"] == "settled" and r["payout_id"] not in known:
+            usual.setdefault(r["merchant_id"], set()).add(r["beneficiary_iban_idx"])
+            paid[r["merchant_id"]] = paid.get(r["merchant_id"], 0) + r["source_amount"]
+    one_owner = [m for m, ix in usual.items() if len(ix) == 1]
+    check(len(one_owner) > .7 * len(usual), "demo: merchants change their account")
+    bad = [m for m in one_owner if paid[m] > net[m] + 2 * max(r["amount"] for r in pays)]
+    check(not bad, "demo: more paid out than captured: %s" % bad[:3])
+    for name, text in sample.items():
+        if name.endswith(".jsonl"):
+            times = re.findall(r'^\{"(?:ts|timestamp)": ?"([^"]+)"', text, re.M)
+            check(times == sorted(times), "demo: %s is not in time order" % name)
 
 
 def verify(ds, dataset, sample, records, label):
@@ -514,6 +549,38 @@ def verify(ds, dataset, sample, records, label):
     for c, cls in pt["column_token_classes"].items():
         check(row[c].startswith("tok:%s:" % cls), "%s is not of class %s" % (c, cls))
     check(all(row[c] is None for c in pt["null_columns"]), "a shortened contact value has an index")
+    # The fraud case: found by each of its shared values, and nothing else has them.
+    fr = per["demo_fraud"]
+    want = fr["expected_rows"]
+    pay = {e for b in fr["purchases"] for e in b["event_ids"]} | {x["event_id"] for x in fr["card_testing"]["events"]}
+    out = {x["payout_id"] for x in fr["payouts"]}
+    one = event("payment_events", fr["card_testing"]["events"][0]["event_id"])
+    for c in ("device_id_idx", "client_ip_idx"):
+        got = {r["event_id"] for r in tables["payment_events"] if r[c] == one[c]}
+        check(got == pay and len(got) == want["payment_events"], "demo_fraud: %d events by %s" % (len(got), c))
+    cards = {r["card_idx"] for r in tables["payment_events"] if r["event_id"] in pay}
+    check(len(cards) == len(fr["cards_tested"]), "demo_fraud: %d cards" % len(cards))
+    check(sum(r["card_idx"] in cards for r in tables["payment_events"]) == want["payment_events"], "demo_fraud: its cards are used elsewhere")
+    cb = [r for r in tables["chargebacks"] if r["card_idx"] in cards]
+    check(len(cb) == want["chargebacks"] and {(r["transaction_id"], r["dispute_id"]) for r in cb} == {(b["transaction_id"], b["dispute_id"]) for b in fr["purchases"]}, "demo_fraud: chargebacks")
+    mule = {r["beneficiary_iban_idx"] for r in tables["payouts"] if r["payout_id"] in out}
+    po = [r for r in tables["payouts"] if r["beneficiary_iban_idx"] in mule]
+    check(len(mule) == 1 and len(po) == want["payouts"] and {r["payout_id"] for r in po} == out, "demo_fraud: payouts")
+    check(len({r["beneficiary_name_idx"] for r in po}) == len(fr["beneficiaries"]), "demo_fraud: beneficiaries")
+    for t, rows in (("payment_events", [r for r in tables["payment_events"] if r["event_id"] in pay]), ("chargebacks", cb), ("payouts", po)):
+        kinds = {}
+        for r in rows:
+            kinds[r["event_type"]] = kinds.get(r["event_type"], 0) + 1
+        check(kinds == fr["expected_event_types"][t], "demo_fraud: %s %s" % (t, kinds))
+    amounts = {(r["transaction_id"], str(r["amount"])[:-1]) for r in tables["payment_events"] if r["event_id"] in pay}
+    check(amounts == {(x["transaction_id"], x["amount"]) for x in fr["purchases"] + fr["card_testing"]["events"]}, "demo_fraud: amounts")
+    last = max(b["time"] for b in fr["purchases"])
+    check(fr["card_testing"]["last"] < min(b["time"] for b in fr["purchases"]) and last < min(x["created"] for x in fr["payouts"]) and max(r["event_time"] for r in po) < max(r["event_time"] for r in cb), "demo_fraud: order of events")
+    check(is_iban(fr["mule_iban"]) and all(is_card(c) for c in fr["cards_tested"]), "demo_fraud: checksums")
+
+    if "demo" in per:
+        returning(per, tables, sample)
+
     # A host has one index in every source record that names it, short or full.
     hosts = {r["host_name_idx"] for r in tables["payment_events"] if r["source"] == "legacy_processor"}
     check(1 <= len(hosts) <= 4, "legacy hosts: %d indexes" % len(hosts))
@@ -523,7 +590,7 @@ def verify(ds, dataset, sample, records, label):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--rows", type=int, default=3000)
+    ap.add_argument("--rows", type=int, default=2000)
     ap.add_argument("--seed", type=int, action="append", help="seeds for --rows records (default: 42)")
     ap.add_argument("--sample")
     ap.add_argument("--landing")
@@ -541,9 +608,10 @@ def main():
     if a.landing:
         verify(ds, dataset, read_sample(a.sample), landed(a.landing), "landing")
     else:
-        for rows, seed in ((1, 1), (500, 7), *((a.rows, s) for s in a.seed or [42])):
-            sample, rules = generate(rows, seed), Rules(copy.deepcopy(ds["field_rules"]), ds["classes"])
-            verify(ds, dataset, sample, simulated(ds, rules, sample), "rows=%d seed=%d" % (rows, seed))
+        demo = ("--customers", "150", "--merchants", "12", "--days", "30")
+        for rows, seed, *more in ((1, 1), (500, 7), (1500, 3, *demo), *((a.rows, s) for s in a.seed or [42])):
+            sample, rules = generate(rows, seed, *more), Rules(copy.deepcopy(ds["field_rules"]), ds["classes"])
+            verify(ds, dataset, sample, simulated(ds, rules, sample), " ".join(["rows=%d seed=%d" % (rows, seed), *more]))
             for r in ds["field_rules"]:
                 check(rules.hits.get(r["id"]), "field rule never fires: " + r["id"])
     for f in list(dict.fromkeys(FAILS))[:60]:

@@ -1,15 +1,26 @@
 #!/usr/bin/env python3
 """Generate synthetic payment logs and planted.json (../../CONTRACTS.md section 4).
 
-    generate.py --out DIR --rows N --seed S
+    generate.py --out DIR --rows N --seed S                                       small, for tests
+    generate.py --out DIR --rows 1000000 --customers 20000 --merchants 300 --days 30      for a demo
 
-N is the number of source records across the four files (at least the fixed persona and edge-case
-records, about 50). Same arguments, same bytes. Standard library only. Everything is synthetic:
-published test PANs or Luhn-valid numbers in their BIN ranges, published example IBANs,
-example.com, fictional 555-01xx and 020 7946 0xxx phones, documentation IP ranges.
+N is the number of source records across the four files (at least the fixed persona, fraud and
+edge-case records, about 170; a demo with few rows and many merchants can exceed N by its payouts). Same arguments, same bytes. Standard library only.
+
+With --customers, the same customers return over time with their own cards, device and address, buy at
+their usual merchants, and refunds, disputes and merchant payouts follow from their payments. Records are
+written in time order as they are made, so memory does not grow with N. planted.json then lists only
+the first SENSITIVE_CAP values of each class.
+
+Everything is synthetic: published test PANs or Luhn-valid numbers in their BIN ranges, published
+example IBANs or invented ones with a valid checksum, example.com, fictional phone ranges (US 555-01xx,
+UK numbers that Ofcom reserves for drama), documentation IP ranges.
 """
 import argparse
+import bisect
 import datetime as dt
+import heapq
+import itertools
 import json
 import os
 import random
@@ -17,7 +28,9 @@ import re
 import unicodedata
 
 BASE = dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
-SPAN_S = 20 * 86400
+DAYS = 20
+END = BASE + dt.timedelta(days=DAYS)  # a longer --days starts earlier
+SENSITIVE_CAP = 2000
 
 # --- reference data -----------------------------------------------------------------------------
 
@@ -155,8 +168,10 @@ def money(cents):
 
 
 class Gen:
-    def __init__(self, seed):
+    def __init__(self, seed, merchants=None, days=DAYS):
         self.r = random.Random(seed)
+        self.seed, self.merchants, self.days = seed, merchants or MERCHANTS, days
+        self.start = END - dt.timedelta(days=days)
         self.n = 0
         self.lines = {"payment_gateway": [], "legacy_processor": [], "dispute_service": [], "payout_service": []}
         self.unrouted = dict.fromkeys(self.lines, 0)
@@ -202,7 +217,7 @@ class Gen:
         return "".join(self.r.choice("0123456789") for _ in range(n))
 
     def when(self):
-        return BASE + dt.timedelta(milliseconds=self.r.randrange(SPAN_S * 1000))
+        return self.start + dt.timedelta(milliseconds=self.r.randrange(self.days * 86400000))
 
     # --- people, cards, payments ---
     def person(self, name=None, email=None, place=None):
@@ -260,7 +275,7 @@ class Gen:
 
     def payment(self, person=None, card=None, merchant=None, cents=None, t=None):
         r = self.r
-        m = merchant or r.choice(MERCHANTS)
+        m = merchant or r.choice(self.merchants)
         brand_card = card or self.card()
         t = t or self.when()
         return {"txn": "pay_" + self.alnum(20), "order": self.order_no(), "person": person or self.person(), "card": brand_card,
@@ -279,10 +294,10 @@ class Gen:
             p["refunded"] += cents
         opt = lambda x: full or r.random() < x
         pl, exp = per["place"], "%02d/%02d" % (c["mm"], c["yy"])
-        ua = r.choice(UAS)
+        ua = per.get("ua") or r.choice(UAS)  # a returning customer has a device of his own
         eid = "evt_" + self.alnum(18)
-        ip = self.s("ip", r.choice(("203.0.113.%d", "198.51.100.%d", "192.0.2.%d", "2001:db8:51::%x")) % r.randrange(1, 255))
-        dev, sess = self.s("device_id", self.hexid(32)), self.s("device_id", "sess_" + self.alnum(20))
+        ip = self.s("ip", per.get("ip") or r.choice(("203.0.113.%d", "198.51.100.%d", "192.0.2.%d", "2001:db8:51::%x")) % r.randrange(1, 255))
+        dev, sess = self.s("device_id", per.get("device") or self.hexid(32)), self.s("device_id", "sess_" + self.alnum(20))
         rrn = p["rrn"] = p["rrn"] or self.digits(12)
         name, email, phone, cid = (self.s("person_name", per["name"]), self.s("email", per["email"]),
                                    self.s("phone", per["phone"]), self.s("customer_id", per["id"]))
@@ -449,16 +464,19 @@ class Gen:
         return d
 
     # --- payouts ---
-    def payout(self, person=None, bank=None, steps=("created",), t=None, spaced=False):
+    def payout(self, person=None, bank=None, steps=("created",), t=None, spaced=False, merchant=None, source_cents=None):
         r = self.r
-        per, bank, m = person or self.person(), bank or r.choice(IBANS), r.choice(MERCHANTS)
+        per, bank, m = person or self.person(), bank or r.choice(IBANS), merchant or r.choice(self.merchants)
         t = t or self.when()
         ccy = "GBP" if bank[3] == "GB" else "EUR"
         scheme = "faster_payments" if ccy == "GBP" else "swift" if m[5] == "USD" else r.choice(("SEPA_CT", "SEPA_INSTANT"))
         cents, pid, batch = r.randrange(5000, 900000), "po_" + self.alnum(16), "BATCH-%s-%02d" % (t.strftime("%Y%m%d"), r.randrange(1, 9))
         rate = fx(m[5], ccy)
+        if source_cents:
+            cents = int(source_cents * rate)
         iban, name = self.s("iban_part" if "*" in bank[0] else "iban", bank[0]), self.s("person_name", per["name"])
         self.s("iban", DEBTOR_IBAN)
+        self.last_payout = {"payout_id": pid, "merchant_id": m[0], "amount": money(cents), "currency": ccy, "source_amount": money(source_cents or int(cents / rate)), "source_currency": m[5], "created": iso(t)}
         text_iban = self.s("iban", " ".join(re.findall(".{1,4}", iban))) if spaced else iban
         uetr, instr, e2e = self.uuid(), "INS" + self.digits(12), "E2E-" + self.alnum(12)
         for i, step in enumerate(steps):
@@ -467,7 +485,7 @@ class Gen:
             done = step in ("settled", "returned", "rejected")
             pl = per["place"]
             row = ["PO", iso(st), "ERROR" if bad[0] else "INFO", self.s("hostname", "payout-1.pay.example.com"), "4.1.0", "sandbox", "eu-west-1", self.hexid(32), self.hexid(16), "pev_" + self.alnum(16), "payout." + step,
-                   pid, batch, instr, e2e, uetr, m[0], m[1], money(cents), ccy, "0.35", money(cents - 35), money(int(cents / rate)), m[5], "%.8f" % rate, scheme, "SUPP",
+                   pid, batch, instr, e2e, uetr, m[0], m[1], money(cents), ccy, "0.35", money(cents - 35), money(source_cents or int(cents / rate)), m[5], "%.8f" % rate, scheme, "SUPP",
                    name, r.choice(("individual", "business")), iban, self.s("iban_part", bank[1]), self.s("iban_part", bank[2]), bank[3], self.s("email", per["email"]), self.s("phone", per["phone"]),
                    self.s("address", "%s, %s %s, %s" % (per["line1"], pl[0], pl[2], pl[4])), pl[4], "Example Payments Ltd", DEBTOR_IBAN, self.s("iban_part", "UBSWCHZH80A"), "Payout %s to %s%s" % (batch, name, r.choice(("", ", IBAN ending in %s" % iban[-4:], ", acct ****%s" % iban[-4:])) if not spaced else ""),
                    {"created": "pending", "submitted": "in_transit", "settled": "paid", "returned": "returned"}.get(step, "failed"), bad[0], bad[1], iso(t), t.strftime("%Y-%m-%d"),
@@ -642,6 +660,77 @@ class Gen:
         self.malformed()
         return out
 
+    # --- one connected fraud case ---
+    def fraud(self):
+        """Card testing -> large purchases -> chargebacks -> payouts to one mule account. Has a random
+        stream of its own, and a device, IP address, card ranges and IBAN no other record uses."""
+        keep, self.r = self.r, random.Random("fraud-%d" % self.seed)
+        r = self.r
+        at = lambda d, h, m=0, s=0: BASE + dt.timedelta(days=d, hours=h, minutes=m, seconds=s)
+        device, ip = "f" + self.hexid(31), "2001:db8:f4a:7d::66"
+        ua = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/143.0.0.0 Safari/537.36", "desktop", "web")
+        accounts = [dict(self.person(n, e, PLACES[k]), device=device, ip=ip, ua=ua) for k, (n, e) in enumerate((
+            ("Victor Lanz", "v.lanz.7741@example.com"), ("Tessa Morrow", "tessa.morrow.shop@example.com"), ("Ilya Brandt", "ibrandt.88@example.com"), ("Nora Quill", "quill.nora.x@example.com")))]
+        cards = []
+        while len(cards) < 40:
+            body = r.choice(("453201", "541333")) + self.digits(9)
+            if body + luhn_digit(body) not in cards:
+                cards.append(body + luhn_digit(body))
+        good = sorted(r.sample(range(8, 40), 5))
+        shop = MERCHANTS[4]
+
+        def score(value, rules):
+            def plant(ev):
+                ev["risk"].update(score=value, decision="review", rules_hit=rules, velocity_24h=r.randrange(1, 4))
+            return plant
+        tests, t = [], at(12, 2, 10)
+        for k, pan in enumerate(cards):
+            p = self.payment(accounts[k % 4], self.card(pan), shop, r.randrange(50, 200), t)
+            ok = k in good
+            e = self.gateway(p, "authorization", spell="plain", decline=None if ok else r.choice(DECLINES), plant=score(r.randrange(70, 99), ["VELOCITY_DEVICE_1H", "CARD_TESTING"]))
+            tests.append({"event_id": e["event"]["id"], "transaction_id": p["txn"], "card": pan, "email": p["person"]["email"], "amount": money(p["cents"]), "currency": shop[5],
+                          "time": iso(t), "status": "approved" if ok else "declined"})
+            t += dt.timedelta(seconds=r.randrange(35, 90))
+        victims = {k: self.person(n, e, PLACES[j]) for j, (k, (n, e)) in enumerate(zip(good, (
+            ("Harriet Osgood", "harriet.osgood@example.com"), ("Desmond Pike", "desmond.pike@example.com"), ("Yvonne Tremblay", "yvonne.tremblay@example.com"),
+            ("Callum Reyes", "callum.reyes@example.com"), ("Bettina Holloway", "bettina.holloway@example.com"))))}
+        buys, disputes, t = [], 0, at(12, 9, 5)
+        for j in range(12):
+            k, m = good[j % 5], MERCHANTS[(0, 2, 3)[j % 3]]
+            p = self.payment(accounts[k % 4], self.card(cards[k]), m, r.randrange(80000, 240000), t)
+            auth = self.gateway(p, "authorization", spell="plain", plant=score(r.randrange(45, 70), ["HIGH_AMOUNT", "NEW_DEVICE"]))["event"]["id"]
+            capt = self.gateway(p, "capture", t=t + dt.timedelta(minutes=20))["event"]["id"]
+            q = dict(p, person=victims[k])  # the real cardholder disputes it, under his own name and email
+            d = {"id": "dp_" + self.alnum(16), "case": "CB" + self.digits(10), "reason": next(x for x in REASONS[p["card"]["meta"][2]] if x[1] == "fraud"),
+                 "opened": at(14 + j % 3, 8 + j % 9, r.randrange(60)), "orig": capt, "paid": p["t"], "ntypes": ["receipt", "three_ds_log"]}
+            for step in ("opened", "lost"):
+                self.dispute(q, step, d)
+                disputes += 1
+            buys.append({"transaction_id": p["txn"], "event_ids": [auth, capt], "card": cards[k], "email": p["person"]["email"], "merchant_id": m[0], "merchant_name": m[1], "amount": money(p["cents"]),
+                         "currency": m[5], "time": iso(t), "dispute_id": d["id"], "cardholder": victims[k]["name"], "cardholder_email": victims[k]["email"]})
+            t += dt.timedelta(minutes=r.randrange(8, 25))
+        mule = (make_iban("DE", "999999990066017743"), "EXMPDEFFXXX", "Example Bank DE", "DE")
+        outs, steps = [], ("created", "submitted", "settled")
+        for j, (n, e, m) in enumerate((("Marek Dolan", "marek.dolan@example.com", MERCHANTS[0]), ("Lena Fisk", "lena.fisk@example.com", MERCHANTS[2]), ("Oskar Winther", "oskar.winther@example.com", MERCHANTS[3]))):
+            taken = sum(int(b["amount"].replace(".", "")) for b in buys if b["merchant_id"] == m[0]) * 9 // 10
+            who = self.person(n, e, PLACES[3 + j])
+            for i, part in enumerate((taken * 6 // 10, taken - taken * 6 // 10)):
+                self.payout(who, mule, steps, at(13, 1 + 8 * i, 7 * j), merchant=m, source_cents=part)
+                outs.append(dict(self.last_payout, beneficiary=n, beneficiary_email=e))
+        self.r = keep
+        total = lambda rows, amount, ccy: {c: money(sum(int(x[amount].replace(".", "")) for x in rows if x[ccy] == c)) for c in sorted({x[ccy] for x in rows})}
+        return {
+            "story": "One device and IP test 40 cards with small amounts; 5 are approved and make 12 large purchases at 3 merchants; the real cardholders dispute all of them; "
+                     "90 percent of the money has left in 6 payouts to one IBAN under 3 names",
+            "device_id": device, "ip": ip, "account_emails": [x["email"] for x in accounts], "account_customer_ids": [x["id"] for x in accounts], "cards_tested": cards, "cards_used": [cards[k] for k in good],
+            "mule_iban": mule[0], "beneficiaries": sorted({o["beneficiary"] for o in outs}),
+            "card_testing": {"merchant_id": shop[0], "first": tests[0]["time"], "last": tests[-1]["time"], "attempts": len(tests), "approved": len(good), "declined": len(tests) - len(good), "events": tests},
+            "purchases": buys, "purchase_totals": total(buys, "amount", "currency"), "payouts": outs, "payout_source_totals": total(outs, "source_amount", "source_currency"),
+            "expected_rows": {"payment_events": len(tests) + 2 * len(buys), "chargebacks": disputes, "payouts": len(outs) * len(steps)},
+            "expected_event_types": {"payment_events": {"authorization": len(tests) + len(buys), "capture": len(buys)}, "chargebacks": {"opened": len(buys), "lost": len(buys)},
+                                     "payouts": {x: len(outs) for x in steps}},
+            "how": "payment_events by device_id_idx or client_ip_idx; chargebacks by card_idx or transaction_id; payouts by beneficiary_iban_idx. No other record has any of these values"}
+
     # --- random volume ---
     def fill(self, rows):
         r = self.r
@@ -672,21 +761,304 @@ class Gen:
                             self.dispute(p, s, d)
 
 
+# --- demo volume: returning customers ---------------------------------------------------------------
+
+MORE_FIRST = ("Aaron Abigail Adrian Aisha Alan Alice Amir Andrea Anya Arjun Astrid Beatriz Bruno Camille Cedric Clara Conor Dalia Dario Diego Dmitri Edith Edwin Eleanor Emil Esther "
+              "Fatima Felix Fiona Frida Gareth Gemma Gustav Hana Harold Hazel Helena Hugo Imani Irene Isaac Jasmine Joel Julia Karim Keiko Kieran Lars Leila Leon Lydia Magnus Marta "
+              "Milan Mira Naomi Nikhil Nina Noah Omar Paloma Patrick Petra Priscilla Rafael Ravi Renata Robin Ruth Salma Sean Selma Simon Stella Sven Tariq Thea Theo Tobias Valeria "
+              "Vera Vikram Wanda Wesley Yara Yusuf Zara").split()
+MORE_LAST = ("Adler Ahmed Alvarez Andersen Archer Baker Barros Becker Bennett Bergman Blake Bose Brennan Burke Calloway Carver Chandra Chen Costa Crane Dalton Das Delgado Dixon Doyle "
+             "Dvorak Ellison Farrell Fischer Fletcher Forsyth Frost Gallagher Gibson Goldberg Gonzalez Graves Gupta Hale Hansen Hart Hayes Hoffmann Holm Hughes Ibarra Ivanov Jensen Joshi "
+             "Kaplan Keller Khan Kim Klein Kovacs Kumar Lambert Larsen Lehmann Lopez Lund Malik Marsh Mehta Mendez Meyer Mills Morgan Nair Navarro Nielsen Novak Nunez Okafor Ortega Osborne "
+             "Park Patel Pereira Quigley Rao Reid Rivera Romero Rosen Sato Schmidt Shah Silva Sorensen Stone Suzuki Thorne Torres Vance Vogel Wagner Walsh Weber Wolfe Yamada Young Zimmer").split()
+MORE_PLACES = PLACES + [
+    ("Chicago", "IL", "60601", "606", "US", "", "USD", "en-US"), ("Seattle", "WA", "98101", "981", "US", "", "USD", "en-US"), ("Boston", "MA", "02108", "021", "US", "", "USD", "en-US"),
+    ("Atlanta", "GA", "30303", "303", "US", "", "USD", "en-US"), ("Phoenix", "AZ", "85004", "850", "US", "", "USD", "en-US"), ("Manchester", "ENG", "M1 1AE", "M1", "GB", "", "GBP", "en-GB"),
+    ("Bristol", "ENG", "BS1 4DJ", "BS1", "GB", "", "GBP", "en-GB"), ("Edinburgh", "SCT", "EH1 1YZ", "EH1", "GB", "", "GBP", "en-GB"), ("Cork", "CO", "T12 W8KC", "T12", "IE", "", "EUR", "en-IE"),
+]
+# Ofcom numbers for drama: 1000 in each range.
+UK_DRAMA = ["+44113496", "+44114496", "+44115496", "+44116496", "+44117496", "+44118496", "+44121496", "+44131496", "+44141496", "+44151496", "+44161496", "+44191498", "+44292018", "+44207946", "+447700900", "+441632960"]
+# mcc, names, median amount in cents, spread (sigma), share at a terminal, popularity
+TRADES = [
+    ("5411", "Grocers Market Pantry Foods", 4200, .6, .9, 9), ("5814", "Coffee Bakery Kitchen Deli", 850, .5, .9, 8), ("5812", "Bistro Tavern Grill Dining", 4800, .6, .9, 5),
+    ("5541", "Fuel Petrol Energy", 5200, .4, 1, 5), ("5912", "Pharmacy Chemist Wellness", 2300, .7, .8, 3), ("5651", "Outfitters Clothing Apparel Denim", 6900, .7, .4, 4),
+    ("5732", "Electronics Audio Computers", 21000, 1.0, .3, 3), ("5942", "Books Press Stationers", 2600, .6, .4, 2), ("5200", "Hardware Garden Homeware", 7800, .8, .7, 3),
+    ("4121", "Cabs Rides Transfers", 1900, .5, 0, 4), ("4899", "Streaming Media Channels", 1299, .3, 0, 4), ("4722", "Travel Holidays Tours", 48000, .8, 0, 1.5), ("7011", "Hotel Lodge Suites", 27000, .7, .5, 1.5),
+]
+BRANDS = ("Alderbrook Amberfield Ashdown Bluefin Bramble Brightwater Cedarway Clearview Copperleaf Crestline Dovetail Eastgate Evergreen Fairhaven Foxglove Glenmoor Goldcrest Greystone Harborview "
+          "Highfield Ivybridge Kestrel Lakeside Larkspur Lighthouse Maplewood Meridian Millstone Moonrise Northgate Oakhurst Orchard Pinecrest Quayside Redwood Riverbend Rosewood Saltmarsh Silverbirch "
+          "Skylark Southbank Stonebridge Summit Sunfield Thistle Tidewater Violet Westbrook Whitestone Wildflower Willow Woodland").split()
+HOURS = [2, 1, 1, 1, 1, 2, 4, 7, 10, 12, 14, 16, 18, 18, 17, 17, 18, 20, 21, 19, 15, 11, 7, 4]  # activity by hour of day (UTC)
+WEEK = [.92, .92, .95, 1, 1.15, 1.25, 1.0]  # Monday first
+DEMO_UAS = UAS + [("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Safari/605.1.15", "desktop", "web"),
+                  ("Mozilla/5.0 (iPad; CPU OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1", "tablet", "web"),
+                  ("NorthwindApp/8.4.1 (iOS 26.1; iPhone17,3)", "mobile", "mobile_app")]
+
+
+def make_iban(country, bban):
+    n = "".join(str(int(c, 36)) for c in bban + country + "00")
+    return "%s%02d%s" % (country, 98 - int(n) % 97, bban)
+
+
+def make_merchants(count, seed):
+    """The five known merchants first, then invented ones."""
+    r, out, used = random.Random("merchants-%d" % seed), list(MERCHANTS[:count]), set()
+    while len(out) < count:
+        trade, p = r.choice(TRADES), r.choice(MORE_PLACES)
+        name = r.choice(BRANDS) + " " + r.choice(trade[1].split())
+        if name in used:
+            name += " " + p[0]
+        if name in used:
+            name += " %d" % len(out)
+        used.add(name)
+        out.append(("5290001%08d" % (len(out) * 7 + 11), name, trade[0], p[0], p[4], p[6]))
+    return out
+
+
+class Demo(Gen):
+    """Events in time order from a heap. A heap entry makes one record when its time comes."""
+
+    def __init__(self, seed, merchants, days, customers, rows):
+        super().__init__(seed, merchants, days)
+        self.count, self.rows, self.live = customers, rows, False
+
+    # Faster than the base class: these are most of the work.
+    def hexid(self, n):
+        return "abcdef"[self.r.randrange(6)] + "%0*x" % (n - 1, self.r.getrandbits(4 * n - 4))
+
+    def digits(self, n):
+        return "%0*d" % (n, self.r.randrange(10 ** n))
+
+    def alnum(self, n):
+        return "".join(self.r.choices("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789", k=n))
+
+    def s(self, cls, v):
+        d = self.sens.setdefault(cls, {})
+        if not self.live or len(d) < SENSITIVE_CAP:
+            d[str(v)] = 1
+        return v
+
+    def person(self, *a, **k):
+        return self.customer() if self.live else super().person(*a, **k)
+
+    def when(self):
+        return self.now if self.live else super().when()
+
+    def emit(self, source, t, line, routed=True):
+        if not self.live:
+            return super().emit(source, t, line, routed)
+        self.tally[source] += 1
+        self.unrouted[source] += not routed
+        if t <= self.now:
+            self.write(source, line)
+        else:
+            self.push(t, self.write, source, line)
+
+    def write(self, source, line):
+        self.files[source].write(line + "\n")
+        self.written += 1
+
+    # --- the cast ---
+    def cast(self):
+        r = self.r
+        first, last = FIRST + MORE_FIRST, LAST + MORE_LAST
+        us = ["+1%d555" % a for a in range(201, 990) if a % 100 != 11 and a // 10 % 10 != 9]
+        pans, n_us, n_uk = set(TEST_PANS), 0, 0
+        cum = list(itertools.accumulate((14, 12, 10, 12, 4, 8, 4, 3, 1, 1)))
+        self.people = []
+        for i in range(self.count):
+            f, l, p = r.choice(first), r.choice(last), r.choice(MORE_PLACES)
+            c = Gen.person(self, f + " " + l, "%s.%s.%d@example.com" % (ascii_upper(f).lower(), re.sub("[^a-z]", "", ascii_upper(l).lower()), 10001 + i), p)
+            if p[4] == "US":  # one number per customer while the fictional ranges last (64,000 US, 16,000 UK)
+                c["phone"], n_us = "%s%04d" % (us[n_us // 100 % len(us)], 100 + n_us % 100), n_us + 1
+            else:
+                c["phone"], n_uk = UK_DRAMA[n_uk // 1000 % 16] + ("%04d" if len(UK_DRAMA[n_uk // 1000 % 16]) == 9 else "%03d") % (n_uk % 1000), n_uk + 1
+            c["cards"] = []
+            for _ in range(r.choices((1, 2, 3), (55, 32, 13))[0]):
+                while True:
+                    b = BINS[bisect.bisect(cum, r.random() * cum[-1])]
+                    body = b[0] + self.digits(b[1] - 7)
+                    pan = body + luhn_digit(body)
+                    if pan not in pans:
+                        break
+                pans.add(pan)
+                c["cards"].append(self.card(pan))
+            c["home"] = ("2001:db8:%x:%x::%x" % (0x1000 + i // 0xf000, 0x1000 + i % 0xf000, r.randrange(1, 255)) if r.random() < .7
+                         else r.choice(("203.0.113.%d", "198.51.100.%d", "192.0.2.%d")) % r.randrange(1, 255))
+            c["devices"] = [(self.hexid(32), r.choice(DEMO_UAS)) for _ in range(r.choice((1, 1, 2)))]
+            c["payments"] = 0
+            self.people.append(c)
+        # A few heavy buyers, many occasional ones.
+        self.people_cum = list(itertools.accumulate(min(15, r.lognormvariate(0, 1.3)) for _ in self.people))
+        trades = {t[0]: t for t in TRADES}
+        self.shop, near = {}, {}
+        for i, m in enumerate(self.merchants):
+            cc = r.choice(("GB", "DE", "IE", "NL"))
+            bban = {"GB": "EXMP" + self.digits(14), "IE": "EXMP" + self.digits(14), "NL": "EXMP" + self.digits(10), "DE": "99999999" + self.digits(10)}[cc]
+            self.shop[m[0]] = {"trade": trades[m[2]], "owed": 0, "owner": dict(Gen.person(self), email="payouts.%s@example.com" % re.sub("[^a-z0-9]+", "-", m[1].lower())),
+                               "bank": (make_iban(cc, bban), {"GB": "EXMPGB2LXXX", "DE": "EXMPDEFFXXX", "IE": "EXMPIE2DXXX", "NL": "EXMPNL2AXXX"}[cc], "Example Bank " + cc, cc)}
+            near.setdefault(m[4], []).append((m, trades[m[2]][5] * r.lognormvariate(0, .9)))
+        self.near = {cc: ([m for m, _ in ms], list(itertools.accumulate(w for _, w in ms))) for cc, ms in near.items()}
+        every = [x for ms in near.values() for x in ms]
+        self.near[None] = ([m for m, _ in every], list(itertools.accumulate(w for _, w in every)))
+
+    def customer(self):
+        return self.people[bisect.bisect(self.people_cum, self.r.random() * self.people_cum[-1])]
+
+    def a_merchant(self, country):
+        ms, cum = self.near.get(country) or self.near[None]
+        return ms[bisect.bisect(cum, self.r.random() * cum[-1])]
+
+    # --- the life of a payment ---
+    def push(self, t, fn, *args, record=True):
+        """Later than the end has not happened yet; and the last hour stops at the requested count."""
+        b = min(max(int((t - self.start).total_seconds() // 3600), self.bucket), self.buckets - 1)
+        if fn != self.write and (t >= END or record and b == self.buckets - 1 and self.written + self.due[b] >= self.rows):
+            return
+        self.due[b] += record
+        self.seq += 1
+        heapq.heappush(self.heap, (t, self.seq, fn, args))
+
+    def buy(self):
+        r, c, t = self.r, self.customer(), self.now
+        c["payments"] += 1
+        if "usual" not in c:
+            c["usual"] = [self.a_merchant(c["place"][4]) for _ in range(r.randrange(3, 9))]
+        m = r.choice(c["usual"]) if r.random() < .75 else self.a_merchant(None if r.random() < .2 else c["place"][4])
+        _, _, median, spread, till, _ = self.shop[m[0]]["trade"]
+        card = c["cards"][0] if r.random() < .75 else r.choice(c["cards"])
+        p = self.payment(c, card, m, max(100, int(median * r.lognormvariate(0, spread))), t)
+        p["how"] = self.legacy if r.random() < till else self.gateway
+        self.attempt(p, 0)
+
+    def attempt(self, p, retry):
+        r, c = self.r, p["person"]
+        p["t"] = self.now
+        device, ua = c["devices"][0] if r.random() < .88 else c["devices"][-1]
+        c.update(device=device, ua=ua, ip=c["home"] if r.random() < .8 else "2001:db8:51:%x::%x" % (r.randrange(1, 64), r.randrange(1, 0xffff)))
+        after = lambda lo, hi: self.now + dt.timedelta(minutes=r.randrange(lo, hi))
+        if r.random() < (.35 if retry else .05 if p["cents"] < 30000 else .11):
+            d = DECLINES[bisect.bisect((55, 80, 90, 92), r.random() * 100)]
+            p["how"](p, "authorization", decline=d)
+            if d[3] == "soft" and retry < 2 and r.random() < .5:
+                self.push(after(1, 15), self.attempt, p, retry + 1)
+            return
+        p["how"](p, "authorization")
+        x = r.random()
+        if x < .03:
+            self.push(after(1, 240), self.follow, p, r.choice(("void", "reversal")))
+        elif x < .97:
+            self.push(after(1, 30) if p["how"] == self.legacy else after(20, 2000), self.follow, p, "capture")
+
+    def follow(self, p, op):
+        r, shop = self.r, self.shop[p["m"][0]]
+        cents = p["cents"] if op != "refund" or r.random() < .7 else max(50, p["cents"] * r.randrange(1, 10) // 10)
+        p["how"](p, op, cents=cents, t=self.now)
+        if op == "refund":
+            shop["owed"] -= cents
+        if op != "capture":
+            return
+        shop["owed"] += cents
+        x, day = r.random(), lambda lo, hi: self.now + dt.timedelta(minutes=r.randrange(lo * 1440, hi * 1440))
+        if x < .045:
+            self.push(day(1, 12), self.follow, p, "refund")
+        elif x < (.056 if p["how"] == self.gateway else .047):
+            reason = REASONS.get(p["card"]["meta"][2], REASONS["visa"])[r.random() < .4]
+            self.push(day(2, 15), self.contest, p, "opened", {"id": "dp_" + self.alnum(16), "case": "CB" + self.digits(10), "reason": reason, "opened": None, "orig": p["last"], "paid": p["t"],
+                                                              "ntypes": r.sample(["receipt", "proof_of_delivery", "customer_communication", "three_ds_log"], 2)})
+
+    def contest(self, p, step, d):
+        r = self.r
+        d["opened"] = d["opened"] or self.now
+        self.dispute(p, step, d, t=self.now)
+        after = self.now + dt.timedelta(minutes=r.randrange(600, 6000))
+        if step == "opened":
+            self.push(after, self.contest, p, r.choices(("evidence_submitted", "accepted"), (75, 25))[0], d)
+        elif step == "evidence_submitted":
+            self.push(after, self.contest, p, r.choices(("won", "lost", "escalated"), (42, 48, 10))[0], d)
+        elif step == "escalated":
+            self.push(after, self.contest, p, r.choice(("won", "lost")), d)
+
+    def pay_merchants(self):
+        """Every morning each merchant is paid what was captured, less refunds, since the last payout."""
+        r = self.r
+        for i, m in enumerate(self.merchants):
+            shop = self.shop[m[0]]
+            if shop["owed"] < 1000:
+                continue
+            owed, shop["owed"] = shop["owed"], 0
+            end = r.choices(("settled", "returned", "rejected"), (985, 9, 6))[0]
+            if end != "settled":
+                shop["owed"] = owed  # paid again tomorrow
+            self.payout(shop["owner"], shop["bank"], ("created", "submitted", end), self.now + dt.timedelta(seconds=1 + i), merchant=m, source_cents=owed)
+
+    def run(self, files):
+        """Write everything. Each hour has a share of the rows; new payments fill what is not yet due."""
+        r, self.files = self.r, files
+        self.cast()
+        fixed = [(t, src, line) for src, ls in self.lines.items() for t, _, line in ls]
+        self.tally = {src: len(ls) for src, ls in self.lines.items()}
+        self.lines = None
+        self.buckets = self.days * 24
+        self.due, self.heap, self.seq, self.written, self.bucket, self.live = [0] * self.buckets, [], 0, 0, 0, True
+        self.now = self.start
+        for t, src, line in sorted(fixed):
+            self.push(t, self.write, src, line)
+        for d in range(self.days):
+            self.push(self.start + dt.timedelta(days=d, hours=5), self.pay_merchants, record=False)
+        share = list(itertools.accumulate(HOURS[b % 24] * WEEK[(self.start + dt.timedelta(hours=b)).weekday()] for b in range(self.buckets)))
+        for b in range(self.buckets):
+            self.bucket, self.bucket_start = b, self.start + dt.timedelta(hours=b)
+            stop, last = self.bucket_start + dt.timedelta(hours=1), b == self.buckets - 1
+            hour = self.rows * (share[b] - (share[b - 1] if b else 0)) / share[-1]
+            need = int(self.rows * share[b] / share[-1]) - self.written - self.due[b]
+            # Captures of the evening must not leave the night without new payments.
+            for _ in range(need if last else max(need, int(hour * .35))):
+                self.push(self.bucket_start + dt.timedelta(milliseconds=r.randrange(3600000)), self.noise if r.random() < .01 else self.buy)
+            fixed_left = sum(e[2] == self.write for e in self.heap) if last else 0
+            while self.heap and (last or self.heap[0][0] < stop):
+                t, _, fn, args = heapq.heappop(self.heap)
+                self.now = max(t, self.now)
+                self.due[b] -= fn != self.pay_merchants
+                if last:
+                    fixed_left -= fn == self.write
+                    if fn != self.write and self.written + fixed_left >= self.rows:
+                        continue  # not yet happened when the log ends
+                fn(*args)
+        top = sorted(self.people, key=lambda c: (-c["payments"], c["id"]))[:5]
+        return self.tally, {"customers": self.count, "merchants": len(self.merchants), "days": self.days, "from": iso(self.start), "to": iso(END),
+                            "sensitive_values_listed": "the first %d of each class" % SENSITIVE_CAP,
+                            "customers_with_payments": sum(c["payments"] > 0 for c in self.people),
+                            "top_customers": [{"name": c["name"], "email": c["email"], "customer_id": c["id"], "phone": c["phone"], "cards": [x["pan"] for x in c["cards"]], "payments": c["payments"]} for c in top]}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--customers", type=int, default=0, help="returning customers (demo: 20000); 0: a new customer for every payment")
+    ap.add_argument("--merchants", type=int, default=len(MERCHANTS), help="demo: 300; at least the default %(default)s")
+    ap.add_argument("--days", type=int, default=DAYS, help="time span, ending %s; default %%(default)s" % END.date())
     a = ap.parse_args()
-    g = Gen(a.seed)
+    if a.merchants < len(MERCHANTS) or a.days < 1 or a.customers < 0:
+        ap.error("--merchants must be at least %d, --days at least 1, --customers not negative" % len(MERCHANTS))
+    merchants = make_merchants(a.merchants, a.seed)
+    g = Demo(a.seed, merchants, a.days, a.customers, a.rows) if a.customers else Gen(a.seed, merchants, a.days)
     personas = g.fixed()
-    g.fill(a.rows)
+    personas["demo_fraud"] = g.fraud()
     os.makedirs(a.out, exist_ok=True)
-    files = {"payment_gateway": "payment_gateway.jsonl", "legacy_processor": "legacy_processor.log", "dispute_service": "dispute_service.jsonl", "payout_service": "payout_service.psv"}
-    for src, name in files.items():
-        with open(os.path.join(a.out, name), "w", encoding="utf-8", newline="\n") as f:
+    names = {"payment_gateway": "payment_gateway.jsonl", "legacy_processor": "legacy_processor.log", "dispute_service": "dispute_service.jsonl", "payout_service": "payout_service.psv"}
+    files = {src: open(os.path.join(a.out, name), "w", encoding="utf-8", newline="\n") for src, name in names.items()}
+    if a.customers:
+        n, personas["demo"] = g.run(files)
+    else:
+        g.fill(a.rows)
+        for src, f in files.items():
             f.writelines(line + "\n" for _, _, line in sorted(g.lines[src]))
-    n = {s: len(v) for s, v in g.lines.items()}
+        n = {s: len(v) for s, v in g.lines.items()}
+    for f in files.values():
+        f.close()
     routed = {s: n[s] - g.unrouted[s] for s in n}
     personas["totals"] = {"source_records": n, "unmapped_events": g.unrouted,
                           "table_rows": {"payment_events": routed["payment_gateway"] + routed["legacy_processor"], "chargebacks": routed["dispute_service"], "payouts": routed["payout_service"]}}
