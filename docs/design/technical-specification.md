@@ -21,7 +21,7 @@ This specification describes how logs are tokenized on each machine, how tokens 
 | Data class | Kind of PII with its own keys and reveal grant: `card`, `ssn`, `email`, `iban`, `phone` |
 | Token | `tok:<class>:v<version>:<index>.<data key id>.<ciphertext>~`, the replacement for one PII value |
 | Data key (DEK) | AES-256 key created by one agent for one class, rotated every 4 h |
-| Reveal key pair | Per-class HPKE key pair; agents hold the public key, only the detokenization service uses the private key |
+| Reveal key pair | Per-class hybrid post-quantum HPKE key pair (ML-KEM-1024 + P-384); agents hold the public key; both private halves are AWS KMS keys that only the detokenization service may use |
 | Index key | Per-class HMAC key; equal values give equal indexes so analysts can pivot |
 | Wrapped DEK | A data key sealed to the reveal public key, registered with the detokenization service |
 | Producer | `<principal>/<instance id>` of the agent that created a data key |
@@ -38,12 +38,12 @@ This specification describes how logs are tokenized on each machine, how tokens 
 | FR-TOKEN-02: FF1 or vault mapping | **Deviation:** HPKE-wrapped AES-256-GCM data keys (draft decision D-003) | 4 |
 | FR-TOKEN-03: deterministic or randomized per class | Ciphertext always randomized; deterministic index per class, optional | 3, 4 |
 | FR-TOKEN-04: key version in tokens | `v<version>` field | 3 |
-| FR-TOKEN-05: keys fetched with the Athenz identity, held in memory | `athenzkeys` extension; Vault-backed source pending | 5 |
+| FR-TOKEN-05: keys fetched with the Athenz identity, held in memory | `athenzkeys` extension fetches public and index keys from the detokenization service; reveal private keys in AWS KMS (`internal/kmskeys`) | 5 |
 | FR-AUTH-01, 03, 04, 08: mTLS and cert-bound tokens over OTLP/gRPC | `workloadauth` client and server | 6 |
 | FR-AUTH-02: one `athenzauth` extension | **Deviation:** `workloadauth` (identity platform) plus `athenzkeys` | 6 |
 | FR-AUTH-07: identity binding of resource attributes | **Not built;** superseded by a signed-JWT approach, open | 14 |
 | FR-ID-01 to 03: device-certificate enrollment, refresh | `identity-agent` | 6 |
-| NFR-SEC-01: no secrets at rest | Memory only outside dev builds; dev static keys excluded from production | 5, 9 |
+| NFR-SEC-01: no secrets at rest | Agents: memory only. Service: reveal private keys in AWS KMS, index keys stored only as KMS ciphertext (`kms.json`). Dev builds still use static key files | 5, 9 |
 | NFR-PERF-01 to 03 | Measured; 01 not yet met, 02 not load-tested, 03 met | 12 |
 | NFR-REL-01: no data dropped when credentials refresh | Dual-token rotation; zero loss measured | 6, 13 |
 
@@ -72,7 +72,7 @@ The two services on each machine run as separate users. identity-agent owns the 
 |  `workloadauth` client | In cyber-otel | Bound access tokens, current and previous | identity-platform |
 | Gateway | One per tenant | Tenant CA bundle, identity registry | `workloadauth` server from identity-platform |
 | Detokenization service | Central, 2+ replicas | Reveal private key, data-key registry, audit | This work (prototype) |
-| Key store | Central | Reveal private keys at rest | To provision |
+| Key store | AWS KMS | Reveal private keys (ML_KEM_1024 and ECC_NIST_P384 keys per class), index-key KEK | Built; ML-KEM path to be confirmed in AWS (section 13.3) |
 | Athenz ZTS, CLM | Central | Issuing CAs, roles, certificate policy | Exist |
 
 ### 2.4 Trust boundaries
@@ -82,7 +82,7 @@ The two services on each machine run as separate users. identity-agent owns the 
 | Machine to gateway | Tokenized telemetry | mTLS with the workload certificate plus a certificate-bound token |
 | Machine to detokenization service | Key fetch (O5), data-key registration (O7) | Server TLS, bound token with role `otel-producers` |
 | Analyst to detokenization service | Reveal (I1–I9) | mTLS, bound token with role `cyber-analyst`, case ID, rate limit |
-| Detokenization service to key store | Private key use | Service identity; key never leaves the store if unwrap support exists (section 14) |
+| Detokenization service to key store | Decapsulate, DeriveSharedSecret, Decrypt | Service IAM role is the only principal allowed these on the reveal keys; private keys never leave KMS |
 | Gateway to destinations | Tokenized telemetry | Unchanged from today; destinations never see cleartext PII |
 
 ### 2.5 Data classes
@@ -163,7 +163,8 @@ All primitives come from the Go standard library; nothing is custom except how t
 | Purpose | Primitive | Parameters |
 | --- | --- | --- |
 | Value encryption | AES-256-GCM | 12-byte random nonce per value; 16-byte tag; associated data = token header |
-| Data-key wrapping | HPKE base mode, RFC 9180 (`crypto/hpke`) | KEM 0x0020 DHKEM(X25519, HKDF-SHA256); KDF 0x0001 HKDF-SHA256; AEAD 0x0002 AES-256-GCM |
+| Data-key wrapping | HPKE base mode, RFC 9180 (`crypto/hpke`) | KEM 0x0051 MLKEM1024-P384 (draft-ietf-hpke-pq); KDF 0x0002 HKDF-SHA384; AEAD 0x0002 AES-256-GCM. Entries under the original KEM 0x0020 DHKEM(X25519) with HKDF-SHA256 still open: the KDF follows the recorded KEM |
+| Transport | TLS 1.3 only | Agent and analyst to detokenization service: key exchange SecP384r1MLKEM1024 only. Agent to gateway (OTLP): X25519MLKEM768, the strongest hybrid the upstream collector `configtls` accepts (v1.73.0); that link carries tokens and masks only |
 | Index | HMAC-SHA256 | Truncated to 16 bytes |
 | Random values | `crypto/rand` | Data keys (32 bytes), data-key IDs (12 bytes), nonces (12 bytes) |
 
@@ -173,7 +174,7 @@ All primitives come from the Go standard library; nothing is custom except how t
 2. **Header.** `header = "tok:" || class || ":v" || version || ":" || index || "." || dek_id`.
 3. **Ciphertext.** `ct = nonce || AES-256-GCM-Seal(dek, nonce, value, aad = header)`.
 4. **Token.** `header || "." || base64url(ct) || "~"`; base64url without padding throughout.
-5. **Data-key wrap.** `wrapped = HPKE-Seal(reveal_public_key, info, dek)` with `info = "otel-tok-dek|" || class || "|v" || version || "|" || dek_id`; `wrapped` is the 32-byte encapsulated key followed by the 48-byte sealed key (80 bytes). Binding the data-key ID, class and version into `info` means a wrapped key cannot be re-labelled.
+5. **Data-key wrap.** `wrapped = HPKE-Seal(reveal_public_key, info, dek)` with `info = "otel-tok-dek|" || class || "|v" || version || "|" || dek_id`; `wrapped` is the 1,665-byte encapsulated key (ML-KEM-1024 ciphertext, 1,568 bytes, then the P-384 ephemeral point, 97 bytes) followed by the 48-byte sealed key: 1,713 bytes. Binding the data-key ID, class and version into `info` means a wrapped key cannot be re-labelled.
 
 The raw data key is cleared from memory once the cipher is initialized. Reveal reverses steps 5 and 3; any change to the header, including the class, version, index or data-key ID, makes step 3 fail.
 
@@ -215,7 +216,14 @@ Only the reveal private key can turn tokens back into values, so its custody dec
 
 **Today (dev).** `detokenizer keygen` writes an agent keyset (public and index keys) and a service keyset (private keys) as owner-only files, and the static-key extension `devtokenkeys` exists only in dev builds. Both break the no-keys-on-disk rule and are for testing only.
 
-**Target.** The reveal private keys live in a key store and are used only by the detokenization service's Athenz identity. Whether Vault Transit or the chosen HSM can perform the X25519 HPKE decapsulation internally has not been verified. If neither can, the options are: change the data-key wrap (step 5 of 4.2) to a mechanism the key store supports natively, such as RSA-OAEP; or keep HPKE and load the private key into the service's memory from the store at start-up, which is weaker because the key then exists outside the store.
+**Production: AWS KMS.** Each class has two KMS keys, an `ML_KEM_1024` key (`ENCAPSULATE_DECAPSULATE`) and an `ECC_NIST_P384` key (`KEY_AGREEMENT`), plus one symmetric KEK per tenant for the index keys. `detokenizer kms-setup` creates them and writes the tenant's `kms.json`; it is run by a key administrator, because the service role must not hold `kms:CreateKey`.
+
+- Agents never call KMS and need no AWS credentials, so laptops and workstations work the same as EC2. They receive the hybrid public key and the index key from the detokenization service over TLS 1.3.
+- Unwrapping a data key calls KMS `Decapsulate` (ML-KEM half) and `DeriveSharedSecret` (P-384 half); HPKE combines the two shared secrets. The private keys never leave KMS. The opened data key is cached in the service's memory, so KMS is called once per data key, on its first reveal and when a registration is checked.
+- Index keys are generated by KMS (`GenerateDataKeyWithoutPlaintext`), stored only as ciphertext in `kms.json`, bound to their class by encryption context, and decrypted at service start.
+- Key policy: only the detokenization service role may call `Decapsulate`, `DeriveSharedSecret` and `Decrypt` on these keys. Changes to that policy should alert.
+- Why asymmetric and not a symmetric KMS key with `GenerateDataKey`: with a symmetric key the plain data key must travel from KMS to the agent through the service, and agent-cannot-reveal would rest on IAM policy alone. With the public key on the agent, the plain data key never leaves the agent and the agent cannot reveal by construction.
+- Master-key rotation: KMS does not rotate asymmetric keys automatically. A new version is a new pair of KMS keys; tokens carry the version, so old and new coexist, and a version's keys are deleted only when its tokens' retention ends (crypto-shredding).
 
 **Versioning rule.** Agents always fetch the latest version; the detokenization service keeps every version it has issued, because tokens name the version they were made with. Removing a version makes its tokens permanently unrevealable, which is also the mechanism for crypto-shredding a retention period.
 
@@ -293,12 +301,12 @@ Authorization happens before any decryption, and every reveal attempt writes an 
 | `id` | string | Data-key ID, as in tokens |
 | `class` | string | Data class |
 | `version` | integer | Reveal-key version it is wrapped to |
-| `kem` | integer | HPKE KEM ID (32 = X25519) |
-| `wrapped` | base64 | 80 bytes: encapsulated key + sealed data key |
+| `kem` | integer | HPKE KEM ID (81 = MLKEM1024-P384; 32 = X25519, original suite) |
+| `wrapped` | base64 | 1,713 bytes (MLKEM1024-P384): encapsulated key + sealed data key; 80 bytes under X25519 |
 | `producer` | string | `<principal>/<instance id>` |
 | `created` | RFC 3339 time | When the agent created it |
 
-A serialized entry is about 276 bytes. The registry is append-only; re-registering an identical entry is accepted.
+A serialized entry is about 2,428 bytes with MLKEM1024-P384 (276 bytes under X25519). The registry is append-only; re-registering an identical entry is accepted.
 
 ### 7.3 Audit record
 
@@ -350,7 +358,7 @@ Five flows cover the system: tokenizing on the way out, revealing on the way in,
 | O3 | identity-agent | Write certificate and key to `/run/identity`; a later refresh costs 29.8 ms | ready in 105 ms |
 | O4 | cyber-otel → ZTS | Token for role `otel-producers`, bound to the certificate | 16.1 ms; then 1 µs cached |
 | O5 | cyber-otel → detokenization service | Fetch the class's reveal public key and index key | 0.90 ms |
-| O6 | cyber-otel | Create an AES-256 data key; wrap it with HPKE to the reveal public key | 46 µs |
+| O6 | cyber-otel | Create an AES-256 data key; wrap it with HPKE (ML-KEM-1024 + P-384) to the reveal public key | 0.33 ms (X25519: 0.05 ms) |
 | O7 | cyber-otel → detokenization service | Register the wrapped key, labelled with principal and instance; rejected if it does not unwrap or the label differs from the caller. Done before the key's first use: at start for the first key, ahead of expiry for each next one (section 8.4) | 0.84 ms |
 | O8 | cyber-otel | Detect PII and secrets in one pass; index = HMAC of the normalized value; ciphertext = AES-GCM under the data key; secrets masked | 0.7 µs per value; 10.5 µs per record |
 | O9 | cyber-otel → gateway | OTLP over mTLS with the bound token; gateway verifies chain, token, binding and role | 0.7 ms per verification |
@@ -367,7 +375,7 @@ Five flows cover the system: tokenizing on the way out, revealing on the way in,
 | I3 | Analyst client → detokenization service | Reveal request: one token and a case ID, over mTLS with the bound token | — |
 | I4 | Detokenization service | Verify chain, token signature, binding and the `cyber-analyst` role | 0.7 ms |
 | I5 | Detokenization service | Per-analyst rate limit (30 a minute by default); read class, key version and data-key ID from the token | — |
-| I6 | Detokenization service → key store | Unwrap the registered data key with the reveal private key; cached in memory after first use | — |
+| I6 | Detokenization service → AWS KMS | Unwrap the registered data key: KMS Decapsulate + DeriveSharedSecret; cached in memory after first use | Not yet measured against AWS |
 | I7 | Detokenization service | Decrypt with AES-GCM; a tampered token fails here | — |
 | I8 | Detokenization service → audit sink | Record time, principal, case ID, class, key version, data-key ID, producer and SHA-256 of the token; never the value | — |
 | I9 | Detokenization service → analyst | Original value, class and producing instance | 19.8 ms first; 0.83 ms warm, end to end |
@@ -428,8 +436,8 @@ The same two binaries run on every machine, as services today and as sidecars la
 | --- | --- | --- | --- |
 | Gateway | 2 or more | None | Trusts one CA bundle; `max_connection_age` 60 s in tests |
 | Detokenization service | 2 or more | Shared registry, audit sink | Server certificate from the platform CA |
-| Data-key registry | Durable store | About 276 bytes per data key | Append-only; kept as long as tokens |
-| Key store | Vault or HSM | Reveal private keys | See 5 for the unwrap question |
+| Data-key registry | Durable store | About 2.4 KB per data key (276 bytes under X25519) | Append-only; kept as long as tokens |
+| Key store | AWS KMS | Reveal private keys, index-key KEK | Section 5 |
 | Audit sink | Durable, append-only | One record per reveal attempt | Retention set by compliance |
 | Athenz ZTS, CLM | Existing | — | Device instance provider registered |
 
@@ -498,7 +506,7 @@ Each threat is closed by a control at a named point with a test that would fail 
 | --- | --- | --- | --- |
 | PII leaves the machine in cleartext | Tokenized or masked before the first hop | Agent, O8 | 0 of 4,230 planted values leaked (make compare); 0 leaks in 36 redacting load runs |
 | Secrets become revealable | Credential rules always mask; `hash` refused in `tokenize` | Agent, O8 | 0 of 290 planted secrets leaked (one-pass test) |
-| Agent reveals what it tokenized | Agent holds only the HPKE public key | Key design | Wrong-key and agent-reveal tests |
+| Agent reveals what it tokenized | Agent holds only the HPKE public key; private halves are KMS keys | Key design | Wrong-key, agent-reveal and other-tenant tests |
 | Stolen token replayed | Token bound to the certificate | Gateway O9; service I4 | Replay with a same-identity certificate rejected |
 | Unknown or foreign client | Chain must verify against the trusted CA bundle | Gateway, service | Foreign-CA rejection |
 | Agent registers keys as another machine | Producer label must equal the caller | Service, O7 | Producer spoofing rejected |
@@ -510,7 +518,7 @@ Each threat is closed by a control at a named point with a test that would fail 
 
 | Key exposed | Attacker can | Step | Built | Proposed |
 | --- | --- | --- | --- | --- |
-| Reveal private key | With the registry and stored tokens, reveal every token of that class and version | I6 | Held only by the detokenization service | Key store unwrap; split duty; scheduled versions |
+| Reveal private key | With the registry and stored tokens, reveal every token of that class and version | I6 | KMS keys usable only by the service role; never leave KMS | Hybrid ML-KEM-1024 + P-384, so a future quantum computer cannot open a stolen registry; scheduled versions |
 | Index key | Guess values behind indexes: all SSNs in about 20 s, all 10-digit phones in about 3.5 min at 49 million guesses/s measured on one 30-core machine | O8 | Fetched into memory only; optional per class | No index for SSN and phone by default; search by value only through the service |
 | Data key | Decrypt one machine's tokens of one class for one 4-hour window; forge tokens for that machine | O6–O8 | Memory only; 4 h rotation | Disable core dumps and swap; lock key memory |
 | Agent workload key | Act as that agent until expiry: fetch the index key, register keys, send data | O1–O5, O9 | Short lifetime; bound tokens; group-only file access | TPM-held keys; alert on one instance from two places |
@@ -551,14 +559,14 @@ Tokenization with full authentication changed by −1% to −23% per case, and f
 | No loss across certificate rotation | 0 lost | 15,001 of 15,001; 15,002 of 15,002 after the change | Met |
 | Agent CPU (NFR-PERF-01) | At most 2% of a core at 1,000 logs/s | 3.4% at 1 KiB with 2 PII values (34.2 µs per record) | Not yet; re-measure on reference hardware |
 | Gateway throughput (NFR-PERF-02) | 50,000 records/s per replica | About 88,000/s per core, extrapolated | Not yet load-tested |
-| No key material on disk (NFR-SEC-01) | None | Met by design outside dev; dev uses static key files | Pending key store |
+| No key material on disk (NFR-SEC-01) | None | Service: private keys in KMS, index keys as KMS ciphertext. Agents: memory only. Dev builds still use static key files | Met in KMS mode; ML-KEM path to confirm in AWS |
 
 ### 12.3 Sizing
 
 | Quantity | Value | Basis |
 | --- | --- | --- |
 | Data-key registrations per agent | 30 a day, plus one per class per restart | 5 classes × one key per 4 h |
-| Registry growth | About 8.3 KB per agent per day | 30 entries × 276 bytes |
+| Registry growth | About 73 KB per agent per day (8.3 KB under X25519) | 30 entries × 2,428 bytes, measured in the December matrix registry |
 | Token size | 104 bytes (SSN) to 128 bytes (email) in the load samples; typical PII grows by 93 to 100 bytes | Header, index, data-key ID, then base64 of nonce, ciphertext and GCM tag, so longer values grow by a third more |
 | Gateway CPU | 11.3 µs per record, about 88,000 records/s per core | 1 KiB, 2 PII, full auth |
 | ZTS load per agent | Per certificate rotation: one refresh, plus one token per role (otel-producers) | O1–O4 |
@@ -597,7 +605,7 @@ The rotation test failed twice before the dual-token window existed: 9,000 of 15
 
 - Gateway rejection paths (foreign CA, wrong role, replayed token) run in unit tests only, not live.
 - No run in the target test namespace (identity-agent plus cyber-otel in one EC2-like container) or as a Fargate sidecar under LocalStack.
-- No test that the key store can unwrap data keys itself (section 5).
+- The unwrap against real AWS KMS. It is tested against an in-memory KMS that performs the real ML-KEM-1024 and P-384 operations, and LocalStack covers key creation, public-key parsing and index keys. LocalStack has no ML-KEM, and its `DeriveSharedSecret` runs HKDF over the secret where AWS returns it raw, so neither half of the unwrap can be confirmed there.
 - No soak test longer than 5 minutes, and none across a data-key rotation at the default 4 hours.
 
 ## 14. Limitations and open decisions
@@ -619,7 +627,7 @@ The rotation test failed twice before the dual-token window existed: 9,000 of 15
 | Decision | Options | Blocking question |
 | --- | --- | --- |
 | How the gateway learns which agent sent a record | (a) Bound token checked at the receiver only; (b) carry identity past the batch processor | The batch processor drops the caller's auth info, and the exporter queue partitions only by metadata keys; resource attributes are ruled out because the sender controls them |
-| Who unwraps data keys | (a) Detokenization service holds the reveal private key; (b) key store does HPKE unwrap | Does the key store support HPKE unwrap? Unverified |
+| Who unwraps data keys | Resolved: AWS KMS performs both halves of the hybrid decapsulation (section 5) | Confirm against AWS KMS |
 | Index for low-entropy classes | (a) Keep with index key on agents; (b) off for SSN and phone | Do analysts need search by SSN or phone? |
 | Signed class key sets | (a) Rely on TLS to the service; (b) sign key sets offline | Who holds the signing key? |
 | Certificate lifetime | Set by CLM policy | Confirm the production lifetime so the dual-token window can be sized |

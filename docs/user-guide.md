@@ -39,7 +39,7 @@ tok:card:v1:<index>.<dek-id>.<ciphertext>~
 | `<dek-id>` | Which data key encrypted it. |
 | `<ciphertext>` | The encrypted value. The token header is bound as associated data. |
 
-Data keys rotate every 4 hours by default, and the agent also creates a new one on every restart. Each data key is wrapped with HPKE (X25519) to the class's public key, then registered with the detokenizer. The agent only ever holds public keys, so it can't reveal anything it has tokenized.
+Data keys rotate every 4 hours by default, and the agent also creates a new one on every restart. Each data key is wrapped with HPKE to the class's public key, then registered with the detokenizer. The wrap is post-quantum: a hybrid of ML-KEM-1024 and P-384, so a registry copied today stays closed even to a future quantum computer. Values themselves are encrypted with AES-256-GCM. The agent only ever holds public keys, so it can't reveal anything it has tokenized.
 
 The processor **fails closed**. If a value can't be tokenized (for example, no valid data key), it is masked rather than passed through.
 
@@ -349,7 +349,10 @@ Results from 16 October 2026 are in [results/2026-10-16](results/2026-10-16). Th
 
 - **Use production builds.** Write a production manifest that drops `devtokenkeys` and the `debug` exporter. The dev builds must never ship.
 - **Identity and certificates come from the platforms.** Agents, the gateway and the detokenizer authenticate with **workload identity** (identity-platform). Their certificates are issued and rotated by **certificate lifecycle management** (pki-platform). The agent uses `athenzkeys` as its `key_provider`, and the detokenizer runs with `serve -mode athenz`. In the tests, certificate rotation lost no records.
-- **Keep private keys off endpoints.** Reveal keys live only with the detokenizer. Agents hold public and index keys only.
+- **Put the reveal keys in AWS KMS.** A key administrator runs `detokenizer kms-setup -tenant <t> -region <r> -out <tenants-dir>/<t>/kms.json` once per tenant. It creates, per class, an ML-KEM-1024 key and a P-384 key-agreement key, plus a key that encrypts the index keys. The detokenizer then runs with `serve -mode athenz -kms-region <r>`; a tenant directory holding `kms.json` is served from KMS, with no key material on disk.
+- **Lock the KMS key policy.** Only the detokenizer's role may call `kms:Decapsulate`, `kms:DeriveSharedSecret` and `kms:Decrypt` on these keys, and nobody else may. Alert on changes to that policy. The administrator role needs `kms:CreateKey` and `kms:GenerateDataKeyWithoutPlaintext`; the service role must not have them.
+- **Agents never talk to KMS.** They need no AWS credentials, so laptops and workstations work exactly like EC2 instances. They get public and index keys from the detokenizer.
+- **Transport.** The detokenizer and the agent's key client accept only TLS 1.3 with the `SecP384r1MLKEM1024` key exchange. For OTLP from agents to the gateway, set `min_version: "1.3"` and `curve_preferences: [X25519MLKEM768]`: the upstream collector's TLS settings do not yet offer the P-384 hybrid, and that link carries only tokens and masks.
 - **Size for the 5% CPU budget.** At 1,000 logs/s the agent used 1.7% of a 2-vCPU instance for 1 KiB records and 4.0% for 8 KiB records. Peak RSS was 53–118 MiB.
 - **Plan for outages.** If the detokenizer is unreachable at rotation time, agents keep their current data key for up to `max_key_age` (24 h by default), then mask. Nothing is lost or leaked; a 130 s outage lost 0 of 12,002 records.
 - **Expect log growth.** Each tokenized value grows by about 93–100 bytes, roughly +19% on a 1 KiB record with two PII values.
