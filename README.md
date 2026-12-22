@@ -27,7 +27,7 @@ These were measured in the development environment on 16 October 2026 (45-run lo
 | | Result |
 | --- | --- |
 | PII leaked | 0 of 4,230 planted values; 0 in 36 redacting load runs |
-| Agent CPU, 1 KiB records at 1,000 logs/s | 1.7% of a 2-vCPU instance, within the 5% peak budget (4.0% for 8 KiB records) |
+| Agent CPU, 1 KiB records at 1,000 logs/s | October: 1.7% of a 2-vCPU instance (halved from a 2,000/s run). Measured directly in December: 5.5% of total CPU, of which forwarding alone is 3.4%; tokenization adds about 2 points. 8 KiB records come to about 8–10% (estimate) |
 | Agent memory | 53–118 MiB peak RSS; tokenizing adds at most 6 MiB over no processing |
 | Engine latency, 1 KiB value, 200 rules | 4.6 µs (2.12 ms with per-rule regex) |
 | Records lost | 0 across certificate rotation and a 130 s key-service outage |
@@ -72,4 +72,5 @@ For the manual steps, configuration, rule packs, revealing tokens, metrics and p
 - [Presentation](docs/Secure%20Telemetry%20Tokenization.pdf): iterations, architecture and endpoint resource use ([PPTX](docs/Secure%20Telemetry%20Tokenization.pptx)) (October 2026)
 - [Presentation, December 2026 update](docs/presentation/v2/source): adds the tokenization flow, false-positive handling and the performance matrix, and corrects the CPU budget figures; built by `scripts/build-deck-v2.py`
 - [Raw results](docs/results/2026-10-16): load matrix, identity timings and live test summaries
+- [Performance matrix after the post-quantum switch, 2026-12-22](docs/results/2026-12-22/report.html): same 99 runs rerun after moving data-key wrapping to ML-KEM-1024 + P-384 with reveal keys in AWS KMS; cost per record within run-to-run noise, startup +8–11 ms ([DOCX](docs/results/2026-12-22/report.docx), [Markdown](docs/results/2026-12-22/report.md), [raw data](docs/results/2026-12-22/raw)); compare runs with `scripts/perf-compare.py`
 - [Performance matrix results, 2026-12-21](docs/results/2026-12-21/report.html): none vs basic vs advanced tokenization across cores, rates, record sizes, PII values and decoys ([DOCX](docs/results/2026-12-21/report.docx), [Markdown](docs/results/2026-12-21/report.md), [deck source](docs/results/2026-12-21/deck), [raw data](docs/results/2026-12-21/raw)); regenerate with `make perf-matrix`, `scripts/perf-report.py` and `scripts/perf-deck.py`

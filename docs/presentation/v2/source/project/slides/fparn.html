@@ -3,7 +3,7 @@
   - id: aws-arn-account-id
     suppress_inside_patterns:
       - 'arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:(?P&lt;zone&gt;[0-9]{12}):'</pre><div class="col"><p class="small">In the built-in PII pack, so it covers every tokenize rule. The <b>zone</b> group limits it to the 12-digit account field: role and resource names are still scanned. A literal prefilter on <b>arn:aws</b> means records without an ARN skip the check.</p></div></div>
-<p class="footer">Secure telemetry tokenization · 21 · internal/patternengine/rulepacks/pii.yaml</p>
+<p class="footer">Secure telemetry tokenization · 22 · internal/patternengine/rulepacks/pii.yaml</p>
 <aside>KEY MESSAGE: An ARN’s account ID is never mistaken for an SSN or a phone number, whatever rules a team adds.
 - Real output: with loose SSN and phone rules, basic masked part of the account ID; the ARN no longer identifies anything.
 - The suppression sits in the PII pack with no entity types, so it applies to every tokenize rule, including ones a team writes later; it never applies to secrets.

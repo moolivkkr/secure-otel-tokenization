@@ -6,7 +6,7 @@
 <x-icon name="Home" style="color:#1F5F94;width:48px;height:48px"></x-icon>
 <h3 style="font-size:32px;font-weight:600">Endpoint owner</h3>
 <ul style="font-size:24px;line-height:1.45;color:#3F4A5C">
-<li>About 5% of a 2-vCPU instance at 1,000 logs/s, most of it forwarding; about 52 MiB</li>
+<li>About 5% of a 2-vCPU instance at 1,000 logs/s, most of it forwarding; about 49 MiB</li>
 <li>Both services ready in about 160 ms</li>
 <li>Certificates rotate with no data dropped</li>
 <li>No keys written to disk outside dev builds</li>
@@ -33,7 +33,7 @@
 </div>
 </div>
 <p style="font-size:24px;line-height:1.45;color:#3F4A5C">Log volume: each PII value grows by about 93–100 bytes, roughly +19% on a 1 KiB record with two values (estimate from token sizes).</p>
-<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 34</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 36</p>
 <aside>KEY MESSAGE: Nobody’s workflow breaks. The endpoint owner notices nothing, analysts still hunt, and investigators still get the value.
 • Endpoint owner: about 5% of a 2-vCPU instance at 1,000 logs/s, most of it the cost of forwarding at all; normal memory; ready in about 160 ms; certificate rotation drops nothing.
 • SOC analyst: sees tokens, but still pivots, because the same card always has the same index. Look-alikes such as order numbers and ARN account IDs stay readable.
