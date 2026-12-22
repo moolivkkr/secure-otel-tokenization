@@ -90,19 +90,36 @@ OPS = {"authorization": ("0110", "AUTH"), "capture": ("0230", "CAPT"), "refund":
        "reversal": ("0410", "RVSL"), "void": ("0430", "VOID")}
 STATUS = {"capture": ("captured", "CAP"), "refund": ("refunded", "REF"), "reversal": ("reversed", "REV"), "void": ("voided", "VOI")}
 
-# Fields the field_rules must rewrite: every non-null value must be a token of the class.
+# Fields the field_rules must rewrite: every non-null value must be a token of the class (or of its
+# partial class, where the source shortened the value itself).
+ADDR = lambda p: {p + "line1": "address", p + "line2": "address_part", p + "city": "address_part", p + "region": "address_part",
+                  p + "postal_code": "address_part", p + "postcode_region": "address_part"}
 SENSITIVE_PATHS = {
-    "payment_gateway": {"body.card.number": "card", "body.card.expiry": "card_expiry", "body.card.holder": "person_name",
-                        "body.customer.id": "customer_id", "body.customer.name": "person_name", "body.customer.email": "email",
-                        "body.customer.phone": "phone", "body.billing.line1": "address", "body.billing.line2": "address",
-                        "body.billing.postal_code": "address", "body.shipping.name": "person_name", "body.shipping.line1": "address",
-                        "body.shipping.line2": "address", "body.shipping.postal_code": "address"},
-    "legacy_processor": {"body.pan": "card", "body.exp": "card_expiry", "body.chname": "person_name", "body.custid": "customer_id",
-                         "body.email": "email", "body.phone": "phone", "body.addr1": "address", "body.addr2": "address", "body.zip": "address"},
-    "dispute_service": {"body.cardNumber": "card", "body.cardExpiry": "card_expiry", "body.cardholderName": "person_name",
-                        "body.customerId": "customer_id", "body.customerEmail": "email", "body.customerPhone": "phone"},
+    "payment_gateway": dict({"body.card.number": "card", "body.card.bin": "card_part", "body.card.last4": "card_part", "body.card.expiry": "card_expiry",
+                             "body.card.product": "card_part", "body.card.issuer": "card_part", "body.card.vault_ref": "card_part", "body.card.holder": "person_name",
+                             "body.customer.id": "customer_id", "body.customer.name": "person_name", "body.customer.email": "email",
+                             "body.customer.phone": "phone", "body.customer.created_at": "customer_id", "body.shipping.name": "person_name",
+                             "body.client.ip": "ip", "body.client.user_agent": "device_part", "body.client.device_id": "device_id", "body.client.session_id": "device_id",
+                             "body.terminal.id": "device_id", "resource.host.name": "hostname"}, **ADDR("body.billing."), **ADDR("body.shipping.")),
+    "legacy_processor": {"body.pan": "card", "body.bin": "card_part", "body.last4": "card_part", "body.iss": "card_part", "body.exp": "card_expiry",
+                         "body.chname": "person_name", "body.custid": "customer_id", "body.email": "email", "body.phone": "phone",
+                         "body.addr1": "address", "body.addr2": "address_part", "body.city": "address_part", "body.state": "address_part",
+                         "body.zip": "address_part", "body.zipreg": "address_part", "body.tid": "device_id", "resource.host.name": "hostname"},
+    "dispute_service": {"body.cardNumber": "card", "body.cardBin": "card_part", "body.cardLast4": "card_part", "body.cardIssuer": "card_part",
+                        "body.cardExpiry": "card_expiry", "body.cardholderName": "person_name",
+                        "body.customerId": "customer_id", "body.customerEmail": "email", "body.customerPhone": "phone", "resource.host.name": "hostname"},
     "payout_service": {"body.beneficiary_name": "person_name", "body.beneficiary_iban": "iban", "body.debtor_iban": "iban",
-                       "body.beneficiary_email": "email", "body.beneficiary_phone": "phone", "body.beneficiary_address": "address"},
+                       "body.beneficiary_bic": "iban_part", "body.beneficiary_bank_name": "iban_part", "body.debtor_bic": "iban_part",
+                       "body.beneficiary_email": "email", "body.beneficiary_phone": "phone", "body.beneficiary_address": "address", "resource.host.name": "hostname"},
+}
+PARTIAL_CLASS = {"card": "card_part", "iban": "iban_part", "email": "contact_part", "phone": "contact_part", "person_name": "contact_part"}
+# Values too short or too common to be searched for in text (four digits, "Columbus", "Gold"): check
+# that these columns hold only tokens.
+SHORT_COLUMNS = {
+    "payment_events": {"card_bin": "card_part", "card_last4": "card_part", "card_product": "card_part", "card_expiry": "card_expiry", "billing_city": "address_part",
+                       "billing_region": "address_part", "billing_postal_code": "address_part", "billing_postcode_region": "address_part", "shipping_city": "address_part",
+                       "shipping_region": "address_part", "shipping_postal_code": "address_part", "shipping_postcode_region": "address_part"},
+    "chargebacks": {"card_bin": "card_part", "card_last4": "card_part", "card_expiry": "card_expiry"},
 }
 # Fields that must hold a mask and never a token.
 MASKED_PATHS = {
@@ -229,6 +246,10 @@ class Gen:
         body = self.r.choice(("90", "91", "18")) + self.digits(13)
         return body + luhn_digit(body)
 
+    @staticmethod
+    def acquirer(m):
+        return ACQUIRERS[0] if m[4] == "US" else ACQUIRERS[1]
+
     def ntid(self, brand):
         if brand == "visa":
             while True:  # skip Luhn-valid ids: they are indistinguishable from a 15-digit card (see the column doc)
@@ -243,8 +264,8 @@ class Gen:
         brand_card = card or self.card()
         t = t or self.when()
         return {"txn": "pay_" + self.alnum(20), "order": self.order_no(), "person": person or self.person(), "card": brand_card,
-                "m": m, "acq": ACQUIRERS[0] if m[4] == "US" else ACQUIRERS[1], "cents": cents or r.randrange(150, 90000), "t": t,
-                "auth": self.alnum(6).upper(), "ntid": self.ntid(brand_card["meta"][2]), "arn": "7" + brand_card["bin"] + self.digits(16),
+                "m": m, "acq": self.acquirer(m), "cents": cents or r.randrange(150, 90000), "t": t,
+                "auth": self.alnum(6).upper(), "ntid": self.ntid(brand_card["meta"][2]), "arn": "7" + self.acquirer(m)[0] + self.digits(16),
                 "tid": "T" + self.digits(7), "ref": "INV-" + self.digits(8), "captured": 0, "refunded": 0, "last": None, "rrn": None}
 
     # --- gateway ---
@@ -260,11 +281,12 @@ class Gen:
         pl, exp = per["place"], "%02d/%02d" % (c["mm"], c["yy"])
         ua = r.choice(UAS)
         eid = "evt_" + self.alnum(18)
+        ip = self.s("ip", r.choice(("203.0.113.%d", "198.51.100.%d", "192.0.2.%d", "2001:db8:51::%x")) % r.randrange(1, 255))
+        dev, sess = self.s("device_id", self.hexid(32)), self.s("device_id", "sess_" + self.alnum(20))
         rrn = p["rrn"] = p["rrn"] or self.digits(12)
         name, email, phone, cid = (self.s("person_name", per["name"]), self.s("email", per["email"]),
                                    self.s("phone", per["phone"]), self.s("customer_id", per["id"]))
         line1 = self.s("address", per["line1"])
-        self.s("card_expiry", exp)
         pan = self.spell(c["pan"], spell)
         rc = decline or ("00", "Approved", None, None)
         status = "declined" if decline else STATUS[op][0] if op in STATUS else "approved"
@@ -272,13 +294,13 @@ class Gen:
         settle = SETTLE.get(m[0], m[5])
         rate, home = fx(m[5], settle), pl[6]
         wallet = not full and op == "authorization" and r.random() < 0.12
-        addr = lambda: {"line1": line1, "line2": self.s("address", per["line2"]), "city": pl[0], "region": pl[1], "postal_code": pl[2],
+        addr = lambda: {"line1": line1, "line2": self.s("address_part", per["line2"]), "city": pl[0], "region": pl[1], "postal_code": pl[2],
                         "postcode_region": pl[3], "country": pl[4]}
         if " " in pl[2]:
-            self.s("address", pl[2])
+            self.s("address_part", pl[2])
         ev = {
             "ts": iso(t), "level": "WARN" if decline else "INFO", "message": "",
-            "service": {"name": "payment-gateway", "version": "5.12.3", "environment": "sandbox", "host": "gw-%d.pay.example.com" % r.randrange(1, 7), "region": r.choice(("us-east-1", "eu-west-1"))},
+            "service": {"name": "payment-gateway", "version": "5.12.3", "environment": "sandbox", "host": self.s("hostname", "gw-%d.pay.example.com" % r.randrange(1, 7)), "region": r.choice(("us-east-1", "eu-west-1"))},
             "trace": {"trace_id": self.hexid(32), "span_id": self.hexid(16)},
             "event": {"id": eid, "type": "payment." + op, "parent_id": p["last"], "received_at_ns": int(t.timestamp()) * 10**9 + r.randrange(10**9)},
             "payment": {"id": p["txn"], "order_id": int(p["order"]), "merchant_reference": p["ref"], "idempotency_key": self.uuid(), "rrn": rrn,
@@ -293,21 +315,21 @@ class Gen:
             "cardholder_billing": {"amount": money(int(cents * fx(m[5], home))), "currency": home},
             "fees": {"total": money(fee), "interchange": money(fee * 6 // 10), "scheme": money(fee // 10)},
             "merchant": {"id": m[0], "name": m[1], "descriptor": m[1].upper()[:22] + " " + m[3].upper(), "mcc": m[2], "city": m[3], "country": m[4]},
-            "terminal": {"id": p["tid"], "type": "ecommerce"},
+            "terminal": {"id": self.s("device_id", p["tid"]), "type": "ecommerce"},
             "acquirer": dict(zip(("id", "name", "country"), p["acq"])),
             "card": {"number": pan, "bin": c["bin"], "last4": c["last4"], "expiry": exp, "brand": c["meta"][2], "funding": c["meta"][3], "product": c["meta"][4],
-                     "issuer": c["meta"][5], "issuer_country": c["meta"][6], "holder": name, "network_token": wallet,
-                     "wallet": r.choice(("apple_pay", "google_pay", "samsung_pay")) if wallet or full else None, "vault_ref": "card_" + self.alnum(16), "present": False},
-            "customer": {"id": cid, "name": name, "email": email, "phone": phone, "created_at": iso(per["since"])},
+                     "issuer": self.s("card_part", c["meta"][5]), "issuer_country": c["meta"][6], "holder": name, "network_token": wallet,
+                     "wallet": r.choice(("apple_pay", "google_pay", "samsung_pay")) if wallet or full else None, "vault_ref": self.s("card_part", "card_" + self.alnum(16)), "present": False},
+            "customer": {"id": cid, "name": name, "email": email, "phone": phone, "created_at": self.s("customer_id", iso(per["since"]))},
             "billing": addr(),
             "shipping": dict(addr(), name=name, method=r.choice(("standard", "express", "pickup"))) if opt(.7) else None,
-            "client": {"channel": ua[2], "ip": r.choice(("203.0.113.%d", "198.51.100.%d", "192.0.2.%d", "2001:db8:51::%x")) % r.randrange(1, 255), "ip_country": pl[4],
-                       "user_agent": ua[0], "device_id": self.hexid(32), "device_type": ua[1], "session_id": "sess_" + self.alnum(20), "accept_language": pl[7]},
+            "client": {"channel": ua[2], "ip": ip, "ip_country": pl[4],
+                       "user_agent": self.s("device_part", ua[0]), "device_id": dev, "device_type": ua[1], "session_id": sess, "accept_language": pl[7]},
             "authentication": {"three_ds_version": "2.2.0", "three_ds_status": "N" if decline else "Y", "three_ds_flow": r.choice(("frictionless", "challenge")),
                                "ds_transaction_id": self.uuid(), "eci": ("00" if decline else "02") if c["meta"][2] == "mastercard" else ("07" if decline else "05"), "sca_exemption": r.choice(("low_value", "tra", "trusted_beneficiary", "recurring")) if opt(.2) else None,
                                "liability_shift": not decline, "avs_result": r.choice("YAZN"), "cvv_result": "N" if decline else "M", "cvm_method": "cdcvm" if wallet or full else None},
             "risk": {"score": r.randrange(60, 99) if decline else r.randrange(1, 60), "decision": "review" if decline else "accept",
-                     "rules_hit": r.sample(["VELOCITY_CARD_24H", "IP_COUNTRY_MISMATCH", "NEW_DEVICE", "HIGH_AMOUNT"], 2) if decline or full else [],
+                     "rules_hit": r.sample(["VELOCITY_CARD_24H", "IP_COUNTRY_MISMATCH", "NEW_DEVICE", "HIGH_AMOUNT", "IP_WATCHLIST:" + ip, "BIN_WATCHLIST:" + c["bin"]], 2) if decline or full else [],
                      "model_version": "fraud-2026.11", "velocity_24h": r.randrange(1, 9)},
             "recurring": {"enabled": True, "type": r.choice(("initial", "subsequent")), "subscription_id": "sub_" + self.alnum(14)} if opt(.12) else {"enabled": False},
             "installment": {"enabled": True, "number": 1, "count": r.choice((3, 6, 12))} if opt(.06) else {"enabled": False},
@@ -328,6 +350,8 @@ class Gen:
             lambda: "%s %s for %s card %s exp %s amount %s order %s" % (op, status, name, text_pan(), exp, amt, p["order"]),
             lambda: "%s %s: customer %s <%s> (%s) paid %s" % (op, status, name, email, cid, amt),
             lambda: "%s %s, receipt sent to %s and %s, ship to %s" % (op, status, email, phone, line1),
+            lambda: "%s %s, %s card ending %s from %s, device %s" % (op, status, c["meta"][5], c["last4"], ip, dev),
+            lambda: "%s %s on card %s, session %s, city=%s zip=%s" % (op, status, self.s("card_part", c["bin"] + "*" * (len(c["pan"]) - 10) + c["last4"]), sess, pl[0], pl[2]),
             lambda: "%s %s order=%s rrn=%s received_at_ns=%d" % (op, status, p["order"], rrn, ev["event"]["received_at_ns"]),
         ])()
         if plant:
@@ -356,32 +380,34 @@ class Gen:
         settle = SETTLE.get(m[0], m[5])
         rate = fx(m[5], settle)
         if spell == "truncated":
-            pan = c["bin"] + "*" * (len(c["pan"]) - 10) + c["last4"]
+            pan = self.s("card_part", c["bin"] + "*" * (len(c["pan"]) - 10) + c["last4"])
         else:
             pan = self.spell(c["pan"], spell)
         kv = [("evt", OPS[op][1]), ("st", st), ("evid", eid), ("pevid", p["last"] or ""), ("txn", p["txn"]), ("ord", p["order"]), ("mref", p["ref"]), ("mti", OPS[op][0]),
               ("pcode", "200000" if op == "refund" else "000000"), ("pem", "051"), ("pcc", "00"), ("stan", self.digits(6)), ("rrn", rrn), ("auth", "" if decline else p["auth"]),
               ("arn", p["arn"] if op in ("capture", "refund") else ""), ("ntid", p["ntid"]), ("rc", rc[0]), ("rctext", rc[1]), ("xmit", iso(t)),
-              ("pan", pan), ("exp", exp), ("bin", c["bin"]), ("last4", c["last4"]), ("scheme", c["meta"][2]), ("fund", c["meta"][3]), ("iss", c["meta"][5]), ("issctry", c["meta"][6]),
+              ("pan", pan), ("exp", exp), ("bin", c["bin"]), ("last4", c["last4"]), ("scheme", c["meta"][2]), ("fund", c["meta"][3]), ("iss", self.s("card_part", c["meta"][5])), ("issctry", c["meta"][6]),
               ("chname", name), ("custid", self.s("customer_id", per["id"])), ("email", self.s("email", email)), ("phone", self.s("phone", nat)),
-              ("addr1", self.s("address", per["line1"])), ("addr2", self.s("address", per["line2"])), ("city", pl[0]), ("state", pl[1]), ("zip", pl[2]), ("zipreg", pl[3]), ("ctry", pl[4]),
+              ("addr1", self.s("address", per["line1"])), ("addr2", self.s("address_part", per["line2"])), ("city", pl[0]), ("state", pl[1]), ("zip", pl[2]), ("zipreg", pl[3]), ("ctry", pl[4]),
               ("amt", money(cents)), ("de4", "%012d" % cents), ("ccy", m[5]), ("ccyn", CCY_NUM[m[5]]), ("stlamt", money(int((cents - fee) * rate))), ("stlccy", settle),
               ("stldt", (t + dt.timedelta(days=1)).strftime("%Y-%m-%d")), ("fx", "%.8f" % rate), ("fee", money(fee)), ("ifee", money(fee * 6 // 10)), ("tax", money(cents // 12)),
               ("tip", money(cents // 10) if full or r.random() < .3 else ""), ("cashback", "20.00" if full or r.random() < .05 else ""),
-              ("mid", m[0]), ("mname", m[1]), ("mcc", m[2]), ("mcity", m[3]), ("mctry", m[4]), ("tid", p["tid"]), ("ttype", r.choice(("pos", "mpos", "unattended"))),
+              ("mid", m[0]), ("mname", m[1]), ("mcc", m[2]), ("mcity", m[3]), ("mctry", m[4]), ("tid", self.s("device_id", p["tid"])), ("ttype", r.choice(("pos", "mpos", "unattended"))),
               ("acq", p["acq"][0]), ("acqname", p["acq"][1]), ("acqctry", p["acq"][2]), ("cp", "Yes"), ("chan", "pos"), ("eci", "00"), ("avs", "U"), ("cvvres", "P"),
               ("cvm", r.choice(("online_pin", "offline_pin", "signature", "none"))), ("dreason", decline[2] if decline else ""), ("lat", r.randrange(60, 600)), ("retry", 0),
               ("svcver", "3.9.41"), ("traceparent", "00-%s-%s-01" % (self.hexid(32), self.hexid(16)))]
         if " " in pl[2]:
-            self.s("address", pl[2])
+            self.s("address_part", pl[2])
         kv += extra or []
         kv.append(("msg", msg or r.choice([
-            "%s %s PAN %s %s" % (OPS[op][1], rc[1], pan, name),
-            "%s completed ref %s amount %s" % (OPS[op][1], p["ref"], money(cents)),
-            "host reply %s for %s order %s" % (rc[0], name, p["order"])])))
+            lambda: "%s %s PAN %s %s" % (OPS[op][1], rc[1], pan, name),
+            lambda: "%s completed ref %s amount %s" % (OPS[op][1], p["ref"], money(cents)),
+            lambda: "%s %s card last4=%s bin=%s exp=%s" % (OPS[op][1], rc[1], c["last4"], c["bin"], exp),
+            lambda: "%s sent to %s:8583 from %s" % (OPS[op][1], self.s("hostname", "acq-link-%d.pay.example.com" % r.randrange(1, 4)), self.s("ip", "10.20.%d.%d" % (r.randrange(256), r.randrange(1, 255)))),
+            lambda: "host reply %s for %s order %s" % (rc[0], name, p["order"])])()))
         # Double quotes when needed; an apostrophe (O'CONNOR) would open a quote otherwise.
         q = lambda v: '"%s"' % v if re.search(r"[\s'=]", str(v)) else str(v)
-        head = "%s sw-%02d PAYSW[%d]: %s " % (iso(t), r.randrange(1, 5), r.randrange(1000, 9999), "WARNING" if decline else "INFO")
+        head = "%s %s PAYSW[%d]: %s " % (iso(t), self.s("hostname", "sw-%02d" % r.randrange(1, 5)), r.randrange(1000, 9999), "WARNING" if decline else "INFO")
         p["last"] = eid
         self.emit("legacy_processor", t, head + " ".join("%s=%s" % (k, q(v)) for k, v in kv))
         return eid
@@ -389,6 +415,7 @@ class Gen:
     # --- disputes ---
     def dispute(self, p, step, d=None, spell=None, t=None, statement=None):
         r, c, per, m = self.r, p["card"], p["person"], p["m"]
+        pl = per["place"]
         if d is None:
             reason = r.choice(REASONS.get(c["meta"][2], REASONS["visa"]))
             d = {"id": "dp_" + self.alnum(16), "case": "CB" + self.digits(10), "reason": reason, "opened": t or p["t"] + dt.timedelta(days=r.randrange(1, 6)),
@@ -398,9 +425,9 @@ class Gen:
         fraud = d["reason"][1] == "fraud"
         ev_sent, closed = step in ("evidence_submitted", "escalated", "won", "lost"), step in ("won", "lost", "accepted")
         name, cid, email = self.s("person_name", per["name"]), self.s("customer_id", per["id"]), self.s("email", per["email"])
-        exp = self.s("card_expiry", "%02d/%02d" % (c["mm"], c["yy"]))
+        exp = "%02d/%02d" % (c["mm"], c["yy"])
         pan = self.spell(c["pan"], spell)
-        ev = {"timestamp": iso(t), "severity": "INFO", "appVersion": "2.7.0", "env": "sandbox", "host": "disputes-%d.pay.example.com" % r.randrange(1, 3), "region": "us-east-1",
+        ev = {"timestamp": iso(t), "severity": "INFO", "appVersion": "2.7.0", "env": "sandbox", "host": self.s("hostname", "disputes-%d.pay.example.com" % r.randrange(1, 3)), "region": "us-east-1",
               "traceId": self.hexid(32), "spanId": self.hexid(16), "eventId": "dev_" + self.alnum(16), "eventType": "dispute." + step, "disputeId": d["id"], "networkCaseId": d["case"],
               "transactionId": p["txn"], "originalEventId": d["orig"], "originalTransactionTime": iso(d["paid"]), "originalAmount": money(p["cents"]), "originalCurrency": m[5],
               "orderId": p["order"], "rrn": p["rrn"], "arn": p["arn"], "network": c["meta"][2], "reasonCode": d["reason"][0], "reasonCategory": d["reason"][1], "reasonDescription": d["reason"][2],
@@ -412,11 +439,12 @@ class Gen:
               "respondedAt": iso(d["opened"] + dt.timedelta(hours=7)) if ev_sent else None, "resolvedAt": iso(t) if closed else None, "evidenceSubmitted": ev_sent,
               "evidenceTypes": d["ntypes"] if ev_sent else [], "evidenceCount": len(d["ntypes"]) if ev_sent else 0, "evidenceRef": "evidence/%s/package.zip" % d["id"] if ev_sent else None,
               "assignedQueue": "fraud-disputes" if fraud else "service-disputes", "merchantId": m[0], "merchantName": m[1], "merchantMcc": m[2], "merchantCountry": m[4], "acquirerId": p["acq"][0],
-              "cardNumber": pan, "cardBin": c["bin"], "cardLast4": c["last4"], "cardExpiry": exp, "cardIssuer": c["meta"][5], "cardIssuerCountry": c["meta"][6], "cardholderName": name,
+              "cardNumber": pan, "cardBin": c["bin"], "cardLast4": c["last4"], "cardExpiry": exp, "cardIssuer": self.s("card_part", c["meta"][5]), "cardIssuerCountry": c["meta"][6], "cardholderName": name,
               "customerId": cid, "customerEmail": email, "customerPhone": self.s("phone", per["phone"]),
               "cardholderStatement": statement or ("I, %s, did not make this purchase. Please reply to %s or call my office on %s." % (name, email, self.s("phone", "(%s) 555-%04d" % (r.choice(("614", "303", "512")), r.randrange(100, 200)))) if fraud else
-                                                   "%s ordered goods to %s that never arrived." % (name, self.s("address", per["line1"]))),
+                                                   "%s ordered goods to %s, %s that never arrived. My card ends in %s." % (name, self.s("address", per["line1"]), self.s("address_part", "%s, %s %s" % pl[:3]) if pl[4] == "US" else pl[2], c["last4"])),
               "message": "dispute %s %s for %s, card %s, customer %s" % (d["id"], step, name, self.spell(c["pan"], r.choice(("plain", "spaces"))), cid)}
+        self.last_dispute = ev["eventId"]
         self.emit("dispute_service", t, json.dumps(ev, ensure_ascii=False))
         return d
 
@@ -429,7 +457,7 @@ class Gen:
         scheme = "faster_payments" if ccy == "GBP" else "swift" if m[5] == "USD" else r.choice(("SEPA_CT", "SEPA_INSTANT"))
         cents, pid, batch = r.randrange(5000, 900000), "po_" + self.alnum(16), "BATCH-%s-%02d" % (t.strftime("%Y%m%d"), r.randrange(1, 9))
         rate = fx(m[5], ccy)
-        iban, name = self.s("iban", bank[0]), self.s("person_name", per["name"])
+        iban, name = self.s("iban_part" if "*" in bank[0] else "iban", bank[0]), self.s("person_name", per["name"])
         self.s("iban", DEBTOR_IBAN)
         text_iban = self.s("iban", " ".join(re.findall(".{1,4}", iban))) if spaced else iban
         uetr, instr, e2e = self.uuid(), "INS" + self.digits(12), "E2E-" + self.alnum(12)
@@ -438,14 +466,14 @@ class Gen:
             bad = {"returned": ("AC04", "Closed account number"), "rejected": ("AC01", "Incorrect account number")}.get(step, ("", ""))
             done = step in ("settled", "returned", "rejected")
             pl = per["place"]
-            row = ["PO", iso(st), "ERROR" if bad[0] else "INFO", "payout-1.pay.example.com", "4.1.0", "sandbox", "eu-west-1", self.hexid(32), self.hexid(16), "pev_" + self.alnum(16), "payout." + step,
+            row = ["PO", iso(st), "ERROR" if bad[0] else "INFO", self.s("hostname", "payout-1.pay.example.com"), "4.1.0", "sandbox", "eu-west-1", self.hexid(32), self.hexid(16), "pev_" + self.alnum(16), "payout." + step,
                    pid, batch, instr, e2e, uetr, m[0], m[1], money(cents), ccy, "0.35", money(cents - 35), money(int(cents / rate)), m[5], "%.8f" % rate, scheme, "SUPP",
-                   name, r.choice(("individual", "business")), iban, bank[1], bank[2], bank[3], self.s("email", per["email"]), self.s("phone", per["phone"]),
-                   self.s("address", "%s, %s %s, %s" % (per["line1"], pl[0], pl[2], pl[4])), pl[4], "Example Payments Ltd", DEBTOR_IBAN, "UBSWCHZH80A", "Payout %s to %s" % (batch, name),
+                   name, r.choice(("individual", "business")), iban, self.s("iban_part", bank[1]), self.s("iban_part", bank[2]), bank[3], self.s("email", per["email"]), self.s("phone", per["phone"]),
+                   self.s("address", "%s, %s %s, %s" % (per["line1"], pl[0], pl[2], pl[4])), pl[4], "Example Payments Ltd", DEBTOR_IBAN, self.s("iban_part", "UBSWCHZH80A"), "Payout %s to %s%s" % (batch, name, r.choice(("", ", IBAN ending in %s" % iban[-4:], ", acct ****%s" % iban[-4:])) if not spaced else ""),
                    {"created": "pending", "submitted": "in_transit", "settled": "paid", "returned": "returned"}.get(step, "failed"), bad[0], bad[1], iso(t), t.strftime("%Y-%m-%d"),
                    (t + dt.timedelta(days=1)).strftime("%Y-%m-%d"), iso(st) if done else "", "1", r.choice(("clear", "clear", "review")), "SCR-" + self.digits(8), str(r.randrange(1, 60)), str(r.randrange(20, 900)),
                    # Upper-case word right after the IBAN: the case the PII pack alone misses.
-                   "payout %s to %s account %s VIA %s" % (step, name, text_iban, scheme.upper())]
+                   "payout %s to %s account %s VIA %s" % (step, name, text_iban, scheme.upper()) if spaced or not bad[0] else "payout %s by %s (%s): %s" % (step, bank[2], bank[1], bad[1])]
             self.emit("payout_service", st, "|".join(row))
         return pid
 
@@ -453,7 +481,7 @@ class Gen:
     def noise(self, kind=None):
         r, t = self.r, self.when()
         kind = kind if kind is not None else r.randrange(4)
-        svc = {"name": "payment-gateway", "version": "5.12.3", "environment": "sandbox", "host": "gw-1.pay.example.com", "region": "us-east-1"}
+        svc = {"name": "payment-gateway", "version": "5.12.3", "environment": "sandbox", "host": self.s("hostname", "gw-1.pay.example.com"), "region": "us-east-1"}
         if kind == 0:
             # Personal data in a record the tables do not know: tokenization must not depend on routing.
             p = self.person()
@@ -464,7 +492,7 @@ class Gen:
         elif kind == 1:
             self.emit("legacy_processor", t, "%s sw-01 PAYSW[%d]: INFO network echo 0800/0810 ok host=SCHEME-A rtt_ms=%d" % (iso(t), r.randrange(1000, 9999), r.randrange(3, 60)), routed=False)
         elif kind == 2:
-            ev = {"timestamp": iso(t), "severity": "DEBUG", "eventType": "scheduler.tick", "traceId": self.hexid(32), "spanId": self.hexid(16), "openCases": r.randrange(500)}
+            ev = {"timestamp": iso(t), "severity": "DEBUG", "eventType": "scheduler.tick", "traceId": self.hexid(32), "spanId": self.hexid(16), "openCases": r.randrange(500), "message": "node %s took over from %s" % (self.s("hostname", "disputes-2"), self.s("hostname", "disputes-1"))}
             self.emit("dispute_service", t, json.dumps(ev), routed=False)
         else:
             self.emit("payout_service", t, "TRL|BATCH-%s-01|%d|%s" % (t.strftime("%Y%m%d"), r.randrange(1, 90), money(r.randrange(10**7))), routed=False)
@@ -485,7 +513,7 @@ class Gen:
         # 1. One card, four spellings, two applications and a dispute.
         dana = self.person("Dana Whitfield", "dana.whitfield@example.com", PLACES[0])
         card = self.card("4012888888881881")
-        ids = {"payment_gateway": [], "legacy_processor": []}
+        ids = {"payment_gateway": [], "legacy_processor": [], "dispute_service": []}
         for i, how in enumerate(("plain", "spaces", "dashes", "int")):
             p1 = self.payment(dana, card, nw, 2500 + i * 1000, day(3, 9, i * 7))
             ids["payment_gateway"].append(self.gateway(p1, "authorization", spell=how)["event"]["id"])
@@ -493,9 +521,10 @@ class Gen:
             p2 = self.payment(dana, card, cc, 640 + i * 10, day(4, 8, i))
             ids["legacy_processor"].append(self.legacy(p2, "authorization", spell=how))
         self.dispute(p1, "opened", spell="plain", t=day(9))
+        ids["dispute_service"].append(self.last_dispute)
         out["one_card"] = {"card": card["pan"], "cardholder": dana["name"], "spellings_as_logged": ["4012888888881881", "4012 8888 8888 1881", "4012-8888-8888-1881", 4012888888881881],
                            "event_ids": ids, "expected_rows": {"payment_events": 6, "chargebacks": 1}, "expected_rows_by_source": {"payment_gateway": 4, "legacy_processor": 2, "dispute_service": 1},
-                           "expected_distinct_card_idx": 1, "bin": "401288", "last4": "1881"}
+                           "expected_distinct_card_idx": 1, "how": "read card_idx of any event in event_ids; it finds all the rows. BIN and last four have no index"}
 
         # 2. One payment: authorized, captured, partly refunded, charged back.
         marcus = self.person("Marcus Oyelaran", "marcus.oyelaran@example.com", PLACES[3])
@@ -515,13 +544,13 @@ class Gen:
         priya = self.person("Priya Raghunathan", "priya.raghunathan@example.com", PLACES[1])
         pc = self.card("6011000990139424")
         for i in range(2):
-            self.gateway(self.payment(priya, pc, nw, 5000 + i, day(6, 9 + i)), "authorization")
+            last = self.gateway(self.payment(priya, pc, nw, 5000 + i, day(6, 9 + i)), "authorization")
         for i in range(3):
             self.legacy(self.payment(priya, pc, cc, 700 + i, day(6, 13 + i)), "authorization", email="Priya.Raghunathan@Example.com")
         self.payout(priya, PERSONA_IBAN, ("created", "submitted", "settled"), day(8), spaced=True)
         out["cross_source_customer"] = {"name": priya["name"], "email": priya["email"], "email_in_legacy": "Priya.Raghunathan@Example.com", "customer_id": priya["id"], "iban": PERSONA_IBAN[0],
                                         "expected_rows": {"payment_events": 5, "payouts": 3}, "expected_rows_by_source": {"payment_gateway": 2, "legacy_processor": 3, "payout_service": 3},
-                                        "expected_distinct_email_idx": 1}
+                                        "expected_distinct_email_idx": 1, "event_id": last["event"]["id"]}
 
         # 4. Near misses that must stay clear, in fields and in text.
         near = self.payment(card=self.card("3566002020360505"), merchant=nw, cents=411111, t=day(2))
@@ -531,7 +560,10 @@ class Gen:
 
         def plant_ns(ev):
             ev["event"]["received_at_ns"] = ns
-        e = self.gateway(near, "authorization", spell="plain", full=True, plant=plant_ns, msg="authorization approved order=9000000000000001 received_at_ns=%d amount=4111.11" % ns)
+        e = self.gateway(near, "authorization", spell="plain", full=True, plant=plant_ns, msg="authorization approved order=9000000000000001 received_at_ns=%d amount=4111.11 "
+                         "total 1.234.123.100,00 EUR at 2026-12-01 10:15:30 (10:15:30:250) build 5.12.3.0 firmware=2.4.10.1 sdk v4.2.0.1 agent Chrome/143.0.0.0 schema 1.2.3.4.5 "
+                         "via 127.0.0.1 and ::1, period ending 2026-11-30, month ending 2026, ticket #1881, ref 1881, item 4012 of 9999, bin 12 of 40, cabin 123456, last 24 hours, "
+                         "std::map, retry 2*1000 ms, host reply 00, merchant city Columbus. Dear Customer" % ns)
         out["near_misses"] = {"event_id": e["event"]["id"], "clear_columns": {"order_id": near["order"], "amount": "4111.110", "merchant_id": nw[0], "arn": e["payment"]["arn"] or None, "rrn": near["rrn"]},
                               "clear_message": e["message"]}
 
@@ -539,8 +571,9 @@ class Gen:
         def bad_gateway(ev):
             ev["card"]["cvv"] = "731"
             ev["iso8583"]["de55"] = self.sad_value("9F2608A1B2C3D4E5F607185A084111111111111111" + "5F2403281231")
-            ev["debug"] = {"raw_request": json.dumps({"number": self.spell("4111111111111111", "plain"), "expiry": self.s("card_expiry", "%02d/%02d" % (sad["card"]["mm"], sad["card"]["yy"])),
-                                                      "cvv": "731", "holder": self.s("person_name", "Rupert Rawbody")})}
+            ev["debug"] = {"raw_request": json.dumps({"number": self.spell("4111111111111111", "plain"), "expiry": "%02d/%02d" % (sad["card"]["mm"], sad["card"]["yy"]),
+                                                      "cvv": "731", "holder": self.s("person_name", "Rupert Rawbody"), "last4": "1111", "bin": "411111",
+                                                      "city": "San Jose", "zip": "95113", "ip": self.s("ip", "198.51.100.231"), "hostname": self.s("hostname", "pos-lane-7")})}
         for v in ("cvv=731", 'cvv": "731', 'cvv\\": \\"731'):
             self.sad_value(v)
         sad = self.payment(card=self.card("4111111111111111"), merchant=nw, t=day(1))
@@ -556,10 +589,36 @@ class Gen:
                         msg="pin verify pin_block=8F3A6C1D22E07B94 cvv2=8642")
         out["masked_fields"] = {"event_ids": {"payment_gateway": g["event"]["id"], "legacy_processor": l}, "note": "A 3-digit code cannot be searched for on its own; never_revealable lists it with its key"}
 
-        # 6. A PAN the source truncated itself: no token, stays as written.
+        # 6. A PAN the source truncated itself: a token without index, although the column is of class card.
         tp = self.payment(card=self.card("5555555555554444"), merchant=cc, t=day(1, 12))
         e = self.legacy(tp, "refund", spell="truncated", msg="RFND completed")
-        out["truncated_pan"] = {"event_id": e, "card_tok": "555555******4444", "card_idx": None}
+        out["truncated_pan"] = {"event_id": e, "card": "555555******4444", "card_tok_class": "card_part", "card_idx": None}
+
+        # 6b. Partial values in text, and contact data the source shortened. {class:value} marks the template.
+        text = ("card ending {card_part:1881}, last4={card_part:1881}, last four digits are {card_part:1881}, Visa *{card_part:1881}, first6: {card_part:401288}, first6/last4 {card_part:401288/1881}, "
+                "masked {card_part:401288******1881} or {card_part:**** **** **** 1881} or {card_part:401288...1881}, BIN list {card_part:411111, 424242}, valid thru {card_expiry:09/28}, "
+                "IBAN ending in {iban_part:3000}, {iban_part:DE89 **** **** 3000}, acct {iban_part:****7034}, code sent to phone ending {contact_part:0143}, call {contact_part:***-***-0143}, "
+                "mail {contact_part:d***@example.com}, Mrs {contact_part:Whitfield}, from {ip:203.0.113.77},{ip:203.0.113.78} and [{ip:2001:db8:51::4d}]:443 and {ip:::ffff:198.51.100.9}, "
+                "net {device_part:2001:db8:51::/48} {device_part:203.0.113.x}, proxy https://{hostname:gw-3.pay.example.com}:8443/v1 to {hostname:sw-02}, ship to {address:12 Canal Street}, "
+                "{address_part:Unit 7B}, {address_part:Columbus, OH 43215}, postcode {address_part:EC1A 1BB}, city={address_part:Leeds} zip={address_part:80202} state={address_part:CO}, "
+                "agent {device_part:Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36}, "
+                "device_id={device_id:0f1e2d3c-4b5a-4978-8697-a5b4c3d2e1f0}")
+        mark = re.compile(r"\{([a-z_]+):([^{}]*)\}")
+        for c, v in mark.findall(text):
+            if len(v) > 7 and not v.startswith("*"):
+                self.s(c, v)
+        gwen = self.person("Gwen Partial", "gwen.partial@example.com", PLACES[3])
+        pp = self.payment(gwen, self.card("4000056655665556"), nw, t=day(2, 15))
+
+        def shortened(ev):
+            ev["customer"]["email"] = self.s("contact_part", "g***l@example.com")
+            ev["customer"]["phone"] = self.s("contact_part", "+44 ** **** *017")
+        e = self.gateway(pp, "authorization", spell="plain", plant=shortened, msg=mark.sub(r"\2", text))
+        out["partial_in_text"] = {"event_id": e["event"]["id"], "table": "payment_events", "column": "message",
+                                  "message_with_each_token_as_its_class": mark.sub(r"<\1>", text),
+                                  "column_token_classes": {"customer_email_tok": "contact_part", "customer_phone_tok": "contact_part"}, "null_columns": ["customer_email_idx", "customer_phone_idx"]}
+        # The bank data of a payout, shortened by the source.
+        self.payout(gwen, ("DE89**************3000",) + IBANS[0][1:], t=day(2, 16))
 
         # 7. One of every operation, a decline in each source, every dispute and payout outcome.
         for op in ("reversal", "void", "capture", "refund"):
@@ -633,6 +692,8 @@ def main():
                           "table_rows": {"payment_events": routed["payment_gateway"] + routed["legacy_processor"], "chargebacks": routed["dispute_service"], "payouts": routed["payout_service"]}}
     personas["sensitive_paths"] = SENSITIVE_PATHS
     personas["masked_paths"] = MASKED_PATHS
+    personas["partial_class"] = PARTIAL_CLASS
+    personas["short_value_columns"] = SHORT_COLUMNS
     planted = {"sensitive": {c: list(v) for c, v in sorted(g.sens.items())}, "never_revealable": list(g.never), "personas": personas}
     with open(os.path.join(a.out, "planted.json"), "w", encoding="utf-8") as f:
         json.dump(planted, f, ensure_ascii=False, indent=1)

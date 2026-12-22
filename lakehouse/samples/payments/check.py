@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Check payments.yaml against the generated samples. Run: /usr/bin/python3 check.py [--rows N]
 
-Needs PyYAML (the macOS /usr/bin/python3 has it). It re-implements, in Python, the parts of the
-contract the dataset relies on: the stanza operators used here, field_rules plus the embedded rule
-packs, and the route mapping. It proves the data and rules agree with the contract, not that the Go
-processor or ingest.py implement it.
+Needs PyYAML (the macOS /usr/bin/python3 has it). It re-implements, in Python, the stanza operators
+used here and field_rules plus the embedded rule packs; the tables come from spark/normalize.py. So it
+proves that data and rules agree with the contract, not that the Go processor implements it. For that,
+check what a real collector wrote:
+
+    check.py --sample DIR --landing DIR     DIR of generate.py; DIR of the landing objects (any depth)
 """
 import argparse
 import copy
 import csv
 import datetime as dt
-import decimal
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -24,8 +26,13 @@ import yaml
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 PACKS = os.path.normpath(os.path.join(ROOT, "..", "internal", "patternengine", "rulepacks"))
-TOKEN = re.compile(r"tok:[a-z_]+:[0-9a-f]{16}\.[0-9a-f]+~")
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(ROOT, "spark"))
+import normalize as lake  # noqa: E402
+
+TOKEN = lake.TOKEN
 FAILS = []
+NO_INDEX = set()
 
 
 def check(ok, what):
@@ -114,6 +121,8 @@ def cond(expr, e):
         m = re.fullmatch(r'type\(body\) == "(string|map)"', term)
         if m:
             ok = isinstance(b, str if m.group(1) == "string" else dict)
+        elif re.fullmatch(r'not \(body\.\w+ contains "\."\)', term):
+            ok = "." not in e.get(re.search(r"body\.\w+", term).group())
         elif re.fullmatch(r'"\w+" in body', term):
             ok = term.split('"')[1] in b
         else:
@@ -173,7 +182,8 @@ def run_operators(ops, line):
                     raise ValueError("wrong number of fields")
                 e.set(op["parse_to"], dict(zip(head, row)))
             elif t == "add":
-                e.set(op["field"], op["value"])
+                m = re.fullmatch(r'EXPR\((body\.\w+) \+ "([^"]*)"\)', op["value"])
+                e.set(op["field"], e.get(m.group(1)) + m.group(2) if m else op["value"])
             elif t == "move":
                 e.set(op["to"], e.pop(op["from"]))
             elif t == "remove":
@@ -200,6 +210,16 @@ def normalize(cls, v):
         return v.lower()
     if cls == "person_name":
         return " ".join(v.lower().split())
+    if cls == "hostname":
+        return v.rstrip(".").lower()
+    if cls == "device_id":
+        return v.upper()
+    if cls == "ip":
+        try:
+            a = ipaddress.ip_address(v)
+        except ValueError:
+            return v.lower()
+        return str(getattr(a, "ipv4_mapped", None) or a)
     return v
 
 
@@ -208,11 +228,7 @@ def h(s):
 
 
 def token(cls, v):
-    return "tok:%s:%s.%s~" % (cls, h(cls + normalize(cls, v))[:16], h(v)[:12])
-
-
-def token_idx(v):
-    return v.split(":")[2].split(".")[0]
+    return "tok:%s:v1:%s.%s.%s~" % (cls, "" if cls in NO_INDEX else h(cls + normalize(cls, v))[:22], "k" * 16, h(v)[:40])
 
 
 class Rules:
@@ -220,12 +236,14 @@ class Rules:
         self.keys = [r for r in field_rules if "keys" in r]
         self.patterns = [r for r in field_rules if "pattern" in r]
         self.hits = {}
+        self.memo, self.by_path = {}, {}
         ids = set()
         for r in field_rules:
             check(r["id"] not in ids, "duplicate field rule " + r["id"])
             ids.add(r["id"])
             check(("keys" in r) != ("pattern" in r), r["id"] + ": exactly one of keys, pattern")
             check(r.get("action") == "mask" or r.get("class") in classes, r["id"] + ": class not declared")
+            r["except"] = {x.lower() for x in r.get("except", [])}
             for f in ("pattern", "only", "except_pattern"):
                 if f in r:
                     check(not re.search(r"\(\?[=!<]|\\[1-9]", r[f]), r["id"] + ": not RE2")
@@ -270,232 +288,264 @@ class Rules:
         for node, k, p, v in list(self.leaves(rec)):
             if v is None or isinstance(v, bool) or v in ("", "-"):
                 continue
-            for r in self.keys:
-                if any(p.lower().endswith("." + key.lower()) for key in r["keys"]):
-                    s = str(v)
-                    if TOKEN.fullmatch(s) or ("_only" in r and not r["_only"].search(s)) or ("_except_pattern" in r and r["_except_pattern"].search(s)):
-                        continue
-                    node[k] = self.value(r, s)
-                    if r.get("replace_elsewhere"):
-                        found.append((r, s))
-                    break
+            if p not in self.by_path:
+                self.by_path[p] = [r for r in self.keys if any(p.lower().endswith("." + key.lower()) for key in r["keys"])]
+            for r in self.by_path[p]:
+                s = str(v)
+                if TOKEN.search(s) or not self.applies(r, s):
+                    continue
+                node[k] = self.value(r, s)
+                if r.get("replace_elsewhere"):
+                    found.append((r, s))
+                break
         for node, k, p, v in list(self.leaves(rec)):
             if v is None or isinstance(v, (bool, float)):
                 continue
-            s = str(v)
-            for rx, val, r in self.packs:
-                g = "secret" if "secret" in rx.groupindex else 0
-                s = self.outside(s, rx, lambda m, r=r, val=val: (token(r["class"], m) if r.get("action") == "tokenize" else "[REDACTED:%s]" % r["id"]) if val(m) else None, g)
-            for r in self.patterns:
-                s = self.outside(s, r["_pattern"], lambda m, r=r: self.value(r, m), 1)
+            s = self.patterns_in(str(v))
             for r, val in found:
-                if len(val) >= 3:
+                if len(val) >= 3 and val.lower() in s.lower():
                     s = self.outside(s, re.compile(r"(?<!\w)" + re.escape(val) + r"(?!\w)", re.I), lambda m, r=r: token(r["class"], m))
             if s != str(v):
                 node[k] = s
         return rec
 
+    @staticmethod
+    def applies(r, s):
+        return s.lower() not in r["except"] and ("_only" not in r or r["_only"].search(s)) and not ("_except_pattern" in r and r["_except_pattern"].search(s))
 
-# --- routes ---
-
-def resolve(rec, path):
-    def walk(node, parts):
-        if not parts:
-            return True, node
-        if isinstance(node, dict):
-            for n in range(len(parts), 0, -1):
-                k = ".".join(parts[:n])
-                if k in node:
-                    ok, v = walk(node[k], parts[n:])
-                    if ok:
-                        return ok, v
-        return False, None
-    ok, v = walk(rec, path.split("."))
-    return ok, None if v in ("", "-") else v
+    def patterns_in(self, text):
+        """Rule packs, then pattern rules. A text gives the same result every time, so keep it."""
+        if text not in self.memo:
+            s = text
+            for rx, val, r in self.packs:
+                g = "secret" if "secret" in rx.groupindex else 0
+                s = self.outside(s, rx, lambda m, r=r, val=val: (token(r["class"], m) if r.get("action") == "tokenize" else "[REDACTED:%s]" % r["id"]) if val(m) else None, g)
+            for r in self.patterns:
+                s = self.outside(s, r["_pattern"], lambda m, r=r: self.value(r, m) if self.applies(r, m) else None, 1)
+            self.memo[text] = s
+        return self.memo[text]
 
 
-def convert(typ, fn, v):
-    if v is None:
-        return None
-    if fn == "epoch_ns":
-        return dt.datetime.utcfromtimestamp(int(v) / 1e9)
-    if fn == "bool_yes":
-        return v == "Yes"
-    if fn == "lower":
-        return v.lower()
-    if fn:
-        raise SystemExit("check.py does not know fn " + fn)
-    if typ == "timestamp":
-        return dt.datetime.fromisoformat(v.replace("Z", "+00:00"))
-    if typ == "date":
-        return dt.date.fromisoformat(v)
-    if typ in ("int", "bigint"):
-        n = int(v)
-        assert abs(n) < 2 ** (31 if typ == "int" else 63)
-        return n
-    if typ == "boolean":
-        assert isinstance(v, bool)
-        return v
-    if typ.startswith("decimal"):
-        p, s = map(int, re.findall(r"\d+", typ))
-        n = decimal.Decimal(v)
-        assert -n.as_tuple().exponent <= s and abs(n) < 10 ** (p - s)
-        return n.quantize(decimal.Decimal(1).scaleb(-s))
-    if typ == "array<string>":
-        assert isinstance(v, list)
-        return v or None
-    return str(v)
+# --- records and tables ---
+
+def simulated(ds, rules, sample):
+    """What the collector would write, as decoded records in the form normalize.py uses."""
+    for src, sc in ds["sources"].items():
+        for i, line in enumerate(sample[sc["file"]].splitlines()):
+            e = run_operators(sc["operators"], line)
+            rec = rules.apply(e.d)
+            rec["attributes"]["log.file.record_offset"] = i
+            rec["resource"]["source"] = src
+            yield dict(rec, time=lake.parse_timestamp(e.time) if e.time else None, observed_time=None, extra={})
 
 
-def run(ds, rows, seed):
-    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as d2:
-        for out in (d, d2):
-            subprocess.check_call([sys.executable, os.path.join(HERE, "generate.py"), "--out", out, "--rows", str(rows), "--seed", str(seed)])
-        raw = {}
-        for f in os.listdir(d):
-            with open(os.path.join(d, f), encoding="utf-8") as a, open(os.path.join(d2, f), encoding="utf-8") as b:
-                raw[f] = a.read()
-                check(raw[f] == b.read(), "not deterministic: " + f)
-    planted = json.loads(raw["planted.json"])
+def landed(folder):
+    for d, _, files in os.walk(folder):
+        for f in sorted(files):
+            with open(os.path.join(d, f), "rb") as fh:
+                data = fh.read()
+            for rl in json.loads(lake._gunzip(data) if data[:2] == b"\x1f\x8b" else data)["resourceLogs"]:
+                res = lake.key_values(rl["resource"]["attributes"])
+                for sl in rl["scopeLogs"]:
+                    for lr in sl["logRecords"]:
+                        yield lake.decode_record(lr, res)
+
+
+def find(rec, path):
+    return lake.Path(path, "check").find(rec)[0]
+
+
+class Finder:
+    """Which values occur in a text, any case. Its set of 5-character pieces rules out most at once."""
+
+    def __init__(self, text):
+        self.low = text.lower()
+        self.pieces = set(map("".join, zip(*(self.low[i:] for i in range(5)))))
+
+    def __call__(self, values):
+        return [v for v in values if (len(v) < 5 or v[:5].lower() in self.pieces) and v.lower() in self.low]
+
+
+def read_sample(folder):
+    out = {}
+    for f in os.listdir(folder):
+        with open(os.path.join(folder, f), encoding="utf-8") as fh:
+            out[f] = fh.read()
+    return out
+
+
+def generate(rows, seed):
+    """The sample, made twice: same arguments, same bytes."""
+    got = []
+    for _ in range(2):
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.check_call([sys.executable, "-B", os.path.join(HERE, "generate.py"), "--out", d, "--rows", str(rows), "--seed", str(seed)])
+            got.append(read_sample(d))
+    check(got[0] == got[1], "not deterministic")
+    return got[0]
+
+
+def verify(ds, dataset, sample, records, label):
+    planted = json.loads(sample["planted.json"])
     per, sens = planted["personas"], planted["sensitive"]
-    check(set(sens) == set(ds["classes"]), "planted classes differ from the dataset's: %s" % sorted(sens))
+    short = {c for cols in per["short_value_columns"].values() for c in cols.values()}
+    check(set(sens) | short == set(ds["classes"]), "planted classes differ from the dataset's: %s" % sorted(sens))
     for v in sens["card"]:
         check(is_card(v), "bad test PAN " + v)
     for v in sens["iban"]:
         check(is_iban(v), "bad IBAN " + v)
     for v in sens["email"]:
         check(v.lower().endswith("@example.com"), "email outside example.com: " + v)
-
-    rules = Rules(copy.deepcopy(ds["field_rules"]), ds["classes"])
-    everything = "\n".join(v for k, v in raw.items() if k != "planted.json")
+    everything = "\n".join(v for k, v in sample.items() if k != "planted.json")
+    present = Finder(everything)
     for cls, vals in sens.items():
+        vals = vals[:200]  # each is found, so each costs a search of its own
+        there = set(present(vals))
         for v in vals:
-            check(v in everything, "planted %s not in the sources: %s" % (cls, v))
-    tables = {t: [] for t in ds["tables"]}
-    unmapped, counts, seen_path, stored = {}, {}, set(), []
-    for src, sc in ds["sources"].items():
-        lines = raw[sc["file"]].splitlines()
-        counts[src] = len(lines)
-        unmapped[src] = 0
-        for line in lines:
-            e = run_operators(sc["operators"], line)
-            rec = rules.apply(e.d)
-            stored.append(json.dumps(rec, ensure_ascii=False))
-            rec["time"] = e.time
-            for kind, want in (("sensitive_paths", None), ("masked_paths", "mask")):
-                for p, x in per[kind].get(src, {}).items():
-                    _, v = resolve(rec, p)
-                    if v is not None and not (want is None and re.fullmatch(r"\d{6}\*+\d{4}", v)):
-                        check(v == "[REDACTED:%s]" % x if want else TOKEN.fullmatch(v) and v.startswith("tok:%s:" % x), "%s %s not rewritten: %r" % (src, p, v))
-            hits = 0
-            for t, tab in ds["tables"].items():
-                for ri, route in enumerate(tab["routes"]):
-                    if route["source"] != src or not all(resolve(rec, p)[1] in (w if isinstance(w, list) else [w]) for p, w in route["when"].items()):
-                        continue
-                    hits += 1
-                    row = dict(route.get("const", {}), _source=src)
-                    types = {c["name"]: c for c in tab["columns"]}
-                    for col, m in route["map"].items():
-                        spec = m if isinstance(m, dict) else {"path": m}
-                        for p in spec["path"] if isinstance(spec["path"], list) else [spec["path"]]:
-                            ok, v = resolve(rec, p)
-                            if ok:
-                                seen_path.add((t, ri, p))
-                            if v is not None:
-                                try:
-                                    row[col] = convert(types[col]["type"], spec.get("fn"), v)
-                                except Exception as x:
-                                    check(False, "%s.%s: cannot convert %r (%s)" % (t, col, v, x))
-                                break
-                    for col, m in route.get("lookup", {}).items():
-                        ok, v = resolve(rec, m["path"])
-                        if ok:
-                            seen_path.add((t, ri, m["path"]))
-                        row[col] = m["values"].get(str(v), m["default"])
-                        check(row[col] != m["default"], "%s.%s: %r falls to the default" % (t, col, v))
-                    tables[t].append(row)
-            check(hits <= 1, "a record matched %d routes" % hits)
-            unmapped[src] += not hits
+            check(v in there, "planted %s not in the sources: %s" % (cls, v))
 
-    # Nothing planted may be left.
+    norm = lake.Normalizer(dataset)
+    tables, counts, unmapped = {t: [] for t in ds["tables"]}, dict.fromkeys(ds["sources"], 0), dict.fromkeys(ds["sources"], 0)
+    stored, seen, uids = [], set(), {}
+    for rec in records:
+        src = rec["resource"]["source"]
+        counts[src] += 1
+        stored.append(lake.record_json(rec))
+        for p, x in per["sensitive_paths"][src].items():
+            v = find(rec, p)
+            m = TOKEN.fullmatch(v) if isinstance(v, str) else None
+            check(v is None or m and m[1] in (x, per["partial_class"].get(x)), "%s %s not rewritten: %r" % (src, p, v))
+        for p, x in per["masked_paths"].get(src, {}).items():
+            v = find(rec, p)
+            check(v in (None, "[REDACTED:%s]" % x), "%s %s not masked: %r" % (src, p, v))
+        rows = list(norm.record(rec))
+        check(len(rows) == 1, "a record matched %d routes" % len(rows))
+        for t, row in rows:
+            uids[row["event_uid"]] = uids.get(row["event_uid"], 0) + 1
+            if t == lake.UNMAPPED_TABLE:
+                unmapped[src] += 1
+                check(row["reason"] == "no_route", "unmapped: " + row["reason"])
+                continue
+            tables[t].append(row)
+            for ri, route in enumerate(ds["tables"][t]["routes"]):
+                if route["source"] != src:
+                    continue
+                for m in [*route["map"].values(), *route.get("lookup", {}).values()]:
+                    for p in m if isinstance(m, list) else [m if isinstance(m, str) else m["path"]]:
+                        if (t, ri, p) not in seen and find(rec, p) is not None:
+                            seen.add((t, ri, p))
+                for col, m in route.get("lookup", {}).items():
+                    check(str(find(rec, m["path"])) in m["values"], "%s.%s: %r falls to the default" % (t, col, find(rec, m["path"])))
+    check(max(uids.values()) == 1, "event_uid is not unique")
+
+    # Nothing planted may be left, in the landing objects or in the tables.
     blob = "\n".join(stored)
-    low = blob.lower()
-    for cls, vals in sens.items():
-        for v in vals:
-            check(v.lower() not in low, "%s in clear after tokenize: %s" % (cls, v))
+    for where, text in (("landing", blob), ("tables", "\n".join(lake.row_json(r) for rows in tables.values() for r in rows))):
+        for m in TOKEN.finditer(text):
+            if (m[1] in NO_INDEX) != (m[2] == ""):
+                check(False, "%s: a token of class %s %s an index" % (where, m[1], "has" if m[2] else "lacks"))
+        clear = TOKEN.sub("~", text)
+        left = Finder(clear)
+        for cls, vals in sens.items():
+            for v in left(vals):
+                check(False, "%s in clear in %s: %s" % (cls, where, v))
+        for v in planted["never_revealable"]:
+            check(v not in clear, "sensitive authentication data left in %s: %s" % (where, v))
     for v in planted["never_revealable"]:
         check(v in everything or "\\" in v or '"' in v, "never_revealable not planted: " + v)
-        check(v not in blob, "sensitive authentication data left: " + v)
         check(token("card", v) not in blob, "sensitive authentication data tokenized: " + v)
+    for t, cols in per["short_value_columns"].items():
+        for c, cls in cols.items():
+            check(dataset.tables[t].columns[c].cls == cls, "%s.%s: class is not %s" % (t, c, cls))
+            check(all(r[c + "_tok"] is None or TOKEN.fullmatch(r[c + "_tok"]) for r in tables[t]), "%s.%s: not a token" % (t, c))
 
     # Dataset shape.
-    for t, tab in ds["tables"].items():
-        names = [c["name"] for c in tab["columns"]]
-        check(len(names) == len(set(names)), t + ": duplicate column")
-        for c in tab["columns"]:
-            check(set(c) <= {"name", "type", "class", "doc"} and c.get("doc"), "%s.%s: bad column keys" % (t, c["name"]))
-            check(re.fullmatch(r"string|int|bigint|double|boolean|timestamp|date|decimal\(\d+,\d+\)|array<string>|map<string,string>", c["type"]), "%s.%s: type" % (t, c["name"]))
-            check("class" not in c or c["class"] in ds["classes"], "%s.%s: class" % (t, c["name"]))
-            check(any(r.get(c["name"]) is not None for r in tables[t]), "%s.%s: always null" % (t, c["name"]))
-        for ri, route in enumerate(tab["routes"]):
-            cols = [*route["map"], *route.get("const", {}), *route.get("lookup", {})]
-            check(len(cols) == len(set(cols)) and set(cols) <= set(names), "%s route %d: unknown or repeated column" % (t, ri))
-            paths = [p for m in route["map"].values() for p in ([m] if isinstance(m, str) else m if isinstance(m, list) else [m["path"]])]
-            for p in paths + [m["path"] for m in route.get("lookup", {}).values()]:
-                check((t, ri, p) in seen_path, "%s route %d: path never seen: %s" % (t, ri, p))
-    for r in ds["field_rules"]:
-        # The PII pack handles IBANs first, except those it misses; every rule must be exercised.
-        check(rules.hits.get(r["id"]), "field rule never fires: " + r["id"])
+    for t, tab in dataset.tables.items():
+        for c in tab.columns.values():
+            check(c.doc, "%s.%s: no doc" % (t, c.name))
+        for name, _, _ in tab.schema:
+            check(name == "ingest_time" or any(r.get(name) is not None for r in tables[t]), "%s.%s: always null" % (t, name))
+        for ri, route in enumerate(ds["tables"][t]["routes"]):
+            for m in [*route["map"].values(), *route.get("lookup", {}).values()]:
+                for p in m if isinstance(m, list) else [m if isinstance(m, str) else m["path"]]:
+                    check((t, ri, p) in seen, "%s route %d: path never seen: %s" % (t, ri, p))
 
     # Personas.
-    def rows_by(table, col, cls, value):
-        want = token_idx(token(cls, value))
-        return [r for r in tables[table] if TOKEN.fullmatch(r.get(col) or "") and token_idx(r[col]) == want]
+    def event(table, event_id):
+        return next(r for r in tables[table] if r["event_id"] == event_id)
+
+    def by_source(rows):
+        out = {}
+        for r in rows:
+            out[r["source"]] = out.get(r["source"], 0) + 1
+        return out
     tot = per["totals"]
-    check(tot["source_records"] == counts, "source record counts")
+    check(tot["source_records"] == counts, "source record counts %s" % counts)
     check(tot["unmapped_events"] == unmapped, "unmapped counts %s" % unmapped)
     check(tot["table_rows"] == {t: len(r) for t, r in tables.items()}, "table row counts")
     one = per["one_card"]
-    got = {t: rows_by(t, "card", "card", one["card"]) for t in ("payment_events", "chargebacks")}
-    check({t: len(r) for t, r in got.items()} == one["expected_rows"], "one_card rows")
-    by = {}
-    for r in got["payment_events"] + got["chargebacks"]:
-        by[r["_source"]] = by.get(r["_source"], 0) + 1
-    check(by == one["expected_rows_by_source"], "one_card rows by source %s" % by)
-    check(len({normalize("card", str(v)) for v in one["spellings_as_logged"]}) == 1, "one_card spellings")
+    mine = [event("chargebacks" if s == "dispute_service" else "payment_events", e) for s, es in one["event_ids"].items() for e in es]
+    idx = {r["card_idx"] for r in mine}
+    check(len(idx) == one["expected_distinct_card_idx"] and None not in idx, "one_card: %d indexes" % len(idx))
+    found = {t: [r for r in tables[t] if r["card_idx"] in idx] for t in one["expected_rows"]}
+    check({t: len(r) for t, r in found.items()} == one["expected_rows"], "one_card rows")
+    check(by_source(found["payment_events"] + found["chargebacks"]) == one["expected_rows_by_source"], "one_card rows by source")
     rc = per["refund_and_chargeback"]
     for t, kinds in rc["expected_event_types"].items():
-        found = sorted((r for r in tables[t] if r["transaction_id"] == rc["transaction_id"]), key=lambda r: r["event_time"])
-        check([r["event_type"] for r in found] == kinds and len(found) == rc["expected_rows"][t], "refund_and_chargeback " + t)
+        got = sorted((r for r in tables[t] if r["transaction_id"] == rc["transaction_id"]), key=lambda r: r["event_time"])
+        check([r["event_type"] for r in got] == kinds and len(got) == rc["expected_rows"][t], "refund_and_chargeback " + t)
     cu = per["cross_source_customer"]
-    by = {}
-    for t, col in (("payment_events", "customer_email"), ("payouts", "beneficiary_email")):
-        found = rows_by(t, col, "email", cu["email"])
-        check(len(found) == cu["expected_rows"][t], "cross_source_customer " + t)
-        for r in found:
-            by[r["_source"]] = by.get(r["_source"], 0) + 1
-    check(by == cu["expected_rows_by_source"], "cross_source_customer by source %s" % by)
+    ix = event("payment_events", cu["event_id"])["customer_email_idx"]
+    found = {t: [r for r in tables[t] if r[c + "_idx"] == ix] for t, c in (("payment_events", "customer_email"), ("payouts", "beneficiary_email"))}
+    check(ix and {t: len(r) for t, r in found.items()} == cu["expected_rows"], "cross_source_customer rows")
+    check(by_source(found["payment_events"] + found["payouts"]) == cu["expected_rows_by_source"], "cross_source_customer by source")
     nm = per["near_misses"]
-    row = next(r for r in tables["payment_events"] if r["event_id"] == nm["event_id"])
-    check(all(v is None or str(row[c]) == v for c, v in nm["clear_columns"].items()) and row["message"] == nm["clear_message"], "near misses changed")
+    row = event("payment_events", nm["event_id"])
+    check(all(v is None or str(row[c]) == v for c, v in nm["clear_columns"].items()), "near misses changed in a column")
+    check(row["message"] == nm["clear_message"], "near misses changed: %s" % row["message"])
     check(luhn(nm["clear_columns"]["order_id"]) and not is_card(nm["clear_columns"]["order_id"]), "near-miss order id")
     tp = per["truncated_pan"]
-    check(next(r for r in tables["payment_events"] if r["event_id"] == tp["event_id"])["card"] == tp["card_tok"], "truncated PAN")
-    print("rows=%d seed=%d: %s source records, tables %s, unmapped %s, %d sensitive values, %d mask-only values" % (
-        rows, seed, sum(counts.values()), {t: len(r) for t, r in tables.items()}, sum(unmapped.values()), sum(map(len, sens.values())), len(planted["never_revealable"])))
+    row = event("payment_events", tp["event_id"])
+    check(row["card_tok"].startswith("tok:%s:" % tp["card_tok_class"]) and row["card_idx"] is None, "truncated PAN")
+    pt = per["partial_in_text"]
+    row = event(pt["table"], pt["event_id"])
+    got = TOKEN.sub(lambda m: "<%s>" % m[1], row[pt["column"]])
+    check(got == pt["message_with_each_token_as_its_class"], "partial values in text: %s" % got)
+    for c, cls in pt["column_token_classes"].items():
+        check(row[c].startswith("tok:%s:" % cls), "%s is not of class %s" % (c, cls))
+    check(all(row[c] is None for c in pt["null_columns"]), "a shortened contact value has an index")
+    # A host has one index in every source record that names it, short or full.
+    hosts = {r["host_name_idx"] for r in tables["payment_events"] if r["source"] == "legacy_processor"}
+    check(1 <= len(hosts) <= 4, "legacy hosts: %d indexes" % len(hosts))
+    print("%s: %s source records, tables %s, unmapped %s, %d sensitive values, %d mask-only values" % (
+        label, sum(counts.values()), {t: len(r) for t, r in tables.items()}, sum(unmapped.values()), sum(map(len, sens.values())), len(planted["never_revealable"])))
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rows", type=int, default=3000)
+    ap.add_argument("--seed", type=int, action="append", help="seeds for --rows records (default: 42)")
+    ap.add_argument("--sample")
+    ap.add_argument("--landing")
     a = ap.parse_args()
-    with open(os.path.join(ROOT, "datasets", "payments.yaml"), encoding="utf-8") as f:
+    if bool(a.sample) != bool(a.landing):
+        ap.error("--sample and --landing go together")
+    path = os.path.join(ROOT, "datasets", "payments.yaml")
+    dataset = lake.load_dataset(path)
+    with open(path, encoding="utf-8") as f:
         ds = yaml.safe_load(f)
-    for t, tab in ds["tables"].items():
-        cls = [c for c in tab["columns"] if "class" in c]
-        print("%-15s %3d columns, %2d tokenized, %d routes" % (t, len(tab["columns"]), len(cls), len(tab["routes"])))
-    for rows, seed in ((1, 1), (500, 7), (a.rows, 42)):
-        run(ds, rows, seed)
+    NO_INDEX.update(ds["no_index_classes"])
+    for t, tab in dataset.tables.items():
+        cls = [c for c in tab.columns.values() if c.cls]
+        print("%-15s %3d columns, %2d tokenized (%d without index), %d routes" % (t, len(tab.columns), len(cls), sum(not c.indexed for c in cls), len(tab.routes)))
+    if a.landing:
+        verify(ds, dataset, read_sample(a.sample), landed(a.landing), "landing")
+    else:
+        for rows, seed in ((1, 1), (500, 7), *((a.rows, s) for s in a.seed or [42])):
+            sample, rules = generate(rows, seed), Rules(copy.deepcopy(ds["field_rules"]), ds["classes"])
+            verify(ds, dataset, sample, simulated(ds, rules, sample), "rows=%d seed=%d" % (rows, seed))
+            for r in ds["field_rules"]:
+                check(rules.hits.get(r["id"]), "field rule never fires: " + r["id"])
     for f in list(dict.fromkeys(FAILS))[:60]:
         print("FAIL " + f)
     print("FAILED: %d" % len(FAILS) if FAILS else "OK")

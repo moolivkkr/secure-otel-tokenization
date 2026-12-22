@@ -1,13 +1,16 @@
 # Payment application logs. Format: ../CONTRACTS.md sections 1 and 3.
 #
-# Stays clear in this version, by decision: BIN, last4, countries, region/city, postcode region, IP.
-# PCI REVIEW marks the columns whose combination needs a review before production: a keyed index of a
-# PAN stored beside its BIN and last4 narrows the PAN to the middle digits (PCI DSS v4.0.1 req. 3.5.1).
+# Contract version 2 (section 6): nothing that identifies a person, a card or a machine is stored in
+# clear, whole or in part. Partial values get a token without an index (no_index_classes).
+# Stays clear, by decision: countries, languages, merchant and acquirer data, card brand, funding and
+# scheme, device type, and the ids of transactions and business objects (payment, order, dispute,
+# payout, subscription, trace), which are the join keys.
 dataset: payments
 tenant: payments
 namespace: payments
 bucket: payments-lake
-classes: [card, iban, card_expiry, email, phone, person_name, customer_id, address]
+classes: [card, card_part, card_expiry, iban, iban_part, email, phone, person_name, contact_part, customer_id, address, address_part, ip, hostname, device_id, device_part]
+no_index_classes: [card_part, card_expiry, iban_part, contact_part, address_part, device_part]
 
 sources:
   # Card gateway: one nested JSON object per line. The PAN is a string (plain, spaced, dashed) or an
@@ -51,6 +54,12 @@ sources:
       - {type: time_parser, parse_from: body.ts, layout_type: gotime, layout: '2006-01-02T15:04:05.000Z07:00', on_error: send_quiet}
       - {type: severity_parser, parse_from: body.level, mapping: {warn: WARNING, fatal: CRIT}, on_error: send_quiet}
       - {type: move, from: body.level, to: 'attributes["log.level"]', on_error: send_quiet}
+      # SITE: the switch logs its short name. Complete it, so that its index is that of the full name.
+      - type: add
+        if: 'type(body) == "map" and "host" in body and not (body.host contains ".")'
+        field: body.host
+        value: 'EXPR(body.host + ".pay.example.com")'
+        on_error: send_quiet
       - {type: move, from: body.host, to: 'resource["host.name"]', on_error: send_quiet}
       - type: key_value_parser
         if: 'type(body) == "map" and body.text startsWith "evt="'
@@ -124,6 +133,10 @@ sources:
       - {type: add, field: 'resource["service.name"]', value: payout-service}
 
 field_rules:
+  # A pattern may start with alternatives that have no capture group. They consume a near miss
+  # (a version number, a date), so that the last alternative cannot match inside it: RE2 has no
+  # look-behind.
+  #
   # --- Sensitive authentication data: masked, never stored after authorization (PCI DSS 3.3.1) ---
   - {id: cvv, keys: [cvv, cvv2, cvc, cvc2, csc, security_code], action: mask}
   - {id: pin-block, keys: [pin_block, pinblk, de52], action: mask}
@@ -140,17 +153,110 @@ field_rules:
   - {id: track1-pan-in-text, pattern: '%B([0-9]{12,19})\^', class: card}
 
   # --- Card ---
-  # No `only`: an unexpected PAN spelling is tokenized, not left clear. Truncated PANs stay as they are.
-  - id: pan
+  # A PAN the source already shortened (filler characters, or fewer than 12 digits) gets no index: it
+  # would be an index of the first six and last four digits.
+  - id: pan-truncated
     keys: [card.number, pan, cardNumber]
-    class: card
-    except_pattern: '[*xX]{4,}'
-    replace_elsewhere: true
-  # No replace_elsewhere: four digits also occur in amounts, years and codes.
+    class: card_part
+    only: '[*xX•#._]{2,}|^(?:[^0-9]*[0-9]){0,11}[^0-9]*$'
+  # No `only`: an unexpected PAN spelling is tokenized, not left clear.
+  - {id: pan, keys: [card.number, pan, cardNumber], class: card, replace_elsewhere: true}
+  # No replace_elsewhere for two- to eight-digit values: they also occur in amounts, years and codes.
+  # The product is here because brand, issuer country and product together often name one BIN.
+  - {id: card-part, keys: [card.bin, body.bin, cardBin, card.last4, body.last4, cardLast4, card.product, card.vault_ref], class: card_part}
+  - {id: card-issuer, keys: [card.issuer, body.iss, cardIssuer], class: card_part, replace_elsewhere: true}
   - {id: card-expiry, keys: [card.expiry, exp, cardExpiry], class: card_expiry}
   - id: card-expiry-in-text
-    pattern: '(?i)\bexp(?:iry|iration)?["'']?\s*[:= ]\s*["'']?((?:0[1-9]|1[0-2])[/-](?:20)?[0-9]{2}|[2-4][0-9](?:0[1-9]|1[0-2]))\b'
+    pattern: '(?i)\b(?:exp(?:iry|iration|ires)?(?:[ _]date)?|(?:valid|good)[ _](?:thru|until))["'']?\s*[:= ]\s*["'']?((?:0[1-9]|1[0-2])[/-](?:20)?[0-9]{2}|[2-4][0-9](?:0[1-9]|1[0-2]))\b'
     class: card_expiry
+
+  # --- Phone numbers, emails and names that the source shortened ---
+  - id: contact-masked
+    keys: [customer.name, card.holder, shipping.name, chname, cardholderName, beneficiary_name, email, customerEmail, beneficiary_email, phone, customerPhone, beneficiary_phone]
+    class: contact_part
+    only: '[*•]|[xX]{3}|^(?:[^0-9A-Za-z]*[0-9]){1,6}[^0-9A-Za-z]*$'
+  # Limit: the PII pack runs first and sees a complete address in "d***a@example.com". It tokenizes
+  # "a@example.com" as an email, with an index, and "d***" stays clear.
+  - {id: email-masked-in-text, pattern: '([A-Za-z0-9._%+*•-]+@[A-Za-z0-9*•.-]*[A-Za-z0-9*•])', only: '[*•]', class: contact_part}
+  - {id: phone-masked-in-text, pattern: '((?:\+?[0-9]{1,3}[ .-])?\(?[*xX•]{3}\)?[ .-][*xX•]{3}[ .-][0-9]{4})\b', class: contact_part}
+  - {id: phone-ending-in-text, pattern: '(?i)\b(?:phone|mobile|sms|otp|tel)\b[^0-9\n~]{0,24}\bending(?: in| with)?\s+([0-9]{2,4})\b', class: contact_part}
+
+  # --- Bank accounts ---
+  - {id: iban-truncated, keys: [beneficiary_iban, debtor_iban], only: '[*xX•]{3}|^.{0,11}$', class: iban_part}
+  - {id: iban-fields, keys: [beneficiary_iban, debtor_iban], class: iban, replace_elsewhere: true}
+  # The bank is part of the IBAN, as the issuer is of the card number.
+  - {id: bank, keys: [beneficiary_bic, beneficiary_bank_name, debtor_bic], class: iban_part, replace_elsewhere: true}
+  # Exact length per country. The PII pack matches greedily, so an IBAN followed by a short
+  # upper-case word ("... 0475 34 VIA") fails its checksum there and would stay clear.
+  - id: iban-in-text
+    pattern: '\b((?:BE[0-9]{2}(?: ?[0-9]{4}){3})|(?:AT[0-9]{2}(?: ?[0-9]{4}){4})|(?:ES[0-9]{2}(?: ?[0-9]{4}){5})|(?:NL[0-9]{2} ?[A-Z]{4}(?: ?[0-9]{4}){2} ?[0-9]{2})|(?:DE[0-9]{2}(?: ?[0-9]{4}){4} ?[0-9]{2})|(?:(?:GB|IE)[0-9]{2} ?[A-Z]{4}(?: ?[0-9]{4}){3} ?[0-9]{2})|(?:(?:FR|IT)[0-9]{2}(?: ?[A-Z0-9]{4}){5} ?[A-Z0-9]{3})|(?:CH[0-9]{2}(?: ?[A-Z0-9]{4}){4} ?[A-Z0-9]))\b'
+    class: iban
+  # DE89 **** **** 3000, account ****3000, IBAN ending in 3000
+  - {id: iban-masked-in-text, pattern: '\b([A-Z]{2}[0-9*•]{2}[ -]?(?:[0-9A-Z]{4}[ -]?)?(?:[*xX•]{2,}[ -]?)+[0-9A-Z]{2,4})\b', class: iban_part}
+  - {id: account-masked-in-text, pattern: '(?i)\b(?:iban|account|acct)["'']?[ :=]{1,3}["'']?((?:[*x•]{2,}[ -]?)+[0-9]{3,4})\b', class: iban_part}
+  - {id: account-ending-in-text, pattern: '(?i)\b(?:iban|account|acct)\s+(?:ending|ends)\s+(?:in\s+|with\s+)?([0-9]{3,4})\b', class: iban_part}
+
+  # --- Parts of a card number in text ---
+  # 401288******1881, **** **** **** 1881, xxxx1881
+  - {id: card-masked-in-text, pattern: '(?:^|[^0-9A-Za-z*•])((?:[0-9][0-9 -]{0,10})?(?:[*xX•][ -]?){2,}[0-9]{4})\b', class: card_part}
+  - {id: card-dots-in-text, pattern: '\b([0-9]{6}(?:\.{2,}|…)[0-9]{4})\b', class: card_part}
+  - {id: card-brand-last4-in-text, pattern: '(?i)\b(?:card|visa|mastercard|amex|discover|jcb|diners)\s*[#*•-]\s*([0-9]{4})\b', class: card_part}
+  - id: last4-in-text
+    pattern: '(?i)\b(?:period|week|month|quarter|year)\s+(?:ending|ends)\s+(?:in\s+)?[0-9]{4}|\b(?:ending|ends)\s+(?:in\s+)?[0-9]{4}-[0-9]{2}|\b(?:ending|ends|(?:card_?)?last[ _-]?(?:4|four)(?:[ _-]digits)?)["'']?(?:\s+(?:in|with|is|are))?\s*[:=]?\s*["'']?([0-9]{4})\b'
+    class: card_part
+  # One BIN or a list of them, also in rule names (BIN_WATCHLIST:411111) and "first6/last4 401288/1881".
+  - id: bin-in-text
+    pattern: '(?i)\b(?:(?:card_?|issuer_?)?bin|iin|first[ _-]?(?:6|six)(?:[ _-]digits)?(?:/last[ _-]?(?:4|four))?)(?:[ _-](?:list|range|watchlist|blocklist))?["'']?(?:\s+(?:is|in))?\s*[:=#]?\s*["'']?([0-9]{6,8}(?:/[0-9]{4})?(?:\s?[,;-]\s?[0-9]{6,8})*)\b'
+    class: card_part
+
+  # --- Machines ---
+  # The user agent names the device model and is part of every device fingerprint. Before the IP
+  # rules: "Chrome/143.0.0.0" has the shape of an address.
+  - {id: user-agent, keys: [client.user_agent], class: device_part}
+  - {id: user-agent-in-text, pattern: '\b([A-Za-z]+/[0-9][0-9.]* \([^()]*(?:Android|iPhone|iPad|iOS|Windows|Macintosh|Linux)[^()]*\)(?:(?: Mobile)? [A-Za-z]+/[0-9A-Za-z.]+| \([^()]*\))*)', class: device_part}
+  - {id: device-id, keys: [client.device_id, client.session_id, terminal.id, body.tid], class: device_id, replace_elsewhere: true}
+  - {id: device-id-in-text, pattern: '(?i)\b(?:device[ _]?(?:id|fingerprint)?|fingerprint)["'']?\s*[:= ]\s*["'']?([0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b', class: device_id}
+  - {id: session-in-text, pattern: '\b(sess_[A-Za-z0-9]{20})\b', class: device_id}
+  - {id: client-ip, keys: [client.ip], class: ip, except: ['127.0.0.1', '0.0.0.0', '::1', '::'], replace_elsewhere: true}
+  # IPv6 first, or the IPv4 rule would take the end of ::ffff:192.0.2.1. A digit is required, so that
+  # `A::B` in code is no address. The first alternative is a colon-separated hash or certificate fingerprint.
+  - id: ipv6-in-text
+    pattern: '(?i)[^0-9a-z:._]?(?:[0-9a-f]{2}:){8,}[0-9a-f]{2}\b|(?:^|[^0-9a-z:._])((?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?::(?:[0-9a-f]{1,4}:){0,5}(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-f]{1,4}))\b'
+    only: '[0-9]'
+    except: ['::1']
+    class: ip
+  # Consumed first: 5 and more parts; versions after a keyword, `v` or a known product; amounts such as
+  # 1.234.123.100,00 EUR. A four-part version without any of these is tokenized: it is an address by shape.
+  - id: ipv4-in-text
+    pattern: '[^0-9A-Za-z.]?[0-9]+(?:\.[0-9]+){4,}|(?i:\b(?:version|ver|build|release|firmware|sdk|kernel)["'']?[ :=/]+["'']?v?|\bv|\b(?:Chrome|CriOS|Edg|EdgA|OPR|Firefox|Version|Safari)/)[0-9]+(?:\.[0-9]+)+|[^0-9A-Za-z.]?[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]{2} [A-Z]{3}\b|(?:^|[^0-9A-Za-z.])((?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]{1,2})\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]{1,2}))\b'
+    except: ['127.0.0.1', '0.0.0.0']
+    class: ip
+  # 2001:db8:51::/48, 203.0.113.x, 10.20.*.*: part of an address, so no index.
+  - {id: ip-part-in-text, pattern: '(?i)(?:^|[^0-9a-z:._])((?:[0-9a-f]{1,4}:){2,7}:/[0-9]{1,3}\b|(?:[0-9]{1,3}\.){3}[x*]{1,3}|(?:[0-9]{1,3}\.){2}[x*]{1,3}\.[x*]{1,3})', class: device_part}
+  - {id: host-name, keys: [host.name, service.host, body.host], class: hostname, except: [localhost], replace_elsewhere: true}
+  - {id: host-in-text, pattern: '(?i)\bhost(?:name)?["'']?\s*[:=]\s*["'']?([a-z0-9][a-z0-9._-]*[a-z0-9])', except: [localhost], class: hostname}
+  # SITE: the domains and the host name scheme of this estate. A short name in text cannot be
+  # completed, so its index differs from the full name's.
+  - {id: host-name-in-text, pattern: '(?i)(?:^|[^0-9a-z_@.-])((?:[a-z0-9-]+\.)+example\.com|(?:gw|sw|disputes|payout|acq-link)-[0-9]{1,3}(?:\.[a-z0-9-]+)*)\b', class: hostname}
+
+  # --- Addresses ---
+  - {id: street-address, keys: [billing.line1, shipping.line1, addr1, beneficiary_address], class: address, replace_elsewhere: true}
+  # Backstop for text whose address is in no field. English street names only.
+  - id: street-in-text
+    pattern: '\b([0-9]{1,5}[A-Za-z]? (?:[A-Z][A-Za-z''-]+ ){1,3}(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Way|Close|Court|Ct|Terrace|Row|Boulevard|Blvd|Place|Square))\b'
+    class: address
+  # No replace_elsewhere: a city is also a merchant's city, and a ZIP can be an amount. A city alone in
+  # free text is therefore not found; with a state and ZIP, or after "city=", it is.
+  - id: address-part
+    keys: [billing.line2, billing.city, billing.region, billing.postal_code, billing.postcode_region, shipping.line2, shipping.city, shipping.region, shipping.postal_code, shipping.postcode_region, addr2, body.city, body.state, body.zip, body.zipreg]
+    class: address_part
+  - {id: unit-in-text, pattern: '\b((?:Unit|Apt|Apartment|Suite|Ste|Flat)\.? #?[0-9]{1,5}[A-Za-z]?)\b', class: address_part}
+  - {id: city-zip-in-text, pattern: '\b([A-Z][A-Za-z.''-]+(?: [A-Z][A-Za-z.''-]+){0,2}, [A-Z]{2},? [0-9]{5}(?:-[0-9]{4})?)\b', class: address_part}
+  # United Kingdom, Ireland
+  - {id: postcode-in-text, pattern: '\b([A-Z]{1,2}[0-9][A-Z0-9]? [0-9][ABD-HJLNP-UW-Z]{2}|[AC-FHKNPRTV-Y][0-9][0-9W] [AC-FHKNPRTV-Y][0-9AC-FHKNPRTV-Y]{3})\b', class: address_part}
+  - {id: zip-key-in-text, pattern: '(?i)\b(?:(?:billing|shipping)_)?(?:zip(?:_?code)?|post_?code(?:_region)?|postal[ _]?code)["'']?\s*[:= ]\s*["'']?([0-9]{3}(?:[0-9]{2}(?:-[0-9]{4})?)?|[a-z]{1,2}[0-9][0-9a-z]?(?: [0-9][a-z]{2})?)\b', class: address_part}
+  - {id: city-key-in-text, pattern: '(?i:merchant[ _]city)|\b(?i:(?:(?:billing|shipping)[ _])?city)["'']?\s*[:=]\s*["'']?([A-Za-z][A-Za-z.''-]*(?: [A-Z][A-Za-z.''-]*){0,2})', class: address_part}
+  - {id: state-key-in-text, pattern: '\b(?i:(?:billing|shipping)[ _](?:region|state)|state)["'']?\s*[:=]\s*["'']?([A-Z]{2,3})\b', class: address_part}
 
   # --- People ---
   - id: person-name
@@ -158,28 +264,19 @@ field_rules:
     class: person_name
     replace_elsewhere: true
   - {id: person-name-in-text, pattern: '(?i)\b(?:holder|chname|cardholder_?name)["'']?\s*[:=]\s*"([^"]{2,80})"', class: person_name}
+  # A surname or first name alone is a partial value. After the street rule: Dr is also Drive.
+  - id: name-part-in-text
+    pattern: '\b(?:Mr|Mrs|Ms|Miss|Dr|Dear)\.? ([A-Z][^\s,.;:!?"~]+(?: [A-Z][^\s,.;:!?"~]+)?)'
+    except: [Customer, Cardholder, Merchant, Team, Sir, Madam]
+    class: contact_part
   - {id: email-fields, keys: [email, customerEmail, beneficiary_email], class: email, replace_elsewhere: true}
   - {id: phone-fields, keys: [phone, customerPhone, beneficiary_phone], class: phone, replace_elsewhere: true}
   # National spelling; the PII pack only knows E.164.
   - {id: phone-us-in-text, pattern: '(?:^|[^0-9A-Za-z.-])(\(?[2-9][0-9]{2}\)?[ .-][2-9][0-9]{2}[.-][0-9]{4})\b', class: phone}
   - {id: customer-id, keys: [customer.id, custid, customerId], class: customer_id, replace_elsewhere: true}
   - {id: customer-id-in-text, pattern: '\b(cus_[A-Za-z0-9]{14})\b', class: customer_id}
-
-  # --- Addresses: street and full postcode. City, region, postcode region and country stay clear ---
-  - {id: street-address, keys: [billing.line1, shipping.line1, addr1, beneficiary_address], class: address, replace_elsewhere: true}
-  # Backstop for text whose address is in no field. English street names only.
-  - id: street-in-text
-    pattern: '\b([0-9]{1,5}[A-Za-z]? (?:[A-Z][A-Za-z''-]+ ){1,3}(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Way|Close|Court|Ct|Terrace|Row|Boulevard|Blvd|Place|Square))\b'
-    class: address
-  - {id: address-detail, keys: [billing.line2, shipping.line2, addr2, billing.postal_code, shipping.postal_code, zip], class: address}
-
-  # --- Bank accounts ---
-  - {id: iban-fields, keys: [beneficiary_iban, debtor_iban], class: iban, replace_elsewhere: true}
-  # Exact length per country. The PII pack matches greedily, so an IBAN followed by a short
-  # upper-case word ("... 0475 34 VIA") fails its checksum there and would stay clear.
-  - id: iban-in-text
-    pattern: '\b((?:BE[0-9]{2}(?: ?[0-9]{4}){3})|(?:AT[0-9]{2}(?: ?[0-9]{4}){4})|(?:ES[0-9]{2}(?: ?[0-9]{4}){5})|(?:NL[0-9]{2} ?[A-Z]{4}(?: ?[0-9]{4}){2} ?[0-9]{2})|(?:DE[0-9]{2}(?: ?[0-9]{4}){4} ?[0-9]{2})|(?:(?:GB|IE)[0-9]{2} ?[A-Z]{4}(?: ?[0-9]{4}){3} ?[0-9]{2})|(?:(?:FR|IT)[0-9]{2}(?: ?[A-Z0-9]{4}){5} ?[A-Z0-9]{3})|(?:CH[0-9]{2}(?: ?[A-Z0-9]{4}){4} ?[A-Z0-9]))\b'
-    class: iban
+  # To the second, so it is nearly as unique as the customer id and the same in every record.
+  - {id: customer-since, keys: [customer.created_at], class: customer_id}
 
 tables:
   payment_events:
@@ -200,7 +297,7 @@ tables:
       - {name: rrn, type: string, doc: Retrieval reference number (DE 37)}
       - {name: stan, type: string, doc: System trace audit number (DE 11)}
       - {name: auth_code, type: string, doc: Authorization code from the issuer (DE 38)}
-      - {name: arn, type: string, doc: 'Acquirer reference number, 23 digits, on cleared captures and refunds'}
+      - {name: arn, type: string, doc: 'Acquirer reference number, 23 digits, on cleared captures and refunds. Its digits 2 to 7 are the BIN of the acquirer, not of the card'}
       - {name: network_transaction_id, type: string, doc: 'Scheme transaction id. A 15-digit Visa id starts with 3 or 4, so about one in ten can pass the card check and be tokenized'}
       # ISO 8583 message
       - {name: mti, type: string, doc: Message type indicator}
@@ -237,24 +334,24 @@ tables:
       - {name: merchant_mcc, type: string, doc: Merchant category code}
       - {name: merchant_city, type: string, doc: Merchant city}
       - {name: merchant_country, type: string, doc: Merchant country (ISO 3166 alpha-2)}
-      - {name: terminal_id, type: string, doc: Card acceptor terminal id (DE 41)}
+      - {name: terminal_id, type: string, class: device_id, doc: Card acceptor terminal id (DE 41)}
       - {name: terminal_type, type: string, doc: 'pos, mpos, unattended, ecommerce or atm'}
       - {name: acquirer_id, type: string, doc: Acquiring institution id (DE 32)}
       - {name: acquirer_name, type: string, doc: Acquirer name}
       - {name: acquirer_country, type: string, doc: Acquirer country}
       # Card
-      - {name: card, type: string, class: card, doc: 'Card number. PCI REVIEW: its index sits beside card_bin and card_last4. A PAN already truncated by the source stays clear in card_tok'}
-      - {name: card_bin, type: string, doc: 'First six digits, clear. PCI REVIEW: beside card_idx'}
-      - {name: card_last4, type: string, doc: 'Last four digits, clear. PCI REVIEW: beside card_idx'}
-      - {name: card_expiry, type: string, class: card_expiry, doc: 'Expiry as the source wrote it (MM/YY or YYMM), so indexes match only within one source. PCI REVIEW: about 120 possible values, so index frequencies reveal it'}
+      - {name: card, type: string, class: card, doc: 'Card number. A PAN already truncated by the source is a card_part token here, with a null index'}
+      - {name: card_bin, type: string, class: card_part, doc: First six digits}
+      - {name: card_last4, type: string, class: card_part, doc: Last four digits}
+      - {name: card_expiry, type: string, class: card_expiry, doc: Expiry as the source wrote it (MM/YY or YYMM)}
       - {name: card_brand, type: string, doc: Card scheme}
       - {name: card_funding, type: string, doc: 'credit, debit or prepaid'}
-      - {name: card_product, type: string, doc: Issuer product name}
-      - {name: card_issuer, type: string, doc: Issuing bank}
+      - {name: card_product, type: string, class: card_part, doc: Issuer product name}
+      - {name: card_issuer, type: string, class: card_part, doc: Issuing bank}
       - {name: card_issuer_country, type: string, doc: Issuer country}
       - {name: is_network_token, type: boolean, doc: True when a network token was used instead of the PAN}
       - {name: wallet_type, type: string, doc: 'apple_pay, google_pay or samsung_pay'}
-      - {name: card_vault_ref, type: string, doc: Gateway vault reference; not a card number}
+      - {name: card_vault_ref, type: string, class: card_part, doc: 'Gateway vault reference; not a card number, but it stands for one'}
       - {name: is_card_present, type: boolean, doc: Card or device was at the terminal}
       - {name: payment_method, type: string, doc: 'card or wallet'}
       # Customer
@@ -263,31 +360,31 @@ tables:
       - {name: customer_name, type: string, class: person_name, doc: Account holder name}
       - {name: customer_email, type: string, class: email, doc: Customer email; one index across sources}
       - {name: customer_phone, type: string, class: phone, doc: 'Customer phone. The index covers digits only, so +1 202 555 0143 and 202-555-0143 differ'}
-      - {name: customer_since, type: timestamp, doc: When the customer account was created}
+      - {name: customer_since, type: string, class: customer_id, doc: When the customer account was created (ISO 8601 text)}
       - {name: billing_address_line1, type: string, class: address, doc: Billing street}
-      - {name: billing_address_line2, type: string, class: address, doc: Billing apartment or unit}
-      - {name: billing_city, type: string, doc: Billing city}
-      - {name: billing_region, type: string, doc: Billing state or region}
-      - {name: billing_postal_code, type: string, class: address, doc: Full billing postcode}
-      - {name: billing_postcode_region, type: string, doc: 'Clear part of the postcode: ZIP3 or outward code'}
+      - {name: billing_address_line2, type: string, class: address_part, doc: Billing apartment or unit}
+      - {name: billing_city, type: string, class: address_part, doc: Billing city}
+      - {name: billing_region, type: string, class: address_part, doc: Billing state or region}
+      - {name: billing_postal_code, type: string, class: address_part, doc: Full billing postcode}
+      - {name: billing_postcode_region, type: string, class: address_part, doc: ZIP3 or outward code}
       - {name: billing_country, type: string, doc: Billing country}
       - {name: shipping_name, type: string, class: person_name, doc: Recipient}
       - {name: shipping_address_line1, type: string, class: address, doc: Shipping street}
-      - {name: shipping_address_line2, type: string, class: address, doc: Shipping apartment or unit}
-      - {name: shipping_city, type: string, doc: Shipping city}
-      - {name: shipping_region, type: string, doc: Shipping state or region}
-      - {name: shipping_postal_code, type: string, class: address, doc: Full shipping postcode}
-      - {name: shipping_postcode_region, type: string, doc: 'Clear part of the postcode: ZIP3 or outward code'}
+      - {name: shipping_address_line2, type: string, class: address_part, doc: Shipping apartment or unit}
+      - {name: shipping_city, type: string, class: address_part, doc: Shipping city}
+      - {name: shipping_region, type: string, class: address_part, doc: Shipping state or region}
+      - {name: shipping_postal_code, type: string, class: address_part, doc: Full shipping postcode}
+      - {name: shipping_postcode_region, type: string, class: address_part, doc: ZIP3 or outward code}
       - {name: shipping_country, type: string, doc: Shipping country}
       - {name: shipping_method, type: string, doc: 'standard, express or pickup'}
       # Channel and device
       - {name: channel, type: string, doc: 'web, mobile_app, pos, moto or recurring'}
-      - {name: client_ip, type: string, doc: 'Client address, clear in this version'}
+      - {name: client_ip, type: string, class: ip, doc: Client address}
       - {name: client_ip_country, type: string, doc: Country of the client address}
-      - {name: user_agent, type: string, doc: Browser or app user agent}
-      - {name: device_id, type: string, doc: Device fingerprint}
+      - {name: user_agent, type: string, class: device_part, doc: Browser or app user agent; names the device model}
+      - {name: device_id, type: string, class: device_id, doc: Device fingerprint}
       - {name: device_type, type: string, doc: 'desktop, mobile, tablet or terminal'}
-      - {name: session_id, type: string, doc: Checkout session}
+      - {name: session_id, type: string, class: device_id, doc: Checkout session}
       - {name: accept_language, type: string, doc: Browser language}
       # Authentication and verification results
       - {name: three_ds_version, type: string, doc: EMV 3-D Secure version}
@@ -303,7 +400,7 @@ tables:
       # Risk
       - {name: risk_score, type: int, doc: 0 to 100}
       - {name: risk_decision, type: string, doc: 'accept, review or reject'}
-      - {name: risk_rules_hit, type: 'array<string>', doc: Risk rules that fired}
+      - {name: risk_rules_hit, type: 'array<string>', doc: Risk rules that fired; an entry may hold tokens}
       - {name: risk_model_version, type: string, doc: Scoring model}
       - {name: velocity_24h, type: int, doc: Attempts on this card in 24 hours}
       # Recurring, instalments, merchant initiated
@@ -327,7 +424,7 @@ tables:
       - {name: service_name, type: string, doc: Producing service}
       - {name: service_version, type: string, doc: Producing service version}
       - {name: environment, type: string, doc: Deployment environment}
-      - {name: host_name, type: string, doc: Producing host}
+      - {name: host_name, type: string, class: hostname, doc: Producing host}
       - {name: region, type: string, doc: Cloud or data centre region}
       - {name: trace_id, type: string, doc: W3C trace id}
       - {name: span_id, type: string, doc: W3C span id}
@@ -614,21 +711,21 @@ tables:
       - {name: merchant_mcc, type: string, doc: Merchant category code}
       - {name: merchant_country, type: string, doc: Merchant country}
       - {name: acquirer_id, type: string, doc: Acquiring institution id}
-      - {name: card, type: string, class: card, doc: 'Disputed card. PCI REVIEW: its index sits beside card_bin and card_last4'}
-      - {name: card_bin, type: string, doc: 'First six digits, clear. PCI REVIEW: beside card_idx'}
-      - {name: card_last4, type: string, doc: 'Last four digits, clear. PCI REVIEW: beside card_idx'}
-      - {name: card_expiry, type: string, class: card_expiry, doc: Expiry as MM/YY}
-      - {name: card_issuer, type: string, doc: Issuing bank}
+      - {name: card, type: string, class: card, doc: 'Card number. A PAN already truncated by the source is a card_part token here, with a null index'}
+      - {name: card_bin, type: string, class: card_part, doc: First six digits}
+      - {name: card_last4, type: string, class: card_part, doc: Last four digits}
+      - {name: card_expiry, type: string, class: card_expiry, doc: Expiry as the source wrote it (MM/YY or YYMM)}
+      - {name: card_issuer, type: string, class: card_part, doc: Issuing bank}
       - {name: card_issuer_country, type: string, doc: Issuer country}
       - {name: cardholder_name, type: string, class: person_name, doc: Name on the card}
       - {name: customer_id, type: string, class: customer_id, doc: Merchant customer id}
       - {name: customer_email, type: string, class: email, doc: Customer email}
       - {name: customer_phone, type: string, class: phone, doc: Customer phone}
-      - {name: cardholder_statement, type: string, doc: 'What the cardholder wrote; may hold tokens. A person named here but in no field of the record is not detected, nor is an address outside the English street pattern'}
+      - {name: cardholder_statement, type: string, doc: 'What the cardholder wrote; may hold tokens. A person named here but in no field of the record is not detected, nor is a city alone or an address outside the English street pattern'}
       - {name: service_name, type: string, doc: Producing service}
       - {name: service_version, type: string, doc: Producing service version}
       - {name: environment, type: string, doc: Deployment environment}
-      - {name: host_name, type: string, doc: Producing host}
+      - {name: host_name, type: string, class: hostname, doc: Producing host}
       - {name: region, type: string, doc: Cloud region}
       - {name: trace_id, type: string, doc: W3C trace id}
       - {name: span_id, type: string, doc: W3C span id}
@@ -732,8 +829,8 @@ tables:
       - {name: beneficiary_name, type: string, class: person_name, doc: Account owner; a person or a business}
       - {name: beneficiary_type, type: string, doc: 'individual or business'}
       - {name: beneficiary_iban, type: string, class: iban, doc: Account paid}
-      - {name: beneficiary_bic, type: string, doc: Bank identifier of the account paid}
-      - {name: beneficiary_bank_name, type: string, doc: Beneficiary bank}
+      - {name: beneficiary_bic, type: string, class: iban_part, doc: Bank identifier of the account paid}
+      - {name: beneficiary_bank_name, type: string, class: iban_part, doc: Beneficiary bank}
       - {name: beneficiary_bank_country, type: string, doc: Beneficiary bank country}
       - {name: beneficiary_email, type: string, class: email, doc: Address for the payout notice}
       - {name: beneficiary_phone, type: string, class: phone, doc: Contact phone}
@@ -741,7 +838,7 @@ tables:
       - {name: beneficiary_country, type: string, doc: Beneficiary country}
       - {name: debtor_name, type: string, doc: Our paying legal entity; not a person}
       - {name: debtor_iban, type: string, class: iban, doc: Our account debited}
-      - {name: debtor_bic, type: string, doc: Our bank}
+      - {name: debtor_bic, type: string, class: iban_part, doc: Our bank}
       - {name: remittance_info, type: string, doc: Text for the beneficiary statement; may hold tokens}
       - {name: status, type: string, doc: 'pending, in_transit, paid, returned or failed'}
       - {name: status_reason_code, type: string, doc: 'ISO 20022 reason, for example AC04 closed account'}
@@ -758,7 +855,7 @@ tables:
       - {name: service_name, type: string, doc: Producing service}
       - {name: service_version, type: string, doc: Producing service version}
       - {name: environment, type: string, doc: Deployment environment}
-      - {name: host_name, type: string, doc: Producing host}
+      - {name: host_name, type: string, class: hostname, doc: Producing host}
       - {name: region, type: string, doc: Cloud region}
       - {name: trace_id, type: string, doc: W3C trace id}
       - {name: span_id, type: string, doc: W3C span id}
