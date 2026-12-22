@@ -1,0 +1,1603 @@
+# Endpoint security events. Format: ../CONTRACTS.md sections 1 and 3.
+#
+# Column names are OCSF 1.10 attribute names, flattened to snake_case. Tokenized: logon names, user
+# SIDs, person names, emails. Clear: host names, addresses, hashes, process names, group names,
+# built-in accounts, well-known SIDs, Unix numeric IDs.
+#
+# SITE marks values that belong to this site and must be changed with it: the NetBIOS domain CORP,
+# the OU names that hold people, and the GRP- prefix of group names.
+dataset: endpoint_security
+tenant: endpoint
+namespace: security
+bucket: endpoint-lake
+classes: [username, sid, person_name, email]
+
+sources:
+  # Security channel, one JSON object per line, as windowseventlogreceiver emits it with raw: false
+  # and resolve_sids enabled. In production that receiver replaces the file and these operators.
+  windows_security:
+    file: windows_security.jsonl
+    operators: &windows
+      # Quiet: a JSON error text can quote the input, so it must not reach the collector's own log.
+      - {type: json_parser, parse_from: body, parse_to: body, parse_ints: true, on_error: send_quiet}
+      # Fail closed: names in a line that did not parse cannot be found by key, so withhold the text.
+      - {type: add, if: 'type(body) == "string"', field: body, value: '[WITHHELD: unparsed line]'}
+      - {type: time_parser, if: 'type(body) == "map"', parse_from: body.system_time, layout_type: gotime, layout: '2006-01-02T15:04:05.999999999Z07:00', on_error: send_quiet}
+
+  # Microsoft-Windows-Sysmon/Operational channel, same shape.
+  windows_sysmon:
+    file: windows_sysmon.jsonl
+    operators: *windows
+
+  # osquery results log, event format: one line per row (differential, or snapshot rows with
+  # --logger_snapshot_event_type). Classic snapshots, with an array of rows, have no route.
+  # Scheduled queries join users, groups, hash and the parent process; decorations are set in osquery.conf.
+  osquery:
+    file: osquery_results.log
+    operators:
+      - {type: json_parser, parse_from: body, parse_to: body, parse_ints: true, on_error: send_quiet}
+      - {type: add, if: 'type(body) == "string"', field: body, value: '[WITHHELD: unparsed line]'}
+      - {type: time_parser, if: 'type(body) == "map"', parse_from: body.unixTime, layout_type: epoch, layout: s, on_error: send_quiet}
+
+  # RFC 5424 and RFC 3164 lines in one file. RFC 3164 has no year or zone: the parser takes the
+  # current year and UTC.
+  syslog:
+    file: syslog.log
+    operators:
+      - {type: syslog_parser, id: rfc5424, if: 'body matches "^<[0-9]{1,3}>1 "', protocol: rfc5424, on_error: send_quiet}
+      - {type: syslog_parser, id: rfc3164, if: 'not (body matches "^<[0-9]{1,3}>1 ")', protocol: rfc3164, location: UTC, on_error: send_quiet}
+      # The text moves to body.message, which replaces the raw line; the header is in attributes.
+      - {type: move, if: 'attributes.message != nil', from: attributes.message, to: body.message}
+      - {type: add, id: withhold, if: 'type(body) == "string"', field: body, value: '[WITHHELD: unparsed line]'}
+      # Kind of line first, then one parser per kind. Lines without a kind have no route.
+      - {type: add, id: k_ssh_accepted, if: 'attributes.appname in ["sshd", "sshd-session"] and body.message matches "^Accepted "', field: attributes.event_kind, value: ssh_accepted}
+      - {type: add, id: k_ssh_failed, if: 'attributes.appname in ["sshd", "sshd-session"] and body.message matches "^Failed "', field: attributes.event_kind, value: ssh_failed}
+      - {type: add, id: k_ssh_closed, if: 'attributes.appname in ["sshd", "sshd-session"] and body.message matches "^pam_unix[(]sshd:session[)]: session closed "', field: attributes.event_kind, value: ssh_session_closed}
+      - {type: add, id: k_sudo_ok, if: 'attributes.appname in ["sudo"] and body.message matches "^ *[^ ]+ : TTY="', field: attributes.event_kind, value: sudo_ok}
+      - {type: add, id: k_sudo_denied, if: 'attributes.appname in ["sudo"] and body.message matches "^ *[^ ]+ : [^=;]+ ; TTY="', field: attributes.event_kind, value: sudo_denied}
+      - {type: add, id: k_useradd, if: 'attributes.appname in ["useradd"] and body.message matches "^new user: "', field: attributes.event_kind, value: useradd}
+      - {type: add, id: k_userdel, if: 'attributes.appname in ["userdel"] and body.message matches "^delete user "', field: attributes.event_kind, value: userdel}
+      - {type: add, id: k_usermod_group, if: 'attributes.appname in ["usermod"] and body.message matches "^add .* to group "', field: attributes.event_kind, value: usermod_group}
+      - {type: add, id: k_usermod_lock, if: 'attributes.appname in ["usermod"] and body.message matches "^lock user "', field: attributes.event_kind, value: usermod_lock}
+      - {type: add, id: k_usermod_change, if: 'attributes.appname in ["usermod"] and body.message matches "^change user "', field: attributes.event_kind, value: usermod_change}
+      - type: regex_parser
+        id: p_ssh_auth
+        if: 'attributes.event_kind in ["ssh_accepted", "ssh_failed"]'
+        parse_from: body.message
+        regex: '^(?:Accepted|Failed) (?P<auth_method>\S+) for (?P<invalid_user>invalid user )?(?P<user>.*?) from (?P<src_ip>[0-9A-Fa-f.:]+) port (?P<src_port>[0-9]+)(?: (?P<ssh_protocol>ssh[0-9]))?(?:: (?P<key_type>\S+) (?P<key_fingerprint>\S+))?'
+        on_error: send_quiet
+      - type: regex_parser
+        id: p_ssh_closed
+        if: 'attributes.event_kind in ["ssh_session_closed"]'
+        parse_from: body.message
+        regex: 'session closed for user (?P<user>\S+)'
+        on_error: send_quiet
+      - type: regex_parser
+        id: p_sudo
+        if: 'attributes.event_kind in ["sudo_ok", "sudo_denied"]'
+        parse_from: body.message
+        regex: '^ *(?P<user>\S+) : (?:(?P<sudo_error>[^=;]+) ; )?TTY=(?P<tty>[^ ;]+) ; PWD=(?P<pwd>[^;]+?) ; USER=(?P<target_user>[^ ;]+) ; (?:[A-Z]+=[^;]* ; )*?COMMAND=(?P<command>.*)$'
+        on_error: send_quiet
+      - type: regex_parser
+        id: p_useradd
+        if: 'attributes.event_kind in ["useradd"]'
+        parse_from: body.message
+        regex: '^new user: name=(?P<user>[^,]+), UID=(?P<uid>[0-9]+), GID=(?P<gid>[0-9]+), home=(?P<home>[^,]+), shell=(?P<shell>[^,]+)(?:, from=(?P<from>\S+))?'
+        on_error: send_quiet
+      - type: regex_parser
+        id: p_usermod_group
+        if: 'attributes.event_kind in ["usermod_group"]'
+        parse_from: body.message
+        regex: '^add ''(?P<user>[^'']+)'' to group ''(?P<group>[^'']+)'''
+        on_error: send_quiet
+      - type: regex_parser
+        id: p_usermod_change
+        if: 'attributes.event_kind in ["usermod_change"]'
+        parse_from: body.message
+        regex: '^change user ''(?P<user>[^'']+)'' (?P<changed>[a-zA-Z ]+?) from ''(?P<old_value>[^'']*)'' to ''(?P<new_value>[^'']*)'''
+        on_error: send_quiet
+      - type: regex_parser
+        id: p_user_quoted
+        if: 'attributes.event_kind in ["userdel", "usermod_lock"]'
+        parse_from: body.message
+        regex: '^[a-z]+ user ''(?P<user>[^'']+)'''
+        on_error: send_quiet
+
+  # Nightly export of Active Directory users, LDAP attribute names, times converted to ISO 8601.
+  active_directory:
+    file: active_directory.jsonl
+    operators:
+      - {type: json_parser, parse_from: body, parse_to: body, parse_ints: true, on_error: send_quiet}
+      - {type: add, if: 'type(body) == "string"', field: body, value: '[WITHHELD: unparsed line]'}
+      - {type: time_parser, if: 'type(body) == "map"', parse_from: body.exportedAt, layout_type: gotime, layout: '2006-01-02T15:04:05Z07:00', on_error: send_quiet}
+
+# Patterns have one capture group: the value. Go RE2 syntax, no lookaround.
+field_rules:
+  # ---- secrets the default credentials pack does not cover; before the names, which they stand next to
+  - id: net-user-password        # net user NAME PASSWORD
+    pattern: '(?i)\bnet1?(?:\.exe)?[ \t]+user[ \t]+[^\s/"]+[ \t]+([^\s/"*][^\s"]*)'
+    action: mask
+  - id: curl-user-password       # curl -u NAME:PASSWORD
+    pattern: '(?i)\bcurl(?:\.exe)?\b[^|;&\r\n]*?[ \t](?:-u|--user)[ \t]*[''"]?[^\s:''"]+:([^\s''"]+)'
+    action: mask
+  - id: env-secret               # DB_PASSWORD=.., MYSQL_PWD=..: the pack needs a word start before the keyword
+    pattern: '(?i)[A-Z0-9]_(?:PASSWORD|PASSWD|PASS|PWD|SECRET|TOKEN|API_KEY)=[''"]?([^\s''";&]+)'
+    action: mask
+
+  # ---- user names, by field
+  - id: username-fields
+    keys:
+      - TargetUserName
+      - SubjectUserName
+      - TargetOutboundUserName
+      - SamAccountName           # also sAMAccountName: keys ignore case
+      - UserPrincipalName
+      - User                     # Sysmon, syslog attributes.user, osquery logged_in_users
+      - ParentUser
+      - username                 # osquery columns and decorations
+      - effective_username
+      - target_user              # sudo
+      - SubjectUserSid_Resolved
+      - SubjectUserSid_Account
+      - TargetUserSid_Resolved
+      - TargetUserSid_Account
+      - TargetSid_Resolved
+      - TargetSid_Account
+      - MemberSid_Resolved
+      - MemberSid_Account
+      - security.user_name
+      - security.account
+      - Account Name             # details: the message as windowseventlogreceiver parses it
+      - SAM Account Name
+      - User Principal Name
+      - Network Account Name
+      - Security ID              # rendered as DOMAIN\name on some hosts; SIDs are left to the sid rule
+    class: username
+    replace_elsewhere: true
+    except: &builtin_accounts
+      - SYSTEM
+      - LOCAL SERVICE
+      - NETWORK SERVICE
+      - ANONYMOUS LOGON
+      - NULL SID
+      - Everyone
+      - LOCAL
+      - Administrator
+      - Guest
+      - DefaultAccount
+      - WDAGUtilityAccount
+      - krbtgt
+      - Administrators
+      - Users
+      - Guests
+      - Power Users
+      - Backup Operators
+      - Remote Desktop Users
+      - Remote Management Users
+      - root
+      - daemon
+      - bin
+      - sys
+      - nobody
+      - www-data
+      - nginx
+      - sshd
+      - syslog
+      - messagebus
+      - postgres
+      - mysql
+      - backup
+    # computer accounts, window manager accounts, built-in authorities, groups (SITE: GRP-), DNs, SIDs
+    except_pattern: '(?i)^(?:.*\$|(?:DWM|UMFD)-[0-9]+|(?:NT AUTHORITY|NT SERVICE|BUILTIN|Window Manager|Font Driver Host|IIS APPPOOL)\\.*|(?:CORP\\)?(?:GRP-.*|Domain (?:Admins|Users|Computers|Controllers|Guests)|Enterprise Admins|Schema Admins)|(?:CN|OU|DC)=.*|S-1-[0-9-]+|<.*>|%%[0-9]+)$'
+
+  # ---- SIDs. Accounts and groups created in a domain have a RID of 1000 or more; below that they are well known.
+  - id: user-sid-fields
+    keys: [SubjectUserSid, TargetUserSid, TargetSid, MemberSid, UserID, user_id, objectSid, sIDHistory, SID History, Security ID]
+    class: sid
+    only: '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[1-9][0-9]{3,}$'
+  - id: user-sid-in-text         # rendered messages, registry paths (HKU\S-1-5-21-..), command lines
+    pattern: '(?i)\b(S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[1-9][0-9]{3,})\b'
+    class: sid
+
+  # ---- person names and email
+  - id: person-name-fields
+    keys: [displayName, Display Name, columns.description]   # columns.description: full name in osquery users
+    class: person_name
+    replace_elsewhere: true
+    except_pattern: '^(?:%%[0-9]+|<.*>)$'
+  - id: person-name-parts
+    keys: [givenName, sn]
+    class: person_name
+  - id: email-fields             # elsewhere, the PII pack finds emails
+    keys: [mail]
+    class: email
+  - id: person-name-in-dn        # CN of an entry in an OU that holds people (SITE: OU names); group and computer DNs stay clear
+    pattern: '(?i)\bCN=((?:\\.|[^,\\=])+),OU=(?:Staff|Admins|Service Accounts|Contractors|Disabled Users)\b'
+    class: person_name
+    replace_elsewhere: true
+  - id: person-name-in-command   # net user /fullname:"..", New-ADUser -DisplayName "..", useradd -c ".."
+    pattern: '(?i)(?:/fullname:|-DisplayName |\buser(?:add|mod)\b[^|;&\r\n]*? -c )["'']([^"''\r\n]+)["'']'
+    class: person_name
+    replace_elsewhere: true
+
+  # ---- user names in text: paths, command lines, syslog messages
+  - id: username-in-path
+    pattern: '(?i)[\\/](?:Users|home|profiles)\$?[\\/]+([^\\/:"*?<>|\s,;=()'']+)'
+    class: username
+    replace_elsewhere: true
+    except: [Public, Default, Default User, All Users, Shared, linuxbrew, ubuntu, ec2-user]
+  - id: username-with-domain     # CORP\name (SITE: NetBIOS domain)
+    pattern: '(?i)\bCORP\\+([A-Za-z0-9._$-]*[A-Za-z0-9_$])'
+    class: username
+    replace_elsewhere: true
+    except: [Domain, Enterprise, Schema, Administrator, Guest, krbtgt]   # first word of a group name
+    except_pattern: '(?i)^(?:.*\$|GRP-.*)$'
+  - id: username-in-windows-command   # net user NAME, runas /user:NAME, schtasks /ru NAME
+    pattern: '(?i)(?:\bnet1?(?:\.exe)?[ \t]+user[ \t]+|[ \t]/(?:u|user|ru):?[ \t]*(?:[A-Za-z0-9.-]+\\)?)"?([A-Za-z0-9_][A-Za-z0-9._-]*)'
+    class: username
+    replace_elsewhere: true
+    except: *builtin_accounts
+  - id: username-in-unix-option  # sudo -u NAME, psql -U NAME, curl -u NAME:..
+    pattern: '\b(?:sudo|psql|pg_dump|mysql|mysqldump|curl|crontab|runuser)(?:\.exe)?\b[^|;&\r\n]*?[ \t]-[uU][ \t]*([A-Za-z_][A-Za-z0-9._-]*)'
+    class: username
+    replace_elsewhere: true
+    except: *builtin_accounts
+  - id: username-in-account-command   # last word of useradd, usermod, passwd, ...
+    pattern: '(?m)\b(?:useradd|usermod|userdel|adduser|deluser|passwd|chage|gpasswd)[ \t](?:[^|;&\r\n]*[ \t])?([A-Za-z_][A-Za-z0-9._-]*)["'']?[ \t]*\r?$'
+    class: username
+    replace_elsewhere: true
+    except: *builtin_accounts
+  - id: username-in-ssh-command  # ssh NAME@host; NAME@host.tld is an email to the PII pack
+    pattern: '\b(?:ssh|scp|sftp|rsync)[ \t](?:[^|;&\r\n]*?[ \t])?([A-Za-z_][A-Za-z0-9._-]*)@'
+    class: username
+    replace_elsewhere: true
+    except: *builtin_accounts
+  - id: username-after-user      # "for user NAME", "of user NAME.", "by authenticating user NAME"
+    pattern: '\b(?:for|from|of|by)[ \t]+(?:(?:invalid|authenticating)[ \t]+)?user[ \t]+''?([A-Za-z0-9_][A-Za-z0-9._-]*[A-Za-z0-9_])'
+    class: username
+    replace_elsewhere: true
+    except: *builtin_accounts
+  - id: username-assignment      # user=NAME (PAM), USER=NAME (environment), --user=NAME
+    pattern: '(?i)(?:^|[ \t;,-])(?:r?user|logname|acct|username)=["'']?([A-Za-z0-9_][A-Za-z0-9._@-]*)'
+    class: username
+    replace_elsewhere: true
+    except: *builtin_accounts
+  - id: username-in-shadow-utils # new group: name=NAME; add 'NAME' to shadow group; delete user 'NAME'
+    pattern: '(?:\bnew (?:user|group): name=|\b(?:add|user) '')([^,''\s]+)'
+    class: username
+    replace_elsewhere: true
+    except: *builtin_accounts
+  - id: username-in-cron         # (NAME) CMD (..)
+    pattern: '^\(([^)\s]+)\) (?:CMD|RELOAD|LIST|REPLACE|BEGIN EDIT|END EDIT)\b'
+    class: username
+    replace_elsewhere: true
+    except: *builtin_accounts
+
+tables:
+  authentication:
+    doc: 'Logons, logoffs and sudo. OCSF Authentication (3002): Security 4624, 4625, 4634, 4648; sshd; sudo'
+    partition: [days(event_time)]
+    sort: [event_time]
+    columns:
+      - {name: event_time, type: timestamp, doc: 'When the event happened, UTC'}
+      - {name: collected_time, type: timestamp, doc: 'When the collector read the record (OCSF metadata.logged_time)'}
+      - {name: class_uid, type: int, doc: 'OCSF class, always 3002'}
+      - {name: class_name, type: string, doc: 'OCSF class name, Authentication'}
+      - {name: category_uid, type: int, doc: 'OCSF category'}
+      - {name: category_name, type: string, doc: 'OCSF category name'}
+      - {name: activity_id, type: int, doc: 'OCSF activity within the class; 99 = other, named in activity_name'}
+      - {name: activity_name, type: string, doc: 'Activity name'}
+      - {name: type_uid, type: bigint, doc: 'class_uid * 100 + activity_id'}
+      - {name: type_name, type: string, doc: 'Class name: activity name'}
+      - {name: severity_id, type: int, doc: 'OCSF severity: 1 informational, 2 low, 3 medium, 4 high'}
+      - {name: severity, type: string, doc: 'Severity name'}
+      - {name: status_id, type: int, doc: '1 success, 2 failure, 0 unknown'}
+      - {name: status, type: string, doc: 'Status name'}
+      - {name: metadata_version, type: string, doc: 'OCSF schema version of the names used'}
+      - {name: metadata_product_name, type: string, doc: 'Product that wrote the event'}
+      - {name: metadata_product_vendor_name, type: string, doc: 'Vendor of that product'}
+      - {name: metadata_log_name, type: string, doc: 'Windows channel, syslog facility, osquery query or directory object kind'}
+      - {name: metadata_log_provider, type: string, doc: 'Windows provider, syslog program or osquery'}
+      - {name: metadata_event_code, type: string, doc: 'Event ID in the source: Windows event ID, or the kind of syslog line'}
+      - {name: metadata_uid, type: string, doc: 'Record ID in the source: event record ID, osquery eid, objectGUID'}
+      - {name: metadata_log_level, type: string, doc: 'Windows event level'}
+      - {name: metadata_log_version, type: int, doc: 'Version of the Windows event layout'}
+      - {name: metadata_task, type: string, doc: 'Windows task category'}
+      - {name: metadata_labels, type: array<string>, doc: 'Windows keywords, such as Audit Failure'}
+      - {name: logger_process_pid, type: bigint, doc: 'Process that wrote the event (Windows execution.process_id, syslog PID)'}
+      - {name: logger_thread_tid, type: bigint, doc: 'Thread that wrote the event'}
+      - {name: message, type: string, doc: 'First line of the rendered message, or the syslog text. Free text, may hold tokens'}
+      - {name: raw_data, type: string, doc: 'Full rendered message. Free text, holds tokens; use detok_text'}
+      - {name: metadata_correlation_uid, type: string, doc: 'Windows correlation activity ID'}
+      - {name: syslog_priority, type: int, doc: 'Syslog PRI value'}
+      - {name: syslog_facility, type: int, doc: 'Syslog facility number'}
+      - {name: syslog_structured_data, type: string, doc: 'RFC 5424 structured data, JSON'}
+      - {name: device_hostname, type: string, doc: 'Computer that logged the event'}
+      - {name: device_os_name, type: string, doc: 'Operating system'}
+      - {name: device_os_type_id, type: int, doc: 'OCSF OS type: 100 Windows, 200 Linux, 300 macOS'}
+      - {name: user_name, type: string, class: username, doc: 'Account that logged on, failed to, logged off, or ran sudo: logon name'}
+      - {name: user_sid, type: string, class: sid, doc: 'Account that logged on, failed to, logged off, or ran sudo: Windows SID; join to user_directory.user_sid_idx'}
+      - {name: user_domain, type: string, doc: 'Domain of the user as logged'}
+      - {name: user_account_type, type: string, doc: 'What the SID resolved to: User, WellKnownGroup, Alias'}
+      - {name: actor_user_name, type: string, class: username, doc: 'Account that requested the logon (Subject), such as the user of runas: logon name'}
+      - {name: actor_user_sid, type: string, class: sid, doc: 'Account that requested the logon (Subject), such as the user of runas: Windows SID'}
+      - {name: actor_user_domain, type: string, doc: 'Domain of the acting user'}
+      - {name: actor_session_uid, type: string, doc: 'Logon ID of the acting user, hex'}
+      - {name: actor_process_name, type: string, doc: 'Process that requested the logon: file name'}
+      - {name: actor_process_path, type: string, doc: 'Process that requested the logon: path'}
+      - {name: actor_process_pid, type: bigint, doc: 'Process that requested the logon: PID'}
+      - {name: target_user_name, type: string, class: username, doc: 'sudo: account switched to'}
+      - {name: outbound_user_name, type: string, class: username, doc: 'Account used for network access by a new-credentials logon (type 9)'}
+      - {name: outbound_user_domain, type: string, doc: 'Its domain'}
+      - {name: session_uid, type: string, doc: 'Logon ID of the new session, hex; PID of the sshd session'}
+      - {name: session_uid_alt, type: string, doc: 'Logon GUID; correlates with Kerberos events on the KDC'}
+      - {name: session_linked_uid, type: string, doc: 'Logon ID of the linked (elevated or filtered) session'}
+      - {name: session_terminal, type: string, doc: 'TTY, sudo only'}
+      - {name: is_remote, type: boolean, doc: 'The logon came over the network'}
+      - {name: is_new_logon, type: boolean, doc: 'A new session was created'}
+      - {name: is_cleartext, type: boolean, doc: 'The password reached the host in clear (logon type 8)'}
+      - {name: logon_type_id, type: int, doc: 'Windows logon type'}
+      - {name: logon_type, type: string, doc: 'OCSF name of the logon type'}
+      - {name: logon_process_name, type: string, doc: 'Trusted logon process, such as User32 or NtLmSsp'}
+      - {name: auth_protocol_id, type: int, doc: 'OCSF protocol: 1 NTLM, 2 Kerberos, 99 other'}
+      - {name: auth_protocol, type: string, doc: 'Authentication package as logged; Negotiate hides which protocol was picked'}
+      - {name: auth_method, type: string, doc: 'ssh authentication method'}
+      - {name: lm_package_name, type: string, doc: 'NTLM sub-protocol, such as NTLM V2'}
+      - {name: key_length, type: int, doc: 'Session key length in bits; 0 if none'}
+      - {name: transmitted_services, type: string, doc: 'Services in an S4U (constrained delegation) logon'}
+      - {name: impersonation_level, type: string, doc: 'Impersonation level of the logon'}
+      - {name: restricted_admin_mode, type: boolean, doc: 'RDP restricted admin mode'}
+      - {name: remote_credential_guard, type: boolean, doc: 'RDP Remote Credential Guard'}
+      - {name: virtual_account, type: boolean, doc: 'Windows virtual account'}
+      - {name: elevated_token, type: boolean, doc: 'The session holds an elevated token'}
+      - {name: status_code, type: string, doc: 'NTSTATUS of a failed logon'}
+      - {name: sub_status_code, type: string, doc: 'NTSTATUS sub status'}
+      - {name: status_detail, type: string, doc: 'Why it failed'}
+      - {name: failure_reason_code, type: string, doc: 'Failure reason as the message ID Windows logs'}
+      - {name: src_endpoint_ip, type: string, doc: 'Where the logon came from'}
+      - {name: src_endpoint_port, type: int, doc: 'Source port'}
+      - {name: src_endpoint_hostname, type: string, doc: 'Workstation name as sent by the client; not trustworthy'}
+      - {name: dst_endpoint_hostname, type: string, doc: 'Target server of an explicit-credentials logon'}
+      - {name: service_name, type: string, doc: 'Target service (SPN) of an explicit-credentials logon'}
+      - {name: ssh_protocol, type: string, doc: 'ssh protocol version'}
+      - {name: ssh_key_type, type: string, doc: 'Type of the accepted public key'}
+      - {name: ssh_key_fingerprint, type: string, doc: 'SHA256 fingerprint of the public key'}
+      - {name: is_invalid_user, type: boolean, doc: 'sshd did not know the account'}
+      - {name: account_switch_type_id, type: int, doc: 'OCSF: 1 substitute user (sudo)'}
+      - {name: account_switch_type, type: string, doc: 'Account switch name'}
+      - {name: command_line, type: string, doc: 'Command run with sudo. Free text, may hold tokens'}
+      - {name: working_directory, type: string, doc: 'Directory sudo ran in. May hold tokens'}
+    routes:
+      - source: windows_security
+        when: {body.event_id.id: [4624, 4625, 4634, 4648]}
+        map:
+          event_time: [body.system_time, time]
+          collected_time: observed_time
+          metadata_log_name: body.channel
+          metadata_log_provider: body.provider.name
+          metadata_event_code: body.event_id.id
+          metadata_uid: body.record_id
+          metadata_log_level: body.level
+          metadata_log_version: body.version
+          metadata_task: body.task
+          metadata_labels: body.keywords
+          logger_process_pid: body.execution.process_id
+          logger_thread_tid: body.execution.thread_id
+          message: {path: body.rendering_info.message, fn: windows_msg}
+          raw_data: body.rendering_info.message
+          device_hostname: body.computer
+          metadata_correlation_uid: body.correlation.activity_id
+          actor_user_name: body.event_data.SubjectUserName
+          actor_user_sid: body.event_data.SubjectUserSid
+          actor_user_domain: body.event_data.SubjectDomainName
+          actor_session_uid: body.event_data.SubjectLogonId
+          user_name: body.event_data.TargetUserName
+          user_sid: body.event_data.TargetUserSid
+          user_domain: body.event_data.TargetDomainName
+          user_account_type: body.event_data.TargetUserSid_Type
+          actor_process_name: {path: body.event_data.ProcessName, fn: basename}
+          actor_process_path: body.event_data.ProcessName
+          actor_process_pid: {path: body.event_data.ProcessId, fn: hex_int}
+          outbound_user_name: body.event_data.TargetOutboundUserName
+          outbound_user_domain: body.event_data.TargetOutboundDomainName
+          session_uid: body.event_data.TargetLogonId
+          session_uid_alt: [body.event_data.TargetLogonGuid, body.event_data.LogonGuid]
+          session_linked_uid: body.event_data.TargetLinkedLogonId
+          logon_type_id: body.event_data.LogonType
+          logon_process_name: body.event_data.LogonProcessName
+          auth_protocol: body.event_data.AuthenticationPackageName
+          lm_package_name: body.event_data.LmPackageName
+          key_length: body.event_data.KeyLength
+          transmitted_services: body.event_data.TransmittedServices
+          restricted_admin_mode: {path: body.event_data.RestrictedAdminMode, fn: bool_yes}
+          remote_credential_guard: {path: body.event_data.RemoteCredentialGuard, fn: bool_yes}
+          virtual_account: {path: body.event_data.VirtualAccount, fn: bool_yes}
+          elevated_token: {path: body.event_data.ElevatedToken, fn: bool_yes}
+          status_code: body.event_data.Status
+          sub_status_code: body.event_data.SubStatus
+          failure_reason_code: body.event_data.FailureReason
+          src_endpoint_ip: body.event_data.IpAddress
+          src_endpoint_port: body.event_data.IpPort
+          src_endpoint_hostname: body.event_data.WorkstationName
+          dst_endpoint_hostname: body.event_data.TargetServerName
+          service_name: body.event_data.TargetInfo
+        const:
+          class_uid: 3002
+          class_name: Authentication
+          category_uid: 3
+          category_name: 'Identity & Access Management'
+          metadata_version: '1.10.0'
+          metadata_product_name: 'Windows Security Auditing'
+          metadata_product_vendor_name: Microsoft
+          device_os_name: Windows
+          device_os_type_id: 100
+        lookup:
+          activity_id: {path: body.event_id.id, values: {"4624": 1, "4625": 1, "4634": 2, "4648": 1}, default: 99}
+          activity_name: {path: body.event_id.id, values: {"4624": Logon, "4625": Logon, "4634": Logoff, "4648": Logon}, default: Other}
+          type_uid: {path: body.event_id.id, values: {"4624": 300201, "4625": 300201, "4634": 300202, "4648": 300201}, default: 300299}
+          type_name: {path: body.event_id.id, values: {"4624": 'Authentication: Logon', "4625": 'Authentication: Logon', "4634": 'Authentication: Logoff', "4648": 'Authentication: Logon'}, default: 'Authentication: Other'}
+          severity_id: {path: body.event_id.id, values: {"4625": 2}, default: 1}
+          severity: {path: body.event_id.id, values: {"4625": Low}, default: Informational}
+          status_id: {path: body.event_id.id, values: {"4625": 2, "4648": 0}, default: 1}
+          status: {path: body.event_id.id, values: {"4625": Failure, "4648": Unknown}, default: Success}
+          logon_type: {path: body.event_data.LogonType, values: {"2": Interactive, "3": Network, "4": Batch, "5": 'OS Service', "7": Unlock, "8": 'Network Cleartext', "9": 'New Credentials', "10": 'Remote Interactive', "11": 'Cached Interactive', "12": 'Cached Remote Interactive', "13": 'Cached Unlock'}}
+          is_remote: {path: body.event_data.LogonType, values: {"2": false, "3": true, "4": false, "5": false, "7": false, "8": true, "9": false, "10": true, "11": false, "12": true, "13": false}}
+          is_cleartext: {path: body.event_data.LogonType, values: {"2": false, "3": false, "4": false, "5": false, "7": false, "8": true, "9": false, "10": false, "11": false, "12": false, "13": false}}
+          is_new_logon: {path: body.event_id.id, values: {"4624": true, "4625": false, "4634": false}}
+          auth_protocol_id: {path: body.event_data.AuthenticationPackageName, values: {NTLM: 1, MICROSOFT_AUTHENTICATION_PACKAGE_V1_0: 1, Kerberos: 2, Negotiate: 99}}
+          impersonation_level: {path: body.event_data.ImpersonationLevel, values: {'%%1831': Anonymous, '%%1832': Identification, '%%1833': Impersonation, '%%1840': Delegation}}
+          status_detail: {path: [body.event_data.SubStatus, body.event_data.Status], values: {'0xc0000064': 'User name does not exist', '0xc000006a': 'Wrong password', '0xc0000072': 'Account disabled', '0xc0000234': 'Account locked out', '0xc0000071': 'Password expired', '0xc0000193': 'Account expired', '0xc000006f': 'Outside allowed hours', '0xc0000070': 'Workstation not allowed'}}
+      - source: syslog
+        when: {attributes.event_kind: [ssh_accepted, ssh_failed, ssh_session_closed]}
+        map:
+          event_time: time
+          collected_time: observed_time
+          metadata_log_name: attributes.facility_text
+          metadata_log_provider: attributes.appname
+          metadata_event_code: attributes.event_kind
+          logger_process_pid: attributes.proc_id
+          message: body.message
+          raw_data: body.message
+          device_hostname: attributes.hostname
+          syslog_priority: attributes.priority
+          syslog_facility: attributes.facility
+          syslog_structured_data: {path: attributes.structured_data, fn: json}
+          user_name: attributes.user
+          session_uid: attributes.proc_id
+          auth_method: attributes.auth_method
+          src_endpoint_ip: attributes.src_ip
+          src_endpoint_port: attributes.src_port
+          ssh_protocol: attributes.ssh_protocol
+          ssh_key_type: attributes.key_type
+          ssh_key_fingerprint: attributes.key_fingerprint
+        const:
+          class_uid: 3002
+          class_name: Authentication
+          category_uid: 3
+          category_name: 'Identity & Access Management'
+          metadata_version: '1.10.0'
+          metadata_product_name: 'OpenSSH / sudo / shadow-utils'
+          metadata_product_vendor_name: Linux
+          device_os_name: Linux
+          device_os_type_id: 200
+          is_remote: true
+        lookup:
+          activity_id: {path: attributes.event_kind, values: {ssh_accepted: 1, ssh_failed: 1, ssh_session_closed: 2}, default: 99}
+          activity_name: {path: attributes.event_kind, values: {ssh_accepted: Logon, ssh_failed: Logon, ssh_session_closed: Logoff}, default: Other}
+          type_uid: {path: attributes.event_kind, values: {ssh_accepted: 300201, ssh_failed: 300201, ssh_session_closed: 300202}, default: 300299}
+          type_name: {path: attributes.event_kind, values: {ssh_accepted: 'Authentication: Logon', ssh_failed: 'Authentication: Logon', ssh_session_closed: 'Authentication: Logoff'}, default: 'Authentication: Other'}
+          severity_id: {path: attributes.event_kind, values: {ssh_failed: 2}, default: 1}
+          severity: {path: attributes.event_kind, values: {ssh_failed: Low}, default: Informational}
+          status_id: {path: attributes.event_kind, values: {ssh_failed: 2}, default: 1}
+          status: {path: attributes.event_kind, values: {ssh_failed: Failure}, default: Success}
+          is_new_logon: {path: attributes.event_kind, values: {ssh_accepted: true, ssh_failed: false, ssh_session_closed: false}}
+          is_invalid_user: {path: attributes.invalid_user, values: {'invalid user ': true, 'invalid user': true}}
+      - source: syslog
+        when: {attributes.event_kind: [sudo_ok, sudo_denied]}
+        map:
+          event_time: time
+          collected_time: observed_time
+          metadata_log_name: attributes.facility_text
+          metadata_log_provider: attributes.appname
+          metadata_event_code: attributes.event_kind
+          logger_process_pid: attributes.proc_id
+          message: body.message
+          raw_data: body.message
+          device_hostname: attributes.hostname
+          syslog_priority: attributes.priority
+          syslog_facility: attributes.facility
+          syslog_structured_data: {path: attributes.structured_data, fn: json}
+          user_name: attributes.user
+          target_user_name: attributes.target_user
+          session_terminal: attributes.tty
+          working_directory: attributes.pwd
+          command_line: attributes.command
+          status_detail: attributes.sudo_error
+        const:
+          class_uid: 3002
+          class_name: Authentication
+          category_uid: 3
+          category_name: 'Identity & Access Management'
+          activity_id: 7
+          activity_name: 'Account Switch'
+          type_uid: 300207
+          type_name: 'Authentication: Account Switch'
+          metadata_version: '1.10.0'
+          metadata_product_name: 'OpenSSH / sudo / shadow-utils'
+          metadata_product_vendor_name: Linux
+          device_os_name: Linux
+          device_os_type_id: 200
+          is_remote: false
+          is_new_logon: false
+          account_switch_type_id: 1
+          account_switch_type: 'Substitute User'
+        lookup:
+          severity_id: {path: attributes.event_kind, values: {sudo_denied: 3}, default: 1}
+          severity: {path: attributes.event_kind, values: {sudo_denied: Medium}, default: Informational}
+          status_id: {path: attributes.event_kind, values: {sudo_denied: 2}, default: 1}
+          status: {path: attributes.event_kind, values: {sudo_denied: Failure}, default: Success}
+  process_activity:
+    doc: 'Process starts and exits. OCSF Process Activity (1007): Security 4688, Sysmon 1, osquery process_events and es_process_events'
+    partition: [days(event_time)]
+    sort: [event_time]
+    columns:
+      - {name: event_time, type: timestamp, doc: 'When the event happened, UTC'}
+      - {name: collected_time, type: timestamp, doc: 'When the collector read the record (OCSF metadata.logged_time)'}
+      - {name: class_uid, type: int, doc: 'OCSF class, always 1007'}
+      - {name: class_name, type: string, doc: 'OCSF class name, Process Activity'}
+      - {name: category_uid, type: int, doc: 'OCSF category'}
+      - {name: category_name, type: string, doc: 'OCSF category name'}
+      - {name: activity_id, type: int, doc: 'OCSF activity within the class; 99 = other, named in activity_name'}
+      - {name: activity_name, type: string, doc: 'Activity name'}
+      - {name: type_uid, type: bigint, doc: 'class_uid * 100 + activity_id'}
+      - {name: type_name, type: string, doc: 'Class name: activity name'}
+      - {name: severity_id, type: int, doc: 'OCSF severity: 1 informational, 2 low, 3 medium, 4 high'}
+      - {name: severity, type: string, doc: 'Severity name'}
+      - {name: status_id, type: int, doc: '1 success, 2 failure, 0 unknown'}
+      - {name: status, type: string, doc: 'Status name'}
+      - {name: metadata_version, type: string, doc: 'OCSF schema version of the names used'}
+      - {name: metadata_product_name, type: string, doc: 'Product that wrote the event'}
+      - {name: metadata_product_vendor_name, type: string, doc: 'Vendor of that product'}
+      - {name: metadata_log_name, type: string, doc: 'Windows channel, syslog facility, osquery query or directory object kind'}
+      - {name: metadata_log_provider, type: string, doc: 'Windows provider, syslog program or osquery'}
+      - {name: metadata_event_code, type: string, doc: 'Event ID in the source: Windows event ID, or the kind of syslog line'}
+      - {name: metadata_uid, type: string, doc: 'Record ID in the source: event record ID, osquery eid, objectGUID'}
+      - {name: metadata_log_level, type: string, doc: 'Windows event level'}
+      - {name: metadata_log_version, type: int, doc: 'Version of the Windows event layout'}
+      - {name: metadata_task, type: string, doc: 'Windows task category'}
+      - {name: metadata_labels, type: array<string>, doc: 'Windows keywords, such as Audit Failure'}
+      - {name: logger_process_pid, type: bigint, doc: 'Process that wrote the event (Windows execution.process_id, syslog PID)'}
+      - {name: logger_thread_tid, type: bigint, doc: 'Thread that wrote the event'}
+      - {name: message, type: string, doc: 'First line of the rendered message, or the syslog text. Free text, may hold tokens'}
+      - {name: raw_data, type: string, doc: 'Full rendered message. Free text, holds tokens; use detok_text'}
+      - {name: device_hostname, type: string, doc: 'Computer that logged the event'}
+      - {name: device_os_name, type: string, doc: 'Operating system'}
+      - {name: device_os_type_id, type: int, doc: 'OCSF OS type: 100 Windows, 200 Linux, 300 macOS'}
+      - {name: device_os_version, type: string, doc: 'OS version (osquery decoration)'}
+      - {name: device_uid, type: string, doc: 'osquery host identifier (hardware UUID)'}
+      - {name: device_ip, type: string, doc: 'Primary address of the host (osquery decoration)'}
+      - {name: device_hw_serial_number, type: string, doc: 'Hardware serial number (osquery decoration)'}
+      - {name: device_logged_in_user_name, type: string, class: username, doc: 'User logged in at the console when osquery wrote the result; not always the user of the event'}
+      - {name: osquery_action, type: string, doc: 'Differential action, or snapshot'}
+      - {name: osquery_counter, type: bigint, doc: 'osquery query run counter'}
+      - {name: osquery_epoch, type: bigint, doc: 'osquery epoch'}
+      - {name: osquery_uptime, type: bigint, doc: 'Host uptime in seconds at the event'}
+      - {name: user_name, type: string, class: username, doc: 'Account the process runs as (creator for Security 4688): logon name'}
+      - {name: user_sid, type: string, class: sid, doc: 'Account the process runs as (creator for Security 4688): Windows SID; join to user_directory.user_sid_idx'}
+      - {name: user_domain, type: string, doc: 'Domain of the user as logged'}
+      - {name: user_account_type, type: string, doc: 'What the SID resolved to: User, WellKnownGroup, Alias'}
+      - {name: user_effective_name, type: string, class: username, doc: 'Account of the effective UID'}
+      - {name: user_uid_numeric, type: bigint, doc: 'Unix real UID'}
+      - {name: user_gid_numeric, type: bigint, doc: 'Unix real GID'}
+      - {name: user_group_name, type: string, doc: 'Unix group name'}
+      - {name: process_auid, type: bigint, doc: 'Audit (login) UID, survives sudo'}
+      - {name: process_euid, type: bigint, doc: 'Effective UID'}
+      - {name: process_egid, type: bigint, doc: 'Effective GID'}
+      - {name: process_suid, type: bigint, doc: 'Saved UID'}
+      - {name: process_sgid, type: bigint, doc: 'Saved GID'}
+      - {name: process_fsuid, type: bigint, doc: 'Filesystem UID'}
+      - {name: process_fsgid, type: bigint, doc: 'Filesystem GID'}
+      - {name: target_user_name, type: string, class: username, doc: 'Security 4688: account of the new process if it differs from the creator'}
+      - {name: target_user_sid, type: string, class: sid, doc: 'Its SID'}
+      - {name: target_user_domain, type: string, doc: 'Its domain'}
+      - {name: target_session_uid, type: string, doc: 'Its logon ID'}
+      - {name: session_uid, type: string, doc: 'Logon ID, hex'}
+      - {name: session_uid_alt, type: string, doc: 'Logon GUID (Sysmon)'}
+      - {name: session_terminal_id, type: int, doc: 'Terminal services session'}
+      - {name: process_name, type: string, doc: 'File name of the process image'}
+      - {name: process_path, type: string, doc: 'Path of the image. May hold a token (C:\Users\<name>)'}
+      - {name: process_pid, type: bigint, doc: 'Process ID'}
+      - {name: process_uid, type: string, doc: 'Sysmon process GUID; unique across reboots'}
+      - {name: process_cmd_line, type: string, doc: 'Command line. Free text: tokens and [REDACTED:..] marks'}
+      - {name: process_working_directory, type: string, doc: 'Working directory. May hold a token'}
+      - {name: process_created_time, type: timestamp, doc: 'Process start as reported by the sensor'}
+      - {name: process_integrity_id, type: int, doc: 'OCSF integrity level: 2 low, 3 medium, 4 high, 5 system'}
+      - {name: process_integrity, type: string, doc: 'Integrity level name or label SID'}
+      - {name: process_token_elevation_type_id, type: int, doc: 'OCSF: 1 default, 2 full, 3 limited'}
+      - {name: process_token_elevation_type, type: string, doc: 'Token elevation as logged'}
+      - {name: process_env, type: string, doc: 'Environment (osquery). Free text: tokens and [REDACTED:..] marks'}
+      - {name: process_env_count, type: int, doc: 'Number of environment variables'}
+      - {name: process_syscall, type: string, doc: 'System call that started it'}
+      - {name: process_exit_code, type: int, doc: 'Exit code, on termination'}
+      - {name: process_file_original_name, type: string, doc: 'Original file name in the version resource'}
+      - {name: process_file_desc, type: string, doc: 'File description'}
+      - {name: process_file_product, type: string, doc: 'Product name'}
+      - {name: process_file_company, type: string, doc: 'Company name'}
+      - {name: process_file_version, type: string, doc: 'File version'}
+      - {name: process_file_mode, type: string, doc: 'File mode, octal'}
+      - {name: process_file_owner_uid, type: bigint, doc: 'Owner UID of the file'}
+      - {name: process_file_owner_gid, type: bigint, doc: 'Owner GID of the file'}
+      - {name: process_file_accessed_time, type: timestamp, doc: 'File access time'}
+      - {name: process_file_modified_time, type: timestamp, doc: 'File modification time'}
+      - {name: process_file_changed_time, type: timestamp, doc: 'File metadata change time'}
+      - {name: process_file_created_time, type: timestamp, doc: 'File creation time'}
+      - {name: process_hash_md5, type: string, doc: 'MD5 of the image'}
+      - {name: process_hash_sha1, type: string, doc: 'SHA-1 of the image'}
+      - {name: process_hash_sha256, type: string, doc: 'SHA-256 of the image'}
+      - {name: process_hashes, type: string, doc: 'All hashes as Sysmon logs them, including IMPHASH'}
+      - {name: process_signing_id, type: string, doc: 'macOS code signing identifier'}
+      - {name: process_team_id, type: string, doc: 'macOS developer team'}
+      - {name: process_cdhash, type: string, doc: 'macOS code directory hash'}
+      - {name: process_codesigning_flags, type: string, doc: 'macOS code signing flags'}
+      - {name: process_is_platform_binary, type: boolean, doc: 'macOS platform binary'}
+      - {name: parent_process_name, type: string, doc: 'Parent image file name'}
+      - {name: parent_process_path, type: string, doc: 'Parent image path. May hold a token'}
+      - {name: parent_process_pid, type: bigint, doc: 'Parent process ID'}
+      - {name: parent_process_uid, type: string, doc: 'Parent Sysmon process GUID'}
+      - {name: parent_process_cmd_line, type: string, doc: 'Parent command line. Free text, may hold tokens'}
+      - {name: parent_process_user_name, type: string, class: username, doc: 'Account of the parent'}
+      - {name: rule_name, type: string, doc: 'Sysmon rule that matched'}
+    routes:
+      - source: windows_security
+        when: {body.event_id.id: 4688}
+        map:
+          event_time: [body.system_time, time]
+          collected_time: observed_time
+          metadata_log_name: body.channel
+          metadata_log_provider: body.provider.name
+          metadata_event_code: body.event_id.id
+          metadata_uid: body.record_id
+          metadata_log_level: body.level
+          metadata_log_version: body.version
+          metadata_task: body.task
+          metadata_labels: body.keywords
+          logger_process_pid: body.execution.process_id
+          logger_thread_tid: body.execution.thread_id
+          message: {path: body.rendering_info.message, fn: windows_msg}
+          raw_data: body.rendering_info.message
+          device_hostname: body.computer
+          user_name: body.event_data.SubjectUserName
+          user_sid: body.event_data.SubjectUserSid
+          user_domain: body.event_data.SubjectDomainName
+          user_account_type: body.event_data.SubjectUserSid_Type
+          session_uid: body.event_data.SubjectLogonId
+          target_user_name: body.event_data.TargetUserName
+          target_user_sid: body.event_data.TargetUserSid
+          target_user_domain: body.event_data.TargetDomainName
+          target_session_uid: body.event_data.TargetLogonId
+          process_name: {path: body.event_data.NewProcessName, fn: basename}
+          process_path: body.event_data.NewProcessName
+          process_pid: {path: body.event_data.NewProcessId, fn: hex_int}
+          process_cmd_line: body.event_data.CommandLine
+          parent_process_name: {path: body.event_data.ParentProcessName, fn: basename}
+          parent_process_path: body.event_data.ParentProcessName
+          parent_process_pid: {path: body.event_data.ProcessId, fn: hex_int}
+        const:
+          class_uid: 1007
+          class_name: 'Process Activity'
+          category_uid: 1
+          category_name: 'System Activity'
+          activity_id: 1
+          activity_name: Launch
+          type_uid: 100701
+          type_name: 'Process Activity: Launch'
+          severity_id: 1
+          severity: Informational
+          status_id: 1
+          status: Success
+          metadata_version: '1.10.0'
+          metadata_product_name: 'Windows Security Auditing'
+          metadata_product_vendor_name: Microsoft
+          device_os_name: Windows
+          device_os_type_id: 100
+        lookup:
+          process_integrity_id: {path: body.event_data.MandatoryLabel, values: {'S-1-16-4096': 2, 'S-1-16-8192': 3, 'S-1-16-8448': 3, 'S-1-16-12288': 4, 'S-1-16-16384': 5, 'S-1-16-0': 1}}
+          process_integrity: {path: body.event_data.MandatoryLabel, values: {'S-1-16-4096': Low, 'S-1-16-8192': Medium, 'S-1-16-8448': Medium, 'S-1-16-12288': High, 'S-1-16-16384': System, 'S-1-16-0': Untrusted}}
+          process_token_elevation_type_id: {path: body.event_data.TokenElevationType, values: {'%%1936': 1, '%%1937': 2, '%%1938': 3}}
+          process_token_elevation_type: {path: body.event_data.TokenElevationType, values: {'%%1936': Default, '%%1937': Full, '%%1938': Limited}}
+      - source: windows_sysmon
+        when: {body.event_id.id: 1}
+        map:
+          event_time: [body.system_time, time]
+          collected_time: observed_time
+          metadata_log_name: body.channel
+          metadata_log_provider: body.provider.name
+          metadata_event_code: body.event_id.id
+          metadata_uid: body.record_id
+          metadata_log_level: body.level
+          metadata_log_version: body.version
+          metadata_task: body.task
+          metadata_labels: body.keywords
+          logger_process_pid: body.execution.process_id
+          logger_thread_tid: body.execution.thread_id
+          message: {path: body.rendering_info.message, fn: windows_msg}
+          raw_data: body.rendering_info.message
+          device_hostname: body.computer
+          user_name: body.event_data.User
+          session_uid: body.event_data.LogonId
+          session_uid_alt: body.event_data.LogonGuid
+          session_terminal_id: body.event_data.TerminalSessionId
+          process_name: {path: body.event_data.Image, fn: basename}
+          process_path: body.event_data.Image
+          process_pid: body.event_data.ProcessId
+          process_uid: body.event_data.ProcessGuid
+          process_cmd_line: body.event_data.CommandLine
+          process_working_directory: body.event_data.CurrentDirectory
+          process_created_time: body.event_data.UtcTime
+          process_integrity: body.event_data.IntegrityLevel
+          process_file_original_name: body.event_data.OriginalFileName
+          process_file_desc: body.event_data.Description
+          process_file_product: body.event_data.Product
+          process_file_company: body.event_data.Company
+          process_file_version: body.event_data.FileVersion
+          process_hash_md5: {path: body.event_data.Hashes, fn: hash_md5}
+          process_hash_sha1: {path: body.event_data.Hashes, fn: hash_sha1}
+          process_hash_sha256: {path: body.event_data.Hashes, fn: hash_sha256}
+          process_hashes: body.event_data.Hashes
+          parent_process_name: {path: body.event_data.ParentImage, fn: basename}
+          parent_process_path: body.event_data.ParentImage
+          parent_process_pid: body.event_data.ParentProcessId
+          parent_process_uid: body.event_data.ParentProcessGuid
+          parent_process_cmd_line: body.event_data.ParentCommandLine
+          parent_process_user_name: body.event_data.ParentUser
+          rule_name: body.event_data.RuleName
+        const:
+          class_uid: 1007
+          class_name: 'Process Activity'
+          category_uid: 1
+          category_name: 'System Activity'
+          activity_id: 1
+          activity_name: Launch
+          type_uid: 100701
+          type_name: 'Process Activity: Launch'
+          severity_id: 1
+          severity: Informational
+          status_id: 1
+          status: Success
+          metadata_version: '1.10.0'
+          metadata_product_name: Sysmon
+          metadata_product_vendor_name: 'Microsoft Sysinternals'
+          device_os_name: Windows
+          device_os_type_id: 100
+        lookup:
+          process_integrity_id: {path: body.event_data.IntegrityLevel, values: {Untrusted: 1, Low: 2, Medium: 3, High: 4, System: 5, AppContainer: 2}}
+      - source: osquery
+        when: {body.name: [pack_endpoint_process_events, pack_endpoint_es_process_events], body.action: [added, snapshot]}
+        map:
+          collected_time: observed_time
+          metadata_log_name: body.name
+          device_hostname: body.decorations.hostname
+          device_uid: body.hostIdentifier
+          device_os_name: body.decorations.os_name
+          device_os_version: body.decorations.os_version
+          device_ip: body.decorations.primary_ip
+          device_hw_serial_number: body.decorations.hardware_serial
+          device_logged_in_user_name: body.decorations.username
+          osquery_action: body.action
+          osquery_counter: body.counter
+          osquery_epoch: body.epoch
+          event_time: {path: body.columns.time, fn: epoch_s}
+          metadata_uid: body.columns.eid
+          osquery_uptime: body.columns.uptime
+          user_name: body.columns.username
+          user_effective_name: body.columns.effective_username
+          user_uid_numeric: body.columns.uid
+          user_gid_numeric: body.columns.gid
+          user_group_name: body.columns.groupname
+          process_auid: body.columns.auid
+          process_euid: body.columns.euid
+          process_egid: body.columns.egid
+          process_suid: body.columns.suid
+          process_sgid: body.columns.sgid
+          process_fsuid: body.columns.fsuid
+          process_fsgid: body.columns.fsgid
+          process_name: {path: body.columns.path, fn: basename}
+          process_path: body.columns.path
+          process_pid: body.columns.pid
+          process_cmd_line: body.columns.cmdline
+          process_working_directory: body.columns.cwd
+          process_env: body.columns.env
+          process_env_count: body.columns.env_count
+          process_syscall: body.columns.syscall
+          process_exit_code: body.columns.exit_code
+          process_file_mode: body.columns.mode
+          process_file_owner_uid: body.columns.owner_uid
+          process_file_owner_gid: body.columns.owner_gid
+          process_file_accessed_time: {path: body.columns.atime, fn: epoch_s}
+          process_file_modified_time: {path: body.columns.mtime, fn: epoch_s}
+          process_file_changed_time: {path: body.columns.ctime, fn: epoch_s}
+          process_file_created_time: {path: body.columns.btime, fn: epoch_s}
+          process_hash_md5: body.columns.md5
+          process_hash_sha1: body.columns.sha1
+          process_hash_sha256: body.columns.sha256
+          process_signing_id: body.columns.signing_id
+          process_team_id: body.columns.team_id
+          process_cdhash: body.columns.cdhash
+          process_codesigning_flags: body.columns.codesigning_flags
+          process_is_platform_binary: body.columns.platform_binary
+          parent_process_name: {path: body.columns.parent_path, fn: basename}
+          parent_process_path: body.columns.parent_path
+          parent_process_pid: body.columns.parent
+          parent_process_cmd_line: body.columns.parent_cmdline
+        const:
+          class_uid: 1007
+          class_name: 'Process Activity'
+          category_uid: 1
+          category_name: 'System Activity'
+          severity_id: 1
+          severity: Informational
+          status_id: 1
+          status: Success
+          metadata_version: '1.10.0'
+          metadata_product_name: osquery
+          metadata_product_vendor_name: osquery
+          metadata_log_provider: osquery
+        lookup:
+          activity_id: {path: body.columns.event_type, values: {exec: 1, fork: 1, exit: 2}, default: 1}
+          activity_name: {path: body.columns.event_type, values: {exec: Launch, fork: Launch, exit: Terminate}, default: Launch}
+          type_uid: {path: body.columns.event_type, values: {exec: 100701, fork: 100701, exit: 100702}, default: 100701}
+          type_name: {path: body.columns.event_type, values: {exec: 'Process Activity: Launch', fork: 'Process Activity: Launch', exit: 'Process Activity: Terminate'}, default: 'Process Activity: Launch'}
+          device_os_type_id: {path: body.decorations.platform, values: {darwin: 300, windows: 100}, default: 200}
+  network_activity:
+    doc: 'Connections and listeners. OCSF Network Activity (4001): Sysmon 3, osquery socket_events and process_open_sockets'
+    partition: [days(event_time)]
+    sort: [event_time]
+    columns:
+      - {name: event_time, type: timestamp, doc: 'When the event happened, UTC'}
+      - {name: collected_time, type: timestamp, doc: 'When the collector read the record (OCSF metadata.logged_time)'}
+      - {name: class_uid, type: int, doc: 'OCSF class, always 4001'}
+      - {name: class_name, type: string, doc: 'OCSF class name, Network Activity'}
+      - {name: category_uid, type: int, doc: 'OCSF category'}
+      - {name: category_name, type: string, doc: 'OCSF category name'}
+      - {name: activity_id, type: int, doc: 'OCSF activity within the class; 99 = other, named in activity_name'}
+      - {name: activity_name, type: string, doc: 'Activity name'}
+      - {name: type_uid, type: bigint, doc: 'class_uid * 100 + activity_id'}
+      - {name: type_name, type: string, doc: 'Class name: activity name'}
+      - {name: severity_id, type: int, doc: 'OCSF severity: 1 informational, 2 low, 3 medium, 4 high'}
+      - {name: severity, type: string, doc: 'Severity name'}
+      - {name: status_id, type: int, doc: '1 success, 2 failure, 0 unknown'}
+      - {name: status, type: string, doc: 'Status name'}
+      - {name: metadata_version, type: string, doc: 'OCSF schema version of the names used'}
+      - {name: metadata_product_name, type: string, doc: 'Product that wrote the event'}
+      - {name: metadata_product_vendor_name, type: string, doc: 'Vendor of that product'}
+      - {name: metadata_log_name, type: string, doc: 'Windows channel, syslog facility, osquery query or directory object kind'}
+      - {name: metadata_log_provider, type: string, doc: 'Windows provider, syslog program or osquery'}
+      - {name: metadata_event_code, type: string, doc: 'Event ID in the source: Windows event ID, or the kind of syslog line'}
+      - {name: metadata_uid, type: string, doc: 'Record ID in the source: event record ID, osquery eid, objectGUID'}
+      - {name: metadata_log_level, type: string, doc: 'Windows event level'}
+      - {name: metadata_log_version, type: int, doc: 'Version of the Windows event layout'}
+      - {name: metadata_task, type: string, doc: 'Windows task category'}
+      - {name: metadata_labels, type: array<string>, doc: 'Windows keywords, such as Audit Failure'}
+      - {name: logger_process_pid, type: bigint, doc: 'Process that wrote the event (Windows execution.process_id, syslog PID)'}
+      - {name: logger_thread_tid, type: bigint, doc: 'Thread that wrote the event'}
+      - {name: message, type: string, doc: 'First line of the rendered message, or the syslog text. Free text, may hold tokens'}
+      - {name: raw_data, type: string, doc: 'Full rendered message. Free text, holds tokens; use detok_text'}
+      - {name: device_hostname, type: string, doc: 'Computer that logged the event'}
+      - {name: device_os_name, type: string, doc: 'Operating system'}
+      - {name: device_os_type_id, type: int, doc: 'OCSF OS type: 100 Windows, 200 Linux, 300 macOS'}
+      - {name: device_os_version, type: string, doc: 'OS version (osquery decoration)'}
+      - {name: device_uid, type: string, doc: 'osquery host identifier (hardware UUID)'}
+      - {name: device_ip, type: string, doc: 'Primary address of the host (osquery decoration)'}
+      - {name: device_hw_serial_number, type: string, doc: 'Hardware serial number (osquery decoration)'}
+      - {name: device_logged_in_user_name, type: string, class: username, doc: 'User logged in at the console when osquery wrote the result; not always the user of the event'}
+      - {name: osquery_action, type: string, doc: 'Differential action, or snapshot'}
+      - {name: osquery_counter, type: bigint, doc: 'osquery query run counter'}
+      - {name: osquery_epoch, type: bigint, doc: 'osquery epoch'}
+      - {name: osquery_uptime, type: bigint, doc: 'Host uptime in seconds at the event'}
+      - {name: user_name, type: string, class: username, doc: 'Account of the process'}
+      - {name: user_uid_numeric, type: bigint, doc: 'Unix UID (audit UID for socket_events)'}
+      - {name: process_name, type: string, doc: 'File name of the process image'}
+      - {name: process_path, type: string, doc: 'Path of the image. May hold a token (C:\Users\<name>)'}
+      - {name: process_pid, type: bigint, doc: 'Process ID'}
+      - {name: process_uid, type: string, doc: 'Sysmon process GUID; unique across reboots'}
+      - {name: process_cmd_line, type: string, doc: 'Command line (open socket snapshot). Free text'}
+      - {name: process_hash_sha256, type: string, doc: 'SHA-256 of the image'}
+      - {name: src_endpoint_ip, type: string, doc: 'Side that opened the connection'}
+      - {name: src_endpoint_port, type: int, doc: 'Its port'}
+      - {name: src_endpoint_hostname, type: string, doc: 'Its host name'}
+      - {name: src_endpoint_svc_name, type: string, doc: 'Service name of the source port'}
+      - {name: dst_endpoint_ip, type: string, doc: 'Side that accepted, or the listening address'}
+      - {name: dst_endpoint_port, type: int, doc: 'Its port'}
+      - {name: dst_endpoint_hostname, type: string, doc: 'Its host name'}
+      - {name: dst_endpoint_svc_name, type: string, doc: 'Service name of the destination port'}
+      - {name: connection_protocol_num, type: int, doc: 'IP protocol number'}
+      - {name: connection_protocol_name, type: string, doc: 'tcp or udp'}
+      - {name: connection_protocol_ver_id, type: int, doc: '4 or 6'}
+      - {name: connection_direction_id, type: int, doc: 'OCSF: 1 inbound, 2 outbound'}
+      - {name: connection_direction, type: string, doc: 'Direction name'}
+      - {name: connection_state, type: string, doc: 'TCP state (snapshot)'}
+      - {name: connection_is_initiated, type: boolean, doc: 'The logging process opened the connection'}
+      - {name: connection_socket_uid, type: string, doc: 'Socket inode'}
+      - {name: connection_fd, type: int, doc: 'File descriptor'}
+      - {name: connection_status_detail, type: string, doc: 'Result of the socket call'}
+      - {name: network_namespace, type: string, doc: 'Linux network namespace'}
+      - {name: rule_name, type: string, doc: 'Sysmon rule that matched'}
+    routes:
+      - source: windows_sysmon
+        when: {body.event_id.id: 3}
+        map:
+          event_time: [body.system_time, time]
+          collected_time: observed_time
+          metadata_log_name: body.channel
+          metadata_log_provider: body.provider.name
+          metadata_event_code: body.event_id.id
+          metadata_uid: body.record_id
+          metadata_log_level: body.level
+          metadata_log_version: body.version
+          metadata_task: body.task
+          metadata_labels: body.keywords
+          logger_process_pid: body.execution.process_id
+          logger_thread_tid: body.execution.thread_id
+          message: {path: body.rendering_info.message, fn: windows_msg}
+          raw_data: body.rendering_info.message
+          device_hostname: body.computer
+          user_name: body.event_data.User
+          process_name: {path: body.event_data.Image, fn: basename}
+          process_path: body.event_data.Image
+          process_pid: body.event_data.ProcessId
+          process_uid: body.event_data.ProcessGuid
+          src_endpoint_ip: body.event_data.SourceIp
+          src_endpoint_port: body.event_data.SourcePort
+          src_endpoint_hostname: body.event_data.SourceHostname
+          src_endpoint_svc_name: body.event_data.SourcePortName
+          dst_endpoint_ip: body.event_data.DestinationIp
+          dst_endpoint_port: body.event_data.DestinationPort
+          dst_endpoint_hostname: body.event_data.DestinationHostname
+          dst_endpoint_svc_name: body.event_data.DestinationPortName
+          connection_protocol_name: body.event_data.Protocol
+          connection_is_initiated: body.event_data.Initiated
+          rule_name: body.event_data.RuleName
+        const:
+          class_uid: 4001
+          class_name: 'Network Activity'
+          category_uid: 4
+          category_name: 'Network Activity'
+          activity_id: 1
+          activity_name: Open
+          type_uid: 400101
+          type_name: 'Network Activity: Open'
+          severity_id: 1
+          severity: Informational
+          status_id: 1
+          status: Success
+          metadata_version: '1.10.0'
+          metadata_product_name: Sysmon
+          metadata_product_vendor_name: 'Microsoft Sysinternals'
+          device_os_name: Windows
+          device_os_type_id: 100
+        lookup:
+          connection_protocol_num: {path: body.event_data.Protocol, values: {tcp: 6, udp: 17}}
+          connection_protocol_ver_id: {path: body.event_data.DestinationIsIpv6, values: {'true': 6, 'false': 4}}
+          connection_direction_id: {path: body.event_data.Initiated, values: {'true': 2, 'false': 1}}
+          connection_direction: {path: body.event_data.Initiated, values: {'true': Outbound, 'false': Inbound}}
+      - source: osquery
+        when: {body.name: pack_endpoint_socket_events, body.columns.action: connect}
+        map:
+          collected_time: observed_time
+          metadata_log_name: body.name
+          device_hostname: body.decorations.hostname
+          device_uid: body.hostIdentifier
+          device_os_name: body.decorations.os_name
+          device_os_version: body.decorations.os_version
+          device_ip: body.decorations.primary_ip
+          device_hw_serial_number: body.decorations.hardware_serial
+          device_logged_in_user_name: body.decorations.username
+          osquery_action: body.action
+          osquery_counter: body.counter
+          osquery_epoch: body.epoch
+          event_time: {path: body.columns.time, fn: epoch_s}
+          metadata_uid: body.columns.eid
+          osquery_uptime: body.columns.uptime
+          user_name: body.columns.username
+          user_uid_numeric: body.columns.auid
+          process_name: {path: body.columns.path, fn: basename}
+          process_path: body.columns.path
+          process_pid: body.columns.pid
+          process_hash_sha256: body.columns.sha256
+          connection_protocol_num: body.columns.protocol
+          connection_fd: body.columns.fd
+          connection_status_detail: body.columns.status
+          src_endpoint_ip: body.columns.local_address
+          src_endpoint_port: body.columns.local_port
+          dst_endpoint_ip: body.columns.remote_address
+          dst_endpoint_port: body.columns.remote_port
+        const:
+          class_uid: 4001
+          class_name: 'Network Activity'
+          category_uid: 4
+          category_name: 'Network Activity'
+          activity_id: 1
+          activity_name: Open
+          type_uid: 400101
+          type_name: 'Network Activity: Open'
+          severity_id: 1
+          severity: Informational
+          metadata_version: '1.10.0'
+          metadata_product_name: osquery
+          metadata_product_vendor_name: osquery
+          metadata_log_provider: osquery
+          connection_is_initiated: true
+          connection_direction_id: 2
+          connection_direction: Outbound
+        lookup:
+          status_id: {path: body.columns.status, values: {succeeded: 1, in_progress: 0, failed: 2, no_client: 0}, default: 0}
+          status: {path: body.columns.status, values: {succeeded: Success, in_progress: Unknown, failed: Failure, no_client: Unknown}, default: Unknown}
+          device_os_type_id: {path: body.decorations.platform, values: {darwin: 300, windows: 100}, default: 200}
+          connection_protocol_name: {path: body.columns.protocol, values: {"6": tcp, "17": udp}}
+          connection_protocol_ver_id: {path: body.columns.family, values: {"2": 4, "10": 6}}
+      - source: osquery
+        when: {body.name: pack_endpoint_socket_events, body.columns.action: accept}
+        map:
+          collected_time: observed_time
+          metadata_log_name: body.name
+          device_hostname: body.decorations.hostname
+          device_uid: body.hostIdentifier
+          device_os_name: body.decorations.os_name
+          device_os_version: body.decorations.os_version
+          device_ip: body.decorations.primary_ip
+          device_hw_serial_number: body.decorations.hardware_serial
+          device_logged_in_user_name: body.decorations.username
+          osquery_action: body.action
+          osquery_counter: body.counter
+          osquery_epoch: body.epoch
+          event_time: {path: body.columns.time, fn: epoch_s}
+          metadata_uid: body.columns.eid
+          osquery_uptime: body.columns.uptime
+          user_name: body.columns.username
+          user_uid_numeric: body.columns.auid
+          process_name: {path: body.columns.path, fn: basename}
+          process_path: body.columns.path
+          process_pid: body.columns.pid
+          process_hash_sha256: body.columns.sha256
+          connection_protocol_num: body.columns.protocol
+          connection_fd: body.columns.fd
+          connection_status_detail: body.columns.status
+          src_endpoint_ip: body.columns.remote_address
+          src_endpoint_port: body.columns.remote_port
+          dst_endpoint_ip: body.columns.local_address
+          dst_endpoint_port: body.columns.local_port
+        const:
+          class_uid: 4001
+          class_name: 'Network Activity'
+          category_uid: 4
+          category_name: 'Network Activity'
+          activity_id: 1
+          activity_name: Open
+          type_uid: 400101
+          type_name: 'Network Activity: Open'
+          severity_id: 1
+          severity: Informational
+          metadata_version: '1.10.0'
+          metadata_product_name: osquery
+          metadata_product_vendor_name: osquery
+          metadata_log_provider: osquery
+          connection_is_initiated: false
+          connection_direction_id: 1
+          connection_direction: Inbound
+        lookup:
+          status_id: {path: body.columns.status, values: {succeeded: 1, in_progress: 0, failed: 2, no_client: 0}, default: 0}
+          status: {path: body.columns.status, values: {succeeded: Success, in_progress: Unknown, failed: Failure, no_client: Unknown}, default: Unknown}
+          device_os_type_id: {path: body.decorations.platform, values: {darwin: 300, windows: 100}, default: 200}
+          connection_protocol_name: {path: body.columns.protocol, values: {"6": tcp, "17": udp}}
+          connection_protocol_ver_id: {path: body.columns.family, values: {"2": 4, "10": 6}}
+      - source: osquery
+        when: {body.name: pack_endpoint_socket_events, body.columns.action: bind}
+        map:
+          collected_time: observed_time
+          metadata_log_name: body.name
+          device_hostname: body.decorations.hostname
+          device_uid: body.hostIdentifier
+          device_os_name: body.decorations.os_name
+          device_os_version: body.decorations.os_version
+          device_ip: body.decorations.primary_ip
+          device_hw_serial_number: body.decorations.hardware_serial
+          device_logged_in_user_name: body.decorations.username
+          osquery_action: body.action
+          osquery_counter: body.counter
+          osquery_epoch: body.epoch
+          event_time: {path: body.columns.time, fn: epoch_s}
+          metadata_uid: body.columns.eid
+          osquery_uptime: body.columns.uptime
+          user_name: body.columns.username
+          user_uid_numeric: body.columns.auid
+          process_name: {path: body.columns.path, fn: basename}
+          process_path: body.columns.path
+          process_pid: body.columns.pid
+          process_hash_sha256: body.columns.sha256
+          connection_protocol_num: body.columns.protocol
+          connection_fd: body.columns.fd
+          connection_status_detail: body.columns.status
+          dst_endpoint_ip: body.columns.local_address
+          dst_endpoint_port: body.columns.local_port
+        const:
+          class_uid: 4001
+          class_name: 'Network Activity'
+          category_uid: 4
+          category_name: 'Network Activity'
+          activity_id: 7
+          activity_name: Listen
+          type_uid: 400107
+          type_name: 'Network Activity: Listen'
+          severity_id: 1
+          severity: Informational
+          metadata_version: '1.10.0'
+          metadata_product_name: osquery
+          metadata_product_vendor_name: osquery
+          metadata_log_provider: osquery
+          connection_is_initiated: false
+          connection_direction_id: 1
+          connection_direction: Inbound
+        lookup:
+          status_id: {path: body.columns.status, values: {succeeded: 1, in_progress: 0, failed: 2, no_client: 0}, default: 0}
+          status: {path: body.columns.status, values: {succeeded: Success, in_progress: Unknown, failed: Failure, no_client: Unknown}, default: Unknown}
+          device_os_type_id: {path: body.decorations.platform, values: {darwin: 300, windows: 100}, default: 200}
+          connection_protocol_name: {path: body.columns.protocol, values: {"6": tcp, "17": udp}}
+          connection_protocol_ver_id: {path: body.columns.family, values: {"2": 4, "10": 6}}
+      - source: osquery
+        when: {body.name: pack_endpoint_process_open_sockets}
+        map:
+          collected_time: observed_time
+          metadata_log_name: body.name
+          device_hostname: body.decorations.hostname
+          device_uid: body.hostIdentifier
+          device_os_name: body.decorations.os_name
+          device_os_version: body.decorations.os_version
+          device_ip: body.decorations.primary_ip
+          device_hw_serial_number: body.decorations.hardware_serial
+          device_logged_in_user_name: body.decorations.username
+          osquery_action: body.action
+          osquery_counter: body.counter
+          osquery_epoch: body.epoch
+          event_time: {path: body.unixTime, fn: epoch_s}
+          user_name: body.columns.username
+          user_uid_numeric: body.columns.uid
+          process_name: body.columns.name
+          process_path: body.columns.path
+          process_pid: body.columns.pid
+          process_hash_sha256: body.columns.sha256
+          connection_protocol_num: body.columns.protocol
+          connection_fd: body.columns.fd
+          process_cmd_line: body.columns.cmdline
+          connection_socket_uid: body.columns.socket
+          src_endpoint_ip: body.columns.local_address
+          src_endpoint_port: body.columns.local_port
+          dst_endpoint_ip: body.columns.remote_address
+          dst_endpoint_port: body.columns.remote_port
+          connection_state: body.columns.state
+          network_namespace: body.columns.net_namespace
+        const:
+          class_uid: 4001
+          class_name: 'Network Activity'
+          category_uid: 4
+          category_name: 'Network Activity'
+          activity_id: 6
+          activity_name: Traffic
+          type_uid: 400106
+          type_name: 'Network Activity: Traffic'
+          severity_id: 1
+          severity: Informational
+          status_id: 1
+          status: Success
+          metadata_version: '1.10.0'
+          metadata_product_name: osquery
+          metadata_product_vendor_name: osquery
+          metadata_log_provider: osquery
+          connection_direction_id: 0
+          connection_direction: Unknown
+        lookup:
+          device_os_type_id: {path: body.decorations.platform, values: {darwin: 300, windows: 100}, default: 200}
+          connection_protocol_name: {path: body.columns.protocol, values: {"6": tcp, "17": udp}}
+          connection_protocol_ver_id: {path: body.columns.family, values: {"2": 4, "10": 6}}
+  account_change:
+    doc: 'Accounts created, changed, locked, deleted, added to groups. OCSF Account Change (3001): Security 4720, 4722, 4725, 4726, 4732, 4740; useradd, usermod, userdel'
+    partition: [days(event_time)]
+    sort: [event_time]
+    columns:
+      - {name: event_time, type: timestamp, doc: 'When the event happened, UTC'}
+      - {name: collected_time, type: timestamp, doc: 'When the collector read the record (OCSF metadata.logged_time)'}
+      - {name: class_uid, type: int, doc: 'OCSF class, always 3001'}
+      - {name: class_name, type: string, doc: 'OCSF class name, Account Change'}
+      - {name: category_uid, type: int, doc: 'OCSF category'}
+      - {name: category_name, type: string, doc: 'OCSF category name'}
+      - {name: activity_id, type: int, doc: 'OCSF activity within the class; 99 = other, named in activity_name'}
+      - {name: activity_name, type: string, doc: 'Activity name'}
+      - {name: type_uid, type: bigint, doc: 'class_uid * 100 + activity_id'}
+      - {name: type_name, type: string, doc: 'Class name: activity name'}
+      - {name: severity_id, type: int, doc: 'OCSF severity: 1 informational, 2 low, 3 medium, 4 high'}
+      - {name: severity, type: string, doc: 'Severity name'}
+      - {name: status_id, type: int, doc: '1 success, 2 failure, 0 unknown'}
+      - {name: status, type: string, doc: 'Status name'}
+      - {name: metadata_version, type: string, doc: 'OCSF schema version of the names used'}
+      - {name: metadata_product_name, type: string, doc: 'Product that wrote the event'}
+      - {name: metadata_product_vendor_name, type: string, doc: 'Vendor of that product'}
+      - {name: metadata_log_name, type: string, doc: 'Windows channel, syslog facility, osquery query or directory object kind'}
+      - {name: metadata_log_provider, type: string, doc: 'Windows provider, syslog program or osquery'}
+      - {name: metadata_event_code, type: string, doc: 'Event ID in the source: Windows event ID, or the kind of syslog line'}
+      - {name: metadata_uid, type: string, doc: 'Record ID in the source: event record ID, osquery eid, objectGUID'}
+      - {name: metadata_log_level, type: string, doc: 'Windows event level'}
+      - {name: metadata_log_version, type: int, doc: 'Version of the Windows event layout'}
+      - {name: metadata_task, type: string, doc: 'Windows task category'}
+      - {name: metadata_labels, type: array<string>, doc: 'Windows keywords, such as Audit Failure'}
+      - {name: logger_process_pid, type: bigint, doc: 'Process that wrote the event (Windows execution.process_id, syslog PID)'}
+      - {name: logger_thread_tid, type: bigint, doc: 'Thread that wrote the event'}
+      - {name: message, type: string, doc: 'First line of the rendered message, or the syslog text. Free text, may hold tokens'}
+      - {name: raw_data, type: string, doc: 'Full rendered message. Free text, holds tokens; use detok_text'}
+      - {name: metadata_correlation_uid, type: string, doc: 'Windows correlation activity ID'}
+      - {name: syslog_priority, type: int, doc: 'Syslog PRI value'}
+      - {name: syslog_facility, type: int, doc: 'Syslog facility number'}
+      - {name: syslog_structured_data, type: string, doc: 'RFC 5424 structured data, JSON'}
+      - {name: device_hostname, type: string, doc: 'Computer that logged the event'}
+      - {name: device_os_name, type: string, doc: 'Operating system'}
+      - {name: device_os_type_id, type: int, doc: 'OCSF OS type: 100 Windows, 200 Linux, 300 macOS'}
+      - {name: user_name, type: string, class: username, doc: 'Account that was changed; the member for group changes: logon name'}
+      - {name: user_sid, type: string, class: sid, doc: 'Account that was changed; the member for group changes: Windows SID; join to user_directory.user_sid_idx'}
+      - {name: user_domain, type: string, doc: 'Domain of the user as logged'}
+      - {name: user_account_type, type: string, doc: 'What the SID resolved to: User, WellKnownGroup, Alias'}
+      - {name: user_uid_numeric, type: bigint, doc: 'Unix UID of the new account'}
+      - {name: user_gid_numeric, type: bigint, doc: 'Unix GID of the new account'}
+      - {name: user_full_name, type: string, class: person_name, doc: 'Display name given to the account'}
+      - {name: user_principal_name, type: string, class: username, doc: 'User principal name; same index as the logon name'}
+      - {name: user_ldap_dn, type: string, doc: 'Distinguished name of the member; the CN is a token'}
+      - {name: user_home_directory, type: string, doc: 'Home directory. May hold a token'}
+      - {name: user_home_drive, type: string, doc: 'Home drive'}
+      - {name: user_script_path, type: string, doc: 'Logon script'}
+      - {name: user_profile_path, type: string, doc: 'Profile path. May hold a token'}
+      - {name: user_shell, type: string, doc: 'Login shell'}
+      - {name: user_workstations, type: string, doc: 'Computers the user may log on to'}
+      - {name: user_primary_group_uid, type: string, doc: 'Primary group RID'}
+      - {name: user_sid_history, type: string, class: sid, doc: 'SID in a previous domain'}
+      - {name: user_password_last_set, type: string, doc: 'As logged, in the locale of the DC; %%1794 = never'}
+      - {name: user_account_expires, type: string, doc: 'As logged; %%1794 = never'}
+      - {name: user_logon_hours, type: string, doc: 'As logged; %%1797 = all'}
+      - {name: user_account_control, type: array<string>, doc: 'Account control changes, as message IDs'}
+      - {name: user_account_control_old, type: string, doc: 'Old UAC value, hex'}
+      - {name: user_account_control_new, type: string, doc: 'New UAC value, hex'}
+      - {name: changed_attribute, type: string, doc: 'usermod: what changed'}
+      - {name: old_value, type: string, doc: 'usermod: old value'}
+      - {name: new_value, type: string, doc: 'usermod: new value'}
+      - {name: group_name, type: string, doc: 'Group the account was added to'}
+      - {name: group_sid, type: string, class: sid, doc: 'SID of the group; clear for built-in groups'}
+      - {name: group_domain, type: string, doc: 'Domain of the group'}
+      - {name: actor_user_name, type: string, class: username, doc: 'Administrator or service that made the change: logon name'}
+      - {name: actor_user_sid, type: string, class: sid, doc: 'Administrator or service that made the change: Windows SID'}
+      - {name: actor_user_domain, type: string, doc: 'Domain of the acting user'}
+      - {name: actor_session_uid, type: string, doc: 'Logon ID of the acting user, hex'}
+      - {name: src_endpoint_hostname, type: string, doc: '4740: computer the failed logons came from'}
+      - {name: src_terminal, type: string, doc: 'useradd: terminal'}
+    routes:
+      - source: windows_security
+        when: {body.event_id.id: [4720, 4722, 4725, 4726]}
+        map:
+          event_time: [body.system_time, time]
+          collected_time: observed_time
+          metadata_log_name: body.channel
+          metadata_log_provider: body.provider.name
+          metadata_event_code: body.event_id.id
+          metadata_uid: body.record_id
+          metadata_log_level: body.level
+          metadata_log_version: body.version
+          metadata_task: body.task
+          metadata_labels: body.keywords
+          logger_process_pid: body.execution.process_id
+          logger_thread_tid: body.execution.thread_id
+          message: {path: body.rendering_info.message, fn: windows_msg}
+          raw_data: body.rendering_info.message
+          device_hostname: body.computer
+          metadata_correlation_uid: body.correlation.activity_id
+          actor_user_name: body.event_data.SubjectUserName
+          actor_user_sid: body.event_data.SubjectUserSid
+          actor_user_domain: body.event_data.SubjectDomainName
+          actor_session_uid: body.event_data.SubjectLogonId
+          user_name: body.event_data.TargetUserName
+          user_sid: body.event_data.TargetSid
+          user_domain: body.event_data.TargetDomainName
+          user_account_type: body.event_data.TargetSid_Type
+          user_full_name: body.event_data.DisplayName
+          user_principal_name: body.event_data.UserPrincipalName
+          user_home_directory: body.event_data.HomeDirectory
+          user_home_drive: body.event_data.HomePath
+          user_script_path: body.event_data.ScriptPath
+          user_profile_path: body.event_data.ProfilePath
+          user_workstations: body.event_data.UserWorkstations
+          user_primary_group_uid: body.event_data.PrimaryGroupId
+          user_sid_history: body.event_data.SidHistory
+          user_password_last_set: body.event_data.PasswordLastSet
+          user_account_expires: body.event_data.AccountExpires
+          user_logon_hours: body.event_data.LogonHours
+          user_account_control: {path: body.event_data.UserAccountControl, fn: split_lines}
+          user_account_control_old: body.event_data.OldUacValue
+          user_account_control_new: body.event_data.NewUacValue
+        const:
+          class_uid: 3001
+          class_name: 'Account Change'
+          category_uid: 3
+          category_name: 'Identity & Access Management'
+          severity_id: 1
+          severity: Informational
+          status_id: 1
+          status: Success
+          metadata_version: '1.10.0'
+          metadata_product_name: 'Windows Security Auditing'
+          metadata_product_vendor_name: Microsoft
+          device_os_name: Windows
+          device_os_type_id: 100
+        lookup:
+          activity_id: {path: body.event_id.id, values: {"4720": 1, "4722": 2, "4725": 5, "4726": 6}, default: 99}
+          activity_name: {path: body.event_id.id, values: {"4720": Create, "4722": Enable, "4725": Disable, "4726": Delete}, default: Other}
+          type_uid: {path: body.event_id.id, values: {"4720": 300101, "4722": 300102, "4725": 300105, "4726": 300106}, default: 300199}
+          type_name: {path: body.event_id.id, values: {"4720": 'Account Change: Create', "4722": 'Account Change: Enable', "4725": 'Account Change: Disable', "4726": 'Account Change: Delete'}, default: 'Account Change: Other'}
+      - source: windows_security
+        when: {body.event_id.id: 4740}
+        map:
+          event_time: [body.system_time, time]
+          collected_time: observed_time
+          metadata_log_name: body.channel
+          metadata_log_provider: body.provider.name
+          metadata_event_code: body.event_id.id
+          metadata_uid: body.record_id
+          metadata_log_level: body.level
+          metadata_log_version: body.version
+          metadata_task: body.task
+          metadata_labels: body.keywords
+          logger_process_pid: body.execution.process_id
+          logger_thread_tid: body.execution.thread_id
+          message: {path: body.rendering_info.message, fn: windows_msg}
+          raw_data: body.rendering_info.message
+          device_hostname: body.computer
+          actor_user_name: body.event_data.SubjectUserName
+          actor_user_sid: body.event_data.SubjectUserSid
+          actor_user_domain: body.event_data.SubjectDomainName
+          actor_session_uid: body.event_data.SubjectLogonId
+          user_name: body.event_data.TargetUserName
+          user_sid: body.event_data.TargetSid
+          user_account_type: body.event_data.TargetSid_Type
+          src_endpoint_hostname: body.event_data.TargetDomainName
+        const:
+          class_uid: 3001
+          class_name: 'Account Change'
+          category_uid: 3
+          category_name: 'Identity & Access Management'
+          activity_id: 9
+          activity_name: Lock
+          type_uid: 300109
+          type_name: 'Account Change: Lock'
+          severity_id: 3
+          severity: Medium
+          status_id: 1
+          status: Success
+          metadata_version: '1.10.0'
+          metadata_product_name: 'Windows Security Auditing'
+          metadata_product_vendor_name: Microsoft
+          device_os_name: Windows
+          device_os_type_id: 100
+      - source: windows_security
+        when: {body.event_id.id: 4732}
+        map:
+          event_time: [body.system_time, time]
+          collected_time: observed_time
+          metadata_log_name: body.channel
+          metadata_log_provider: body.provider.name
+          metadata_event_code: body.event_id.id
+          metadata_uid: body.record_id
+          metadata_log_level: body.level
+          metadata_log_version: body.version
+          metadata_task: body.task
+          metadata_labels: body.keywords
+          logger_process_pid: body.execution.process_id
+          logger_thread_tid: body.execution.thread_id
+          message: {path: body.rendering_info.message, fn: windows_msg}
+          raw_data: body.rendering_info.message
+          device_hostname: body.computer
+          actor_user_name: body.event_data.SubjectUserName
+          actor_user_sid: body.event_data.SubjectUserSid
+          actor_user_domain: body.event_data.SubjectDomainName
+          actor_session_uid: body.event_data.SubjectLogonId
+          user_name: body.event_data.MemberSid_Account
+          user_sid: body.event_data.MemberSid
+          user_domain: body.event_data.MemberSid_Domain
+          user_account_type: body.event_data.MemberSid_Type
+          user_ldap_dn: body.event_data.MemberName
+          group_name: body.event_data.TargetUserName
+          group_sid: body.event_data.TargetSid
+          group_domain: body.event_data.TargetDomainName
+        const:
+          class_uid: 3001
+          class_name: 'Account Change'
+          category_uid: 3
+          category_name: 'Identity & Access Management'
+          activity_id: 99
+          activity_name: 'Group Member Added'
+          type_uid: 300199
+          type_name: 'Account Change: Group Member Added'
+          severity_id: 2
+          severity: Low
+          status_id: 1
+          status: Success
+          metadata_version: '1.10.0'
+          metadata_product_name: 'Windows Security Auditing'
+          metadata_product_vendor_name: Microsoft
+          device_os_name: Windows
+          device_os_type_id: 100
+      - source: syslog
+        when: {attributes.event_kind: [useradd, userdel, usermod_group, usermod_lock, usermod_change]}
+        map:
+          event_time: time
+          collected_time: observed_time
+          metadata_log_name: attributes.facility_text
+          metadata_log_provider: attributes.appname
+          metadata_event_code: attributes.event_kind
+          logger_process_pid: attributes.proc_id
+          message: body.message
+          raw_data: body.message
+          device_hostname: attributes.hostname
+          syslog_priority: attributes.priority
+          syslog_facility: attributes.facility
+          syslog_structured_data: {path: attributes.structured_data, fn: json}
+          user_name: attributes.user
+          user_uid_numeric: attributes.uid
+          user_gid_numeric: attributes.gid
+          user_home_directory: attributes.home
+          user_shell: attributes.shell
+          src_terminal: attributes.from
+          group_name: attributes.group
+          changed_attribute: attributes.changed
+          old_value: attributes.old_value
+          new_value: attributes.new_value
+        const:
+          class_uid: 3001
+          class_name: 'Account Change'
+          category_uid: 3
+          category_name: 'Identity & Access Management'
+          severity_id: 1
+          severity: Informational
+          status_id: 1
+          status: Success
+          metadata_version: '1.10.0'
+          metadata_product_name: 'OpenSSH / sudo / shadow-utils'
+          metadata_product_vendor_name: Linux
+          device_os_name: Linux
+          device_os_type_id: 200
+        lookup:
+          activity_id: {path: attributes.event_kind, values: {useradd: 1, userdel: 6, usermod_group: 99, usermod_lock: 9, usermod_change: 99}, default: 99}
+          activity_name: {path: attributes.event_kind, values: {useradd: Create, userdel: Delete, usermod_group: 'Group Member Added', usermod_lock: Lock, usermod_change: 'Account Modified'}, default: Other}
+          type_uid: {path: attributes.event_kind, values: {useradd: 300101, userdel: 300106, usermod_group: 300199, usermod_lock: 300109, usermod_change: 300199}, default: 300199}
+          type_name: {path: attributes.event_kind, values: {useradd: 'Account Change: Create', userdel: 'Account Change: Delete', usermod_group: 'Account Change: Group Member Added', usermod_lock: 'Account Change: Lock', usermod_change: 'Account Change: Account Modified'}, default: 'Account Change: Other'}
+  user_directory:
+    doc: 'Active Directory users: the SID to account lookup, one row per exported version. OCSF User Inventory Info (5003)'
+    partition: [months(event_time)]
+    sort: [user_sid, valid_from]
+    columns:
+      - {name: event_time, type: timestamp, doc: 'When the event happened, UTC'}
+      - {name: collected_time, type: timestamp, doc: 'When the collector read the record (OCSF metadata.logged_time)'}
+      - {name: class_uid, type: int, doc: 'OCSF class, always 5003'}
+      - {name: class_name, type: string, doc: 'OCSF class name, User Inventory Info'}
+      - {name: category_uid, type: int, doc: 'OCSF category'}
+      - {name: category_name, type: string, doc: 'OCSF category name'}
+      - {name: activity_id, type: int, doc: 'OCSF activity within the class; 99 = other, named in activity_name'}
+      - {name: activity_name, type: string, doc: 'Activity name'}
+      - {name: type_uid, type: bigint, doc: 'class_uid * 100 + activity_id'}
+      - {name: type_name, type: string, doc: 'Class name: activity name'}
+      - {name: severity_id, type: int, doc: 'OCSF severity: 1 informational, 2 low, 3 medium, 4 high'}
+      - {name: severity, type: string, doc: 'Severity name'}
+      - {name: status_id, type: int, doc: '1 success, 2 failure, 0 unknown'}
+      - {name: status, type: string, doc: 'Status name'}
+      - {name: metadata_version, type: string, doc: 'OCSF schema version of the names used'}
+      - {name: metadata_product_name, type: string, doc: 'Product that wrote the event'}
+      - {name: metadata_product_vendor_name, type: string, doc: 'Vendor of that product'}
+      - {name: metadata_log_name, type: string, doc: 'Windows channel, syslog facility, osquery query or directory object kind'}
+      - {name: metadata_log_provider, type: string, doc: 'Windows provider, syslog program or osquery'}
+      - {name: metadata_event_code, type: string, doc: 'Event ID in the source: Windows event ID, or the kind of syslog line'}
+      - {name: metadata_uid, type: string, doc: 'Record ID in the source: event record ID, osquery eid, objectGUID'}
+      - {name: device_hostname, type: string, doc: 'Domain controller the export was read from'}
+      - {name: user_name, type: string, class: username, doc: sAMAccountName}
+      - {name: user_sid, type: string, class: sid, doc: 'objectSid; join key for events'}
+      - {name: user_principal_name, type: string, class: username, doc: 'userPrincipalName; same index as user_name'}
+      - {name: user_full_name, type: string, class: person_name, doc: displayName}
+      - {name: user_given_name, type: string, class: person_name, doc: givenName}
+      - {name: user_surname, type: string, class: person_name, doc: sn}
+      - {name: user_email_addr, type: string, class: email, doc: mail}
+      - {name: user_email_aliases, type: array<string>, doc: 'proxyAddresses; each holds an email token'}
+      - {name: user_uid_alt, type: string, doc: objectGUID}
+      - {name: user_domain, type: string, doc: 'Active Directory domain'}
+      - {name: user_ldap_dn, type: string, doc: 'distinguishedName; the CN is a person_name token'}
+      - {name: user_manager_dn, type: string, doc: 'manager; the CN is a person_name token, its index equals the manager''s user_full_name_idx'}
+      - {name: user_department, type: string, doc: department}
+      - {name: user_job_title, type: string, doc: title}
+      - {name: user_company, type: string, doc: company}
+      - {name: user_office_location, type: string, doc: physicalDeliveryOfficeName}
+      - {name: user_employee_type, type: string, doc: employeeType}
+      - {name: user_type_id, type: int, doc: 'OCSF: 1 user, 4 service'}
+      - {name: user_type, type: string, doc: 'User type name'}
+      - {name: user_account_control, type: int, doc: 'userAccountControl bit field'}
+      - {name: user_account_enabled, type: boolean, doc: 'From userAccountControl'}
+      - {name: user_admin_count, type: int, doc: 'adminCount: 1 if ever in a protected group'}
+      - {name: user_created_time, type: timestamp, doc: whenCreated}
+      - {name: user_changed_time, type: timestamp, doc: whenChanged}
+      - {name: user_password_last_set_time, type: timestamp, doc: pwdLastSet}
+      - {name: user_last_logon_time, type: timestamp, doc: 'lastLogonTimestamp; replicated with up to 14 days delay'}
+      - {name: user_account_expires_time, type: timestamp, doc: accountExpires}
+      - {name: user_bad_password_count, type: int, doc: 'badPwdCount on this DC'}
+      - {name: user_logon_count, type: int, doc: 'logonCount on this DC'}
+      - {name: user_primary_group_uid, type: string, doc: primaryGroupID}
+      - {name: user_home_directory, type: string, doc: 'homeDirectory. Holds a token'}
+      - {name: user_home_drive, type: string, doc: homeDrive}
+      - {name: user_script_path, type: string, doc: scriptPath}
+      - {name: user_groups, type: array<string>, doc: memberOf}
+      - {name: user_service_principal_names, type: array<string>, doc: servicePrincipalName}
+      - {name: user_sid_history, type: array<string>, doc: 'sIDHistory; each a sid token'}
+      - {name: valid_from, type: timestamp, doc: 'This version of the account is valid from here (whenChanged). As-of join: latest valid_from not after event_time'}
+    routes:
+      - source: active_directory
+        when: {body.sAMAccountType: 805306368}
+        map:
+          event_time: body.exportedAt
+          collected_time: observed_time
+          metadata_uid: body.objectGUID
+          device_hostname: body.exportServer
+          user_name: body.sAMAccountName
+          user_sid: body.objectSid
+          user_principal_name: body.userPrincipalName
+          user_full_name: body.displayName
+          user_given_name: body.givenName
+          user_surname: body.sn
+          user_email_addr: body.mail
+          user_email_aliases: body.proxyAddresses
+          user_uid_alt: body.objectGUID
+          user_ldap_dn: body.distinguishedName
+          user_manager_dn: body.manager
+          user_department: body.department
+          user_job_title: body.title
+          user_company: body.company
+          user_office_location: body.physicalDeliveryOfficeName
+          user_employee_type: body.employeeType
+          user_account_control: body.userAccountControl
+          user_admin_count: body.adminCount
+          user_created_time: body.whenCreated
+          user_changed_time: body.whenChanged
+          user_password_last_set_time: body.pwdLastSet
+          user_last_logon_time: body.lastLogonTimestamp
+          user_account_expires_time: body.accountExpires
+          user_bad_password_count: body.badPwdCount
+          user_logon_count: body.logonCount
+          user_primary_group_uid: body.primaryGroupID
+          user_home_directory: body.homeDirectory
+          user_home_drive: body.homeDrive
+          user_script_path: body.scriptPath
+          user_groups: body.memberOf
+          user_service_principal_names: body.servicePrincipalName
+          user_sid_history: body.sIDHistory
+          valid_from: body.whenChanged
+        const:
+          class_uid: 5003
+          class_name: 'User Inventory Info'
+          category_uid: 5
+          category_name: Discovery
+          activity_id: 2
+          activity_name: Collect
+          type_uid: 500302
+          type_name: 'User Inventory Info: Collect'
+          severity_id: 1
+          severity: Informational
+          status_id: 1
+          status: Success
+          metadata_version: '1.10.0'
+          metadata_product_name: 'Active Directory'
+          metadata_product_vendor_name: Microsoft
+          metadata_log_name: user
+          metadata_log_provider: 'Active Directory'
+          metadata_event_code: user_export
+          user_domain: CORP
+        lookup:
+          user_type_id: {path: body.employeeType, values: {Employee: 1, Contractor: 1, Service: 4}, default: 0}
+          user_type: {path: body.employeeType, values: {Employee: User, Contractor: User, Service: Service}, default: Unknown}
+          user_account_enabled: {path: body.userAccountControl, values: {"512": true, "66048": true, "544": true, "262656": true, "514": false, "66050": false, "546": false}}
