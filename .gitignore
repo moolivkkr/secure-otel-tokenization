@@ -5,3 +5,5 @@ _build/
 coverage.out
 agent_state/tmp/
 .DS_Store
+lakehouse/.demo/
+__pycache__/

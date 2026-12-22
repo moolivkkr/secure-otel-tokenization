@@ -4,10 +4,11 @@
 # stack.sh verify   show that S3 credentials reach only what they should
 #
 # Per tenant two S3 users: <tenant>-spark owns the bucket, <tenant>-collector may only write under
-# landing/. Keys are random, made on first `up`, and live in _build/lakehouse/*.env (git-ignored).
+# landing/. Keys are random, made on first `up`, and live in
+# $LAKE_STATE/*.env (default _build/lakehouse, git-ignored). LAKE_STATE must be an absolute path.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
-state="$here/../_build/lakehouse"
+state="${LAKE_STATE:-$here/../_build/lakehouse}"
 export PATH="/Applications/Docker.app/Contents/Resources/bin:$PATH"
 url="http://127.0.0.1:${LAKE_S3_PORT:-18600}"
 tenants="endpoint payments"

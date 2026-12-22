@@ -27,7 +27,7 @@ mkdir -p "$work"
 
 # Only the tenant collector's keys: never the user's AWS profile or instance metadata.
 unset AWS_SESSION_TOKEN AWS_PROFILE
-set -a; . "$build/lakehouse/$tenant-collector.env"; set +a
+set -a; . "${LAKE_STATE:-$build/lakehouse}/$tenant-collector.env"; set +a
 export AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_CONFIG_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
 "$build/lakehouse-dev/otelcol-lakehouse-dev" --config "$work/collector.yaml" >"$work/collector.log" 2>&1 &
 pid=$!
