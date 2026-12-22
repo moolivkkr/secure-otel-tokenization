@@ -36,14 +36,16 @@ trap 'kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true' EXIT
 total() { # sum of one counter over its label sets
   curl -fs "http://127.0.0.1:$metrics/metrics" | awk -v m="$1" 'index($1, m) == 1 {s += $2} END {printf "%d", s}'
 }
-stable=0 last=-1 read=0 sent=0
-for _ in $(seq 1 600); do
+stable=0 last=-1 read=0 sent=0 before="" idle=0
+while [ $idle -lt 120 ]; do # give up after 2 minutes without progress
   kill -0 $pid 2>/dev/null || { echo "collector stopped early; see $work/collector.log" >&2; exit 1; }
   read=$(total otelcol_receiver_accepted_log_records || echo 0)
   sent=$(total otelcol_exporter_sent_log_records || echo 0)
   if [ "$read" -gt 0 ] && [ "$read" = "$sent" ] && [ "$read" = "$last" ]; then stable=$((stable + 1)); else stable=0; fi
   [ $stable -ge 4 ] && break
   last=$read
+  [ "$read $sent" = "$before" ] && idle=$((idle + 1)) || idle=0
+  before="$read $sent"
   sleep 1
 done
 curl -fs "http://127.0.0.1:$metrics/metrics" >"$work/metrics.txt" || true
