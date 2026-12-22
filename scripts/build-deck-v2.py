@@ -139,16 +139,16 @@ def keyflow(n):
             '<h2>Data keys travel one way: the agent seals, only the detokenization service opens</h2>'
             '<div class="kf">'
             '<div class="zone"><h3>Endpoint agent</h3>'
-            '<p class="small">Creates its own data key for each class: random AES-256, in memory only, never written to disk.</p>'
-            '<p class="small"><b>Holds:</b> the class’s public key, the index key, its own data keys.</p>'
+            '<p class="small">Creates its own data key per class (AES-256, memory only) and seals it with ML-KEM-1024 + P-384.</p>'
+            '<p class="small"><b>Holds:</b> the class’s public key, the index key, its own data keys. No AWS credentials.</p>'
             '<p class="small"><b>Cannot:</b> open any token, its own included.</p></div>'
             '<div class="flows">'
             + flow("①", "Public key and index key for the class", "At start and at each rotation", left=True)
             + flow("②", "Data key, sealed to that public key", "Registered before its first token")
             + '</div>'
             '<div class="zone svc"><h3>Detokenization service</h3>'
-            '<p class="small">Accepts a sealed key only if it opens with the service’s private key and was sent by the agent it names.</p>'
-            '<p class="small"><b>Holds:</b> the private keys, the registry of sealed data keys, the audit log.</p>'
+            '<p class="small">Opens a sealed key only through <b>AWS KMS</b>, which holds both private halves; they never leave it.</p>'
+            '<p class="small"><b>Holds:</b> the registry of sealed data keys and the audit log. No private key on disk.</p>'
             '<p class="small"><b>Only place</b> a data key is ever opened.</p></div>'
             '</div>'
             '<div class="fprow">'
@@ -156,19 +156,49 @@ def keyflow(n):
             '<p class="arrow">→</p>'
             '<div class="fpbox"><h3>Gateway and destinations</h3><p class="small">SIEM and log stores hold tokens. No key of any kind.</p></div>'
             '<p class="arrow">→</p>'
-            '<div class="fpbox dk"><h3>④ Reveal, on request</h3><p class="small">An analyst sends one token to the service. Two slides on.</p></div>'
+            f'<div class="fpbox dk"><h3>④ Reveal, on request</h3><p class="small">An analyst sends one token to the service: slide {n + 3}.</p></div>'
             '</div>'
-            '<p class="callout"><b>The agent never retrieves a data key; it creates one.</b> A data key is retrieved and opened only inside the detokenization service, and only for an authorized reveal. '
-            'Key traffic is about 1 ms per class at start and rotation, never per record.</p>')
+            '<p class="callout"><b>The agent never retrieves a data key; it creates one.</b> Only the sealed copy travels. It is opened only through KMS, by the detokenization service, for an authorized reveal. '
+            'Laptops and EC2 work the same: agents never call KMS.</p>')
     notes = ("KEY MESSAGE: Keys move in one direction. The agent can seal values but can never open them; only the detokenization service can.\n"
              "- ① At start, and again at each rotation, the agent asks the service for each class’s public key and the index key. That is the only key the agent ever retrieves, and it is public.\n"
-             "- ② The agent creates a random data key in memory, seals it to the class’s public key, and registers the sealed copy with the service before it makes its first token. The service checks that it opens and that the sending agent is the one named on it.\n"
+             "- ② The agent creates a random data key in memory, seals it to the class’s public key with HPKE (hybrid ML-KEM-1024 + P-384), and registers the sealed copy before it makes its first token. The service checks that it opens and that the sending agent is the one named on it.\n"
+             "- The private halves are AWS KMS keys. Agents never call KMS and hold no AWS credentials, which is why the same design works on laptops and workstations as on EC2.\n"
              "- ③ Telemetry carries tokens only. Each token carries the ID of the data key that made it, which is how the service finds the key later.\n"
              "- ④ Reveal is the only time a data key is opened; the next slides cover rotation, then reveal.\n"
              "- Cost, measured in the development environment in October: 0.90 ms to fetch a class’s keys, 0.84 ms to register a data key. About 30 registrations per agent a day, about 8 KB of registry.\n"
              "IF ASKED, why is the index key on the agent? It makes equal values produce equal tokens across the fleet, so analysts can correlate without revealing. The trade-off: someone who has taken over an agent could test guessed values against tokens. Per-tenant index keys bound that to one tenant.\n"
-             "IF ASKED, where do the private keys live? In the detokenization service only. Moving them into a managed key store is part of the production plan.")
+             "IF ASKED, why not a symmetric KMS key and GenerateDataKey? Then the plain data key would travel from KMS through the service to every agent, and ‘the agent cannot reveal’ would rest on IAM policy. With a public key on the agent, the plain data key never leaves it and the agent cannot reveal by construction.")
     return sec("keyflow", body, notes, n, "internal/tokencrypto, services/detokenizer; timings: technical specification §12")
+
+
+def crypto(n):
+    rows = [
+        ("PII inside tokens", "AES-256-GCM, new data key every 4 h", "Agent memory only", "Yes"),
+        ("Index for equal values", "HMAC-SHA256", "Agent memory; KMS ciphertext at rest", "Yes"),
+        ("Sealing data keys", "HPKE, hybrid ML-KEM-1024 + P-384", "Both private halves in AWS KMS", "Yes"),
+        ("Links to the detokenization service", "TLS 1.3, SecP384r1MLKEM1024 only", "Session only", "Yes"),
+        ("Agent to gateway (OTLP)", "TLS 1.3, X25519MLKEM768", "Session only; tokens only", "Yes; below P-384 *"),
+    ]
+    trs = "".join(f'<tr><td><b>{E(a)}</b></td><td>{E(b)}</td><td>{E(c)}</td><td>{E(d)}</td></tr>' for a, b, c, d in rows)
+    body = ('<p class="eyebrow">How tokenization works · cryptography</p>'
+            '<h2>Everything that protects stored data is quantum-safe, and no private key leaves KMS</h2>'
+            '<table class="st"><tr><th width="24%">Protects</th><th width="28%">Algorithm</th><th width="28%">Where the secret lives</th><th width="20%">Quantum-safe</th></tr>'
+            f'{trs}</table>'
+            '<div class="cards">'
+            '<div class="card"><h3>Harvest now, decrypt later</h3><p class="small">Sealed keys are kept for years; a copied registry must stay closed.</p></div>'
+            '<div class="card"><h3>Data key never travels</h3><p class="small">Sealed on the agent; agents need no AWS credentials.</p></div>'
+            '<div class="card"><h3>AWS check in test plan</h3><p class="small">Unwrap tested on an in-memory KMS; the emulator lacks ML-KEM.</p></div>'
+            '</div>'
+            '<p class="small">* The upstream collector’s TLS settings offer no P-384 hybrid yet; this link carries no PII and no keys.</p>')
+    notes = ("KEY MESSAGE: Values are encrypted with AES-256, data keys are sealed with a hybrid post-quantum scheme, and the private keys live only in AWS KMS.\n"
+             "- AES-256 keeps about 128-bit strength against a quantum computer and is the NSA CNSA 2.0 bulk cipher. There is no AES-512; 256 is the largest key size.\n"
+             "- The quantum risk is the key that seals data keys. X25519 and RSA would fall to a quantum computer; ML-KEM-1024 is NIST’s post-quantum standard (FIPS 203), paired with P-384 so the seal holds if either half holds.\n"
+             "- Both private halves are KMS keys: unwrapping calls KMS Decapsulate and DeriveSharedSecret. Only the detokenization service’s role may call them.\n"
+             "- Cost: a sealed data key is 1.7 KB instead of 80 bytes; sealing takes 0.33 ms once per class every 4 hours, so the record path does not change.\n"
+             "- Old keys sealed with X25519 still open, so the switch needs no migration.\n"
+             "IF ASKED, is the hybrid standard final? It comes from an IETF draft (draft-ietf-hpke-pq), so its wire format may change. Every registry entry records its algorithm, so a change is a version rotation.")
+    return sec("crypto", body, notes, n, "internal/tokencrypto, internal/kmskeys, services/detokenizer/tlsconf.go")
 
 
 def keyrotate(n):
@@ -187,14 +217,17 @@ def keyrotate(n):
             '</div>'
             '<div class="cards">'
             '<div class="card"><h3>Outage, tested</h3><p class="small">Service stopped for 130 s across a rotation, with 1-minute keys: 12,002 of 12,002 records arrived, 0 masked, every token’s key in the registry.</p></div>'
-            '<div class="card"><h3>Rotation under load, tested</h3><p class="small">15,002 of 15,002 records across a certificate and key rotation. A leaked data key exposes one agent, one class, at most one 4-hour window.</p></div>'
+            '<div class="card"><h3>Rotation under load, tested</h3><p class="small">15,002 of 15,002 records across a certificate and key rotation. A leaked data key exposes one agent, one class, one 4-hour window.</p></div>'
+            '<div class="card"><h3>Master keys: by version</h3><p class="small">A new version is a new pair of KMS keys; agents switch at their next data-key rotation. Old versions stay until their tokens’ retention ends.</p></div>'
             '</div>')
     notes = ("KEY MESSAGE: Rotation never waits on the network, and a key-service outage costs nothing for a day; after that the agent masks rather than leaks.\n"
              "- The rule that makes this safe: no token is ever made with a key the service has not accepted. The first key per class is registered at start; each next key is registered 5 minutes before it is needed.\n"
              "- If registration fails, the agent keeps using the current key, which is already registered, so every token stays revealable. Default limit 24 hours (max_key_age), configurable.\n"
              "- Past the limit, values of that class are masked with the rule ID: readable as ‘there was an SSN here’, but not revealable.\n"
              "- Both tests ran live in the development environment against the real identity services (make live-keyoutage, make live-rotation).\n"
-             "IF ASKED, what about the service’s own key pair? Every token carries its key version (v1), so the service can hold old and new private keys side by side. Running a reveal-key rotation end to end is part of the larger test plan.")
+             "- Master keys (the KMS key pairs that seal data keys) rotate by version, not automatically: KMS does not rotate asymmetric keys. Every token carries its version, so old and new coexist. Rotating never re-encrypts data: the data keys are what encrypt values.\n"
+             "- Deleting an old version’s KMS keys when its retention ends makes those tokens permanently unrevealable: crypto-shredding as a retention control.\n"
+             "IF ASKED, can we retire a version early? Yes: re-seal its registry entries to the new version; tokens and stored telemetry stay as they are. Running a master-key rotation end to end is part of the larger test plan.")
     return sec("keyrotate", body, notes, n, "internal/tokencrypto/sealer.go; tests: technical specification §13")
 
 
@@ -205,7 +238,7 @@ def reveal(n):
         ("3", "Rate limit", "30 reveals a minute per analyst by default."),
         ("4", "Class allowed?", "Checked against the class in the token, before any decryption."),
         ("5", "Find the data key", "The token names its data key; looked up in the caller’s tenant only."),
-        ("6", "Open the data key", "With the class’s private key; kept in memory for the next reveal."),
+        ("6", "Open the data key", "AWS KMS does both halves (ML-KEM-1024, P-384); private keys never leave it. Then cached."),
         ("7", "Decrypt", "AES-GCM over the header too: a tampered or moved token fails here."),
     ]
     tiles = "".join(f'<div class="step"><h3><span class="sn">{a}</span> {E(b)}</h3><p class="small">{E(c)}</p></div>' for a, b, c in steps)
@@ -214,12 +247,12 @@ def reveal(n):
     body = ('<p class="eyebrow">How tokenization works · detokenization</p>'
             '<h2>A reveal is one audited request, and the data key is opened only inside the service</h2>'
             f'<div class="steps cmp">{tiles}</div>'
-            '<p class="callout"><b>Measured in October:</b> 3,000 of 3,000 tokens revealed exactly; 19.8 ms end to end for an analyst’s first reveal, 0.83 ms after that. '
+            '<p class="callout"><b>Measured in October, before KMS:</b> 3,000 of 3,000 tokens revealed exactly; 19.8 ms end to end for an analyst’s first reveal, 0.83 ms after that. With KMS, the first reveal per data key adds two KMS calls. '
             'Every attempt is audited, including refusals; a token from another tenant is simply unknown.</p>')
     notes = ("KEY MESSAGE: Detokenization is a deliberate, per-value, audited act. Nothing in the telemetry path can do it.\n"
              "- Steps 2–4 refuse before any cryptography: wrong identity, no role, over the rate limit, or not allowed this class.\n"
              "- Step 5 is the data-key retrieval: the token carries its data-key ID, and the service finds the sealed key that agent registered.\n"
-             "- Step 6 opens it with the class’s private key, which never leaves the service. The opened key stays in memory for later reveals. Measured end to end: 19.8 ms for an analyst’s first reveal, which includes setting up the connection, and 0.83 ms after that.\n"
+             "- Step 6 opens it through AWS KMS: Decapsulate for the ML-KEM-1024 half and DeriveSharedSecret for the P-384 half. The private keys never leave KMS, and only the detokenization service’s role may call these. The opened key stays in memory for later reveals. Measured end to end in October, before the keys moved to KMS: 19.8 ms for an analyst’s first reveal, including connection setup, and 0.83 ms after that. With KMS, the first reveal under each data key adds two KMS calls; that is measured in AWS as part of the larger test plan.\n"
              "- Step 7: the header (class, key version, index, data-key ID) is authenticated, so a token edited or pasted under another key fails.\n"
              "- The audit record has the token’s SHA-256, not the token or the value, so the audit log is not a second copy of the PII.\n"
              "IF ASKED, can a SIEM search without revealing? Yes: equal values have equal indexes, so pivots and joins work on tokens.")
@@ -422,7 +455,11 @@ def edit_old(sid, s, num, d):
                         f"- CPU budget: 5% of total CPU at peak. Measured directly at 1,000 logs/s on 2 vCPU, a 1 KiB record with two PII values comes to {d['adv']:.1f}%, of which {d['none']:.1f} points is forwarding. 8 KiB records come to about {d['e8']:.0f}% by estimate.\n"
                         "- Two levers: fewer, larger requests from the log source (the per-request floor), and the 8 KiB scanning cost.\n"
                         "- One-liner: “We show you where we cost more. That’s why the rest of the numbers are credible.”")
+    if sid == "architecture":
+        s = sub(s, "Reveal private key, data-key registry, audit log", "Reveal keys in AWS KMS (ML-KEM-1024 + P-384), data-key registry, audit log", sid)
     if sid == "scorecard":
+        s = sub(s, "<td>No keys on disk, NFR-SEC-01</td><td>None</td><td>By design outside dev builds</td><td style=\"color:#6B57A8\"><b>Key store in test plan</b></td>",
+                "<td>No keys on disk, NFR-SEC-01</td><td>None</td><td>Reveal keys in AWS KMS; agents memory only</td><td style=\"color:#6B57A8\"><b>Built</b> · AWS check in test plan</td>", sid)
         s = sub(s, "<td>1.7% of 2 vCPUs (3.4% of one core) at 1,000 logs/s</td><td style=",
                 f"<td>{d['adv']:.1f}% of 2 vCPUs at 1,000 logs/s; forwarding alone {d['none']:.1f}%</td><td style=", sid)
         s = re.sub(r"<b>Within budget</b> · EC2 run in test plan", "<b>At the line</b> · cut per-request cost; EC2 run in test plan", s)
@@ -436,7 +473,7 @@ def edit_old(sid, s, num, d):
                         "- Met outright: no leaks, exact reveal, latency, zero loss on rotation, and no false tokens on the seven look-alike kinds.\n"
                         f"- Agent CPU: {d['adv']:.1f}% of a 2-vCPU instance at 1,000 logs/s, measured directly, against 5%. {d['none']:.1f} points of it is forwarding; the work is to cut that per-request floor and confirm on target EC2 instances.\n"
                         "- Gateway throughput extrapolates to about 88,000 records/s per core, against a 50,000 target. The load test is in the plan.\n"
-                        "- No keys on disk is met by design for production builds; provisioning the key store is in the plan.")
+                        "- No keys on disk: the reveal private keys are now AWS KMS keys and index keys are stored only as KMS ciphertext; agents hold keys in memory only. The unwrap is tested against an in-memory KMS; confirming it in AWS is in the test plan. The October version of this row said ‘met by design’; that overstated it, because the service loaded private keys from files.")
     if sid == "next":
         s = sub(s, "Load matrix on target EC2 instance types at peak rates, reading files; identity-agent steady state",
                 "Matrix on target EC2 instance types at peak rates, reading files; cut the per-request floor and the 8 KiB cost to fit 5%", sid)
@@ -490,7 +527,7 @@ def main():
     order = [
         ("cover", "old"), ("problem", "old"), ("baseline", "old"), ("results", "old"),
         ("iterations", "old"), ("iterations2", iterations2), ("engine", "old"), ("learnings", "old"),
-        ("architecture", "old"), ("flow", flow), ("example", lambda n: example(n, ex)), ("token", "old"), ("keyflow", keyflow), ("keyrotate", keyrotate), ("reveal", reveal),
+        ("architecture", "old"), ("flow", flow), ("example", lambda n: example(n, ex)), ("token", "old"), ("keyflow", keyflow), ("crypto", crypto), ("keyrotate", keyrotate), ("reveal", reveal),
         ("decisions", "old"), ("costpath", "old"),
         ("fpproblem", fpproblem), ("fpstage", fpstage), ("fpschema", fpschema), ("fparn", lambda n: fparn(n, ex)), ("sweepB", P["sweepB"]),
         ("method", P["method"]), ("outcome", P["outcome"]), ("sweepA", P["sweepA"]), ("sweepC", P["sweepC"]), ("budget", P["budget"]),
