@@ -191,10 +191,10 @@ data are masked and never stored in any form. PCI DSS 3.3.1 forbids keeping them
 | `device_id` | yes | hardware UUID and serial number, device fingerprint |
 | `card_part` | **no** | first six, last four, issuer name, a card number already truncated by the source, card vault reference |
 | `iban_part` | **no** | bank BIC, bank name, last digits of an IBAN |
-| `contact_part` | **no** | shortened phone or email, surname alone |
+| `contact_part` | **no** | shortened phone or email, given name or surname alone |
 | `device_part` | **no** | user agent |
 | `card_expiry` | **no** | expiry |
-| `address_part` | **no** | address line 2, city, region, postcode, postcode region (of a person, not of a merchant) |
+| `address_part` | **no** | office location, address line 2, city, region, postcode, postcode region (of a person, not of a merchant) |
 
 `Normalize`: `hostname` lower-case, no trailing dot; `ip` canonical form (RFC 5952; IPv4-mapped IPv6 becomes IPv4);
 `device_id` upper-case. A short and a full host name have different indexes, so a source that logs short names must
@@ -211,7 +211,7 @@ Dataset YAML: `no_index_classes: [...]` beside `classes` (a subset of it). A col
 | Tenant | Role | Reveal | Search |
 |---|---|---|---|
 | endpoint | `soc-tier1` | username, hostname, ip | the same |
-| endpoint | `cyber-analyst` | username, sid, person_name, email, hostname, ip, device_id | username, sid, email, hostname, ip, device_id |
+| endpoint | `cyber-analyst` | username, sid, person_name, email, hostname, ip, device_id, address_part, contact_part | username, sid, email, hostname, ip, device_id |
 | payments | `fraud-analyst` | email, phone, person_name, customer_id, address, address_part, contact_part, ip, device_id, device_part | email, customer_id, ip, device_id |
 | payments | `payments-investigator` | fraud-analyst's, plus card, card_part, card_expiry, iban, iban_part, hostname | fraud-analyst's |
 

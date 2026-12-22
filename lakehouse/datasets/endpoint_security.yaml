@@ -1,16 +1,27 @@
 # Endpoint security events. Format: ../CONTRACTS.md sections 1 and 3.
 #
-# Column names are OCSF 1.10 attribute names, flattened to snake_case. Tokenized: logon names, user
-# SIDs, person names, emails. Clear: host names, addresses, hashes, process names, group names,
-# built-in accounts, well-known SIDs, Unix numeric IDs.
+# Column names are OCSF 1.10 attribute names, flattened to snake_case.
 #
-# SITE marks values that belong to this site and must be changed with it: the NetBIOS domain CORP,
-# the OU names that hold people, and the GRP- prefix of group names.
+# Tokenized, in fields and in text: logon names, person names, emails, SIDs, Unix IDs of people,
+# host names, IP and MAC addresses, hardware IDs, ssh keys, Sysmon GUIDs (they begin with part of the
+# machine GUID), office location. A machine or person is found by index, never by a readable part.
+# Clear: the names of the AD domain and its groups, built-in accounts, well-known SIDs, loopback and
+# unspecified addresses, hashes, process names, logon IDs, record IDs, OS versions; and department,
+# job title, company and employee type in user_directory: a rare title can identify a person.
+#
+# A short host name and a full one have different indexes. The operators complete short names in fields
+# (syslog header, WorkstationName, domain of a local account, computer accounts). They cannot do so inside
+# text (message, raw_data, command lines, paths, user_workstations) or for a name that a foreign machine sent.
+#
+# SITE marks values that belong to this site and must be changed with it: the NetBIOS domain CORP, the
+# DNS suffix corp.example.com, the naming convention of machines, the OU names,
+# the domain SID, and the GRP- prefix.
 dataset: endpoint_security
 tenant: endpoint
 namespace: security
 bucket: endpoint-lake
-classes: [username, sid, person_name, email]
+classes: [username, sid, person_name, email, hostname, ip, device_id, address_part, contact_part]
+no_index_classes: [address_part, contact_part]
 
 sources:
   # Security channel, one JSON object per line, as windowseventlogreceiver emits it with raw: false
@@ -23,6 +34,21 @@ sources:
       # Fail closed: names in a line that did not parse cannot be found by key, so withhold the text.
       - {type: add, if: 'type(body) == "string"', field: body, value: '[WITHHELD: unparsed line]'}
       - {type: time_parser, if: 'type(body) == "map"', parse_from: body.system_time, layout_type: gotime, layout: '2006-01-02T15:04:05.999999999Z07:00', on_error: send_quiet}
+      # SITE: naming convention and DNS suffix. Completes a short name, so that it has the index of the full one.
+      - {type: add, if: 'type(body) == "map" and type(body.event_data) == "map" and type(body.event_data.WorkstationName) == "string" and body.event_data.WorkstationName matches "(?i)^(?:WS-[0-9]{4}|SRV-[A-Z0-9]+|mac-[0-9]{4}|(?:web|app|pgsql)[0-9]{2})$"', field: body.event_data.WorkstationName, value: 'EXPR(body.event_data.WorkstationName + ".corp.example.com")'}
+      - {type: add, if: 'type(body) == "map" and type(body.event_data) == "map" and type(body.event_data.TargetDomainName) == "string" and body.event_data.TargetDomainName matches "(?i)^(?:WS-[0-9]{4}|SRV-[A-Z0-9]+|mac-[0-9]{4}|(?:web|app|pgsql)[0-9]{2})$"', field: body.event_data.TargetDomainName, value: 'EXPR(body.event_data.TargetDomainName + ".corp.example.com")'}
+      - {type: add, if: 'type(body) == "map" and type(body.event_data) == "map" and type(body.event_data.SubjectDomainName) == "string" and body.event_data.SubjectDomainName matches "(?i)^(?:WS-[0-9]{4}|SRV-[A-Z0-9]+|mac-[0-9]{4}|(?:web|app|pgsql)[0-9]{2})$"', field: body.event_data.SubjectDomainName, value: 'EXPR(body.event_data.SubjectDomainName + ".corp.example.com")'}
+      - {type: add, if: 'type(body) == "map" and type(body.event_data) == "map" and type(body.event_data.TargetOutboundDomainName) == "string" and body.event_data.TargetOutboundDomainName matches "(?i)^(?:WS-[0-9]{4}|SRV-[A-Z0-9]+|mac-[0-9]{4}|(?:web|app|pgsql)[0-9]{2})$"', field: body.event_data.TargetOutboundDomainName, value: 'EXPR(body.event_data.TargetOutboundDomainName + ".corp.example.com")'}
+      - {type: add, if: 'type(body) == "map" and type(body.event_data) == "map" and type(body.event_data.MemberSid_Domain) == "string" and body.event_data.MemberSid_Domain matches "(?i)^(?:WS-[0-9]{4}|SRV-[A-Z0-9]+|mac-[0-9]{4}|(?:web|app|pgsql)[0-9]{2})$"', field: body.event_data.MemberSid_Domain, value: 'EXPR(body.event_data.MemberSid_Domain + ".corp.example.com")'}
+      # SITE: a computer account (NAME$) is a machine, not a user: its own field, full name.
+      - {type: add, if: 'type(body) == "map" and type(body.event_data) == "map" and type(body.event_data.SubjectUserName) == "string" and body.event_data.SubjectUserName matches "(?i)^(?:WS-[0-9]{4}|SRV-[A-Z0-9]+|mac-[0-9]{4}|(?:web|app|pgsql)[0-9]{2})[$]$"', field: body.event_data.SubjectComputer, value: 'EXPR(trimSuffix(body.event_data.SubjectUserName, "$") + ".corp.example.com")'}
+      - {type: remove, if: 'type(body) == "map" and type(body.event_data) == "map" and type(body.event_data.SubjectUserName) == "string" and body.event_data.SubjectUserName matches "(?i)^(?:WS-[0-9]{4}|SRV-[A-Z0-9]+|mac-[0-9]{4}|(?:web|app|pgsql)[0-9]{2})[$]$"', field: body.event_data.SubjectUserName}
+      - {type: add, if: 'type(body) == "map" and type(body.event_data) == "map" and type(body.event_data.TargetUserName) == "string" and body.event_data.TargetUserName matches "(?i)^(?:WS-[0-9]{4}|SRV-[A-Z0-9]+|mac-[0-9]{4}|(?:web|app|pgsql)[0-9]{2})[$]$"', field: body.event_data.TargetComputer, value: 'EXPR(trimSuffix(body.event_data.TargetUserName, "$") + ".corp.example.com")'}
+      - {type: remove, if: 'type(body) == "map" and type(body.event_data) == "map" and type(body.event_data.TargetUserName) == "string" and body.event_data.TargetUserName matches "(?i)^(?:WS-[0-9]{4}|SRV-[A-Z0-9]+|mac-[0-9]{4}|(?:web|app|pgsql)[0-9]{2})[$]$"', field: body.event_data.TargetUserName}
+      # A version of four numbers looks like an IPv4 address: 7.2.1.0 -> v7.2.1.0.
+      - {type: add, if: 'type(body) == "map" and type(body.event_data) == "map" and type(body.event_data.FileVersion) == "string" and body.event_data.FileVersion matches "^[0-9]+([.][0-9]+){3}$"', field: body.event_data.FileVersion, value: 'EXPR("v" + body.event_data.FileVersion)'}
+      # Sysmon GUIDs begin with part of the machine GUID; the LogonGuid of the Security channel is random and stays clear.
+      - {type: move, if: 'type(body) == "map" and body.channel == "Microsoft-Windows-Sysmon/Operational" and type(body.event_data) == "map" and body.event_data.LogonGuid != nil', from: body.event_data.LogonGuid, to: body.event_data.SysmonLogonGuid}
 
   # Microsoft-Windows-Sysmon/Operational channel, same shape.
   windows_sysmon:
@@ -46,6 +72,8 @@ sources:
     operators:
       - {type: syslog_parser, id: rfc5424, if: 'body matches "^<[0-9]{1,3}>1 "', protocol: rfc5424, on_error: send_quiet}
       - {type: syslog_parser, id: rfc3164, if: 'not (body matches "^<[0-9]{1,3}>1 ")', protocol: rfc3164, location: UTC, on_error: send_quiet}
+      # SITE: DNS suffix. RFC 3164 headers hold the short name.
+      - {type: add, id: full_name, if: 'type(attributes.hostname) == "string" and attributes.hostname != "localhost" and attributes.hostname matches "^[A-Za-z][A-Za-z0-9-]*$"', field: attributes.hostname, value: 'EXPR(attributes.hostname + ".corp.example.com")'}
       # The text moves to body.message, which replaces the raw line; the header is in attributes.
       - {type: move, if: 'attributes.message != nil', from: attributes.message, to: body.message}
       - {type: add, id: withhold, if: 'type(body) == "string"', field: body, value: '[WITHHELD: unparsed line]'}
@@ -124,9 +152,46 @@ field_rules:
     pattern: '(?i)[A-Z0-9]_(?:PASSWORD|PASSWD|PASS|PWD|SECRET|TOKEN|API_KEY)=[''"]?([^\s''";&]+)'
     action: mask
 
-  # ---- user names, by field
-  - id: username-fields
-    keys:
+  # ---- IP addresses. Loopback and unspecified addresses stay clear.
+  - id: ip-fields
+    keys: [IpAddress, SourceIp, DestinationIp, src_ip, primary_ip, local_address, remote_address, Source Network Address, Network Address, host, attributes.hostname]
+    class: ip
+    only: '(?i)^[0-9a-f]*[:.][0-9a-f:.]*[0-9a-f:](?:%[0-9a-z]+)?$'
+    except_pattern: &not_an_ip '^(?:127\.[0-9.]+|0\.0\.0\.0|::1?|(?:0:){7}[01]|(?i:::ffff:)127\.[0-9.]+)$'
+  # IPv6: 8 groups or "::", first group of an assigned range. So no times, MACs, PCI IDs or [Type]::Method.
+  - id: ipv6-in-text
+    pattern: '(?:^|[^0-9A-Za-z:.])([0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*)\b'
+    class: ip
+    only: '(?i)^(?:(?:[23][0-9a-f]{3}|f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]|ff[0-9a-f]{2}|64|100)(?::[0-9a-f]{1,4}){7}|(?:[23][0-9a-f]{3}|f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]|ff[0-9a-f]{2}|64|100)(?::[0-9a-f]{1,4}){0,6}::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?|::ffff:[0-9a-f:.]+)$'
+    except_pattern: *not_an_ip
+  # IPv4: exactly four numbers up to 255. The first branch has no group: it consumes "version 1.2.3.4",
+  # which is then skipped. Any other text of four such numbers is taken for an address (fail closed).
+  - id: ipv4-in-text
+    pattern: '(?i)\b(?:file|product|min|max)?ver(?:sion)?["'']?[ \t]*[:= ][ \t]*["'']?[0-9]+(?:\.[0-9]+)+|(?:^|[^0-9A-Za-z.])([0-9]+(?:\.[0-9]+){3,})\b'
+    class: ip
+    only: '^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\.|$)){4}$'
+    except_pattern: *not_an_ip
+
+  # ---- identifiers of a device
+  - id: device-id-fields
+    keys: [hostIdentifier, host_uuid, hardware_serial, ProcessGuid, ParentProcessGuid, SourceProcessGuid, TargetProcessGuid, SysmonLogonGuid, key_fingerprint]
+    class: device_id
+    replace_elsewhere: true
+  - id: sysmon-guid-in-text
+    pattern: '\b(?:Parent|Source|Target)?(?:Process|Logon)G(?:uid|UID): *(\{[0-9A-Fa-f-]{36}\})'
+    class: device_id
+  - id: mac-address              # exactly six groups; MD5 key fingerprints have sixteen
+    pattern: '(?:^|[^0-9A-Za-z:-])([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5,})\b'
+    class: device_id
+    only: '^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$'
+    except: ['00:00:00:00:00:00', 'ff:ff:ff:ff:ff:ff']
+  - id: ssh-key-fingerprint
+    pattern: '\b(SHA256:[A-Za-z0-9+/]{43}|MD5:[0-9a-f]{2}(?::[0-9a-f]{2}){15})'
+    class: device_id
+
+  # ---- host names
+  - id: computer-account-fields  # NAME$ of a machine (SITE: naming convention); other NAME$ are managed service accounts: user names
+    keys: &account_fields
       - TargetUserName
       - SubjectUserName
       - TargetOutboundUserName
@@ -152,6 +217,95 @@ field_rules:
       - User Principal Name
       - Network Account Name
       - Security ID              # rendered as DOMAIN\name on some hosts; SIDs are left to the sid rule
+    class: hostname
+    only: '(?i)^(?:[^\\]*\\)?(?:WS-[0-9]{4}|SRV-[A-Z0-9]+|mac-[0-9]{4}|(?:web|app|pgsql)[0-9]{2})\$$'
+    replace_elsewhere: true
+  - id: hostname-fields
+    keys:
+      - computer
+      - SubjectComputer          # made by the operators from NAME$
+      - TargetComputer
+      - WorkstationName
+      - Workstation Name
+      - Caller Computer Name
+      - TargetServerName
+      - Target Server Name
+      - SourceHostname
+      - DestinationHostname
+      - QueryName
+      - hostname                 # syslog header, osquery decoration
+      - host                     # osquery logged_in_users
+      - rhost
+      - exportServer
+      - dNSHostName
+    class: hostname
+    replace_elsewhere: true
+    except: &not_a_host [localhost, localhost.localdomain, corp.example.com]   # SITE: the domain itself
+    except_pattern: &address_not_host '^(?:[0-9.]+|[0-9A-Fa-f.]*:[0-9A-Fa-f:.%a-z]*)$'
+  - id: account-domain-fields    # the domain of a local account is the name of its machine
+    keys: [SubjectDomainName, TargetDomainName, TargetOutboundDomainName, MemberSid_Domain, SubjectUserSid_Domain, TargetUserSid_Domain, TargetSid_Domain, Account Domain, Group Domain, Network Account Domain, security.domain]
+    class: hostname
+    replace_elsewhere: true
+    except: [CORP, CORP.EXAMPLE.COM, WORKGROUP, NT AUTHORITY, NT SERVICE, BUILTIN, Window Manager, Font Driver Host, IIS APPPOOL, NT VIRTUAL MACHINE, AzureAD, MicrosoftAccount]   # SITE: CORP
+  - id: hostname-fqdn            # three labels or more; a name of two labels only as a URL host or in a field
+    pattern: '(?i)(?:^|[^0-9A-Z._-])((?:[0-9A-Z](?:[0-9A-Z-]*[0-9A-Z])?\.){2,}(?:com|net|org|io|dev|cloud|app|edu|gov|internal|intranet|local|lan|corp|home|arpa)(?:\.[A-Z]{2})?)\b'
+    class: hostname
+    except: *not_a_host
+  - id: hostname-by-convention   # SITE: naming convention; also NAME$ and cloud names ip-10-0-0-1
+    pattern: '(?i)(?:^|[^0-9A-Z_-])((?:(?:WS-[0-9]{4}|SRV-[A-Z0-9]+|mac-[0-9]{4}|(?:web|app|pgsql)[0-9]{2})|ip-[0-9]+(?:-[0-9]+){3})(?:\$|\b))'
+    class: hostname
+  - id: hostname-in-url
+    pattern: '(?i)\b[a-z][a-z0-9+.-]*://(?:[^\s/@"'']*@)?([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)'
+    class: hostname
+    except: [localhost, curl.se]   # curl.se: company name in the version resource of curl
+    except_pattern: *address_not_host
+  - id: hostname-in-unc          # \\HOST\share
+    pattern: '(?:^|[^\\:0-9A-Za-z])\\\\([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)'
+    class: hostname
+    except: *not_a_host
+    except_pattern: *address_not_host
+  - id: hostname-in-spn          # service/HOST
+    pattern: '(?:^|[\s,;"''\[])(?:cifs|HTTP|HOST|MSSQLSvc|ldap|LDAP|TERMSRV|RestrictedKrbHost|GC|DNS|nfs|WSMAN|RPCSS)/([A-Za-z](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)'
+    class: hostname
+    except: *not_a_host
+  - id: hostname-in-option       # --host NAME, -ComputerName NAME, rhost=NAME, psql -h NAME
+    pattern: '(?i)(?:(?:^|[ \t])(?:--?(?:host|hostname|server|computername)[ =]|/s(?:erver)?:)|\br?host(?:name)?=|\b(?:psql|pg_dump|mysql|mysqldump|redis-cli)(?:\.exe)?\b[^|;&\r\n]*?[ \t]-h[ \t]*)["'']?([0-9A-Z](?:[0-9A-Z.-]*[0-9A-Z])?)'
+    class: hostname
+    except: *not_a_host
+    except_pattern: *address_not_host
+  - id: hostname-in-ssh-command  # ssh NAME@HOST
+    pattern: '\b(?:ssh|scp|sftp|rsync)[ \t](?:[^|;&\r\n]*?[ \t])?[A-Za-z0-9._-]+@([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)'
+    class: hostname
+    except: *not_a_host
+    except_pattern: *address_not_host
+  - id: hostname-in-dn           # SITE: OU names of computers
+    pattern: '(?i)\bCN=([^,\\=]+),OU=(?:Workstations|Servers|Domain Controllers)\b'
+    class: hostname
+
+  # ---- Unix numeric IDs of people: like a SID, one person each. Below 1000: system accounts.
+  - id: unix-id-fields
+    keys: [columns.uid, columns.gid, columns.auid, columns.euid, columns.egid, columns.suid, columns.sgid, columns.fsuid, columns.fsgid, columns.owner_uid, columns.owner_gid, attributes.uid, attributes.gid]
+    class: sid
+    only: &person_uid '^[1-9][0-9]{3,9}$'
+    except: &no_person_uid ['65533', '65534', '4294967295']
+  - id: unix-id-in-text          # uid=20104, GID=20104, /run/user/20104, user@20104.service
+    pattern: '(?i)(?:\b[a-z]*[ug]id=|/run/user/|\buser@)([0-9]{4,10})\b'
+    class: sid
+    only: *person_uid
+    except: *no_person_uid
+  - id: object-guid              # objectGUID of a directory entry, as permanent as its SID
+    keys: [objectGUID]
+    class: sid
+  - id: office                   # low variety: no index
+    keys: [physicalDeliveryOfficeName]
+    class: address_part
+  - id: name-parts               # given name or surname alone: no index
+    keys: [givenName, sn]
+    class: contact_part
+
+  # ---- user names, by field
+  - id: username-fields
+    keys: *account_fields
     class: username
     replace_elsewhere: true
     except: &builtin_accounts
@@ -187,17 +341,20 @@ field_rules:
       - postgres
       - mysql
       - backup
-    # computer accounts, window manager accounts, built-in authorities, groups (SITE: GRP-), DNs, SIDs
-    except_pattern: '(?i)^(?:.*\$|(?:DWM|UMFD)-[0-9]+|(?:NT AUTHORITY|NT SERVICE|BUILTIN|Window Manager|Font Driver Host|IIS APPPOOL)\\.*|(?:CORP\\)?(?:GRP-.*|Domain (?:Admins|Users|Computers|Controllers|Guests)|Enterprise Admins|Schema Admins)|(?:CN|OU|DC)=.*|S-1-[0-9-]+|<.*>|%%[0-9]+)$'
+    # window manager accounts, built-in authorities, groups (SITE: GRP-), DNs, SIDs
+    except_pattern: '(?i)^(?:(?:DWM|UMFD)-[0-9]+|(?:NT AUTHORITY|NT SERVICE|BUILTIN|Window Manager|Font Driver Host|IIS APPPOOL)\\.*|(?:CORP\\)?(?:GRP-.*|Domain (?:Admins|Users|Computers|Controllers|Guests)|Enterprise Admins|Schema Admins)|(?:CN|OU|DC)=.*|S-1-[0-9-]+|<.*>|%%[0-9]+)$'
 
-  # ---- SIDs. Accounts and groups created in a domain have a RID of 1000 or more; below that they are well known.
+  # ---- SIDs. SITE: the SID of the AD domain. Its accounts with a RID below 1000 are well known and stay clear.
+  # Every other S-1-5-21 SID belongs to a machine or another domain, and its first part alone identifies it.
   - id: user-sid-fields
     keys: [SubjectUserSid, TargetUserSid, TargetSid, MemberSid, UserID, user_id, objectSid, sIDHistory, SID History, Security ID]
     class: sid
-    only: '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[1-9][0-9]{3,}$'
+    only: '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+(?:-[0-9]+)?$'
+    except_pattern: &well_known_sid '^S-1-5-21-2718903415-3950112467-1482267310(?:-[0-9]{1,3})?$'
   - id: user-sid-in-text         # rendered messages, registry paths (HKU\S-1-5-21-..), command lines
-    pattern: '(?i)\b(S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[1-9][0-9]{3,})\b'
+    pattern: '(?i)\b(S-1-5-21-[0-9]+-[0-9]+-[0-9]+(?:-[0-9]+)?)\b'
     class: sid
+    except_pattern: *well_known_sid
 
   # ---- person names and email
   - id: person-name-fields
@@ -205,9 +362,6 @@ field_rules:
     class: person_name
     replace_elsewhere: true
     except_pattern: '^(?:%%[0-9]+|<.*>)$'
-  - id: person-name-parts
-    keys: [givenName, sn]
-    class: person_name
   - id: email-fields             # elsewhere, the PII pack finds emails
     keys: [mail]
     class: email
@@ -231,9 +385,9 @@ field_rules:
     class: username
     replace_elsewhere: true
     except: [Domain, Enterprise, Schema, Administrator, Guest, krbtgt]   # first word of a group name
-    except_pattern: '(?i)^(?:.*\$|GRP-.*)$'
+    except_pattern: '(?i)^(?:(?:WS-[0-9]{4}|SRV-[A-Z0-9]+|mac-[0-9]{4}|(?:web|app|pgsql)[0-9]{2})\$|GRP-.*)$'
   - id: username-in-windows-command   # net user NAME, runas /user:NAME, schtasks /ru NAME
-    pattern: '(?i)(?:\bnet1?(?:\.exe)?[ \t]+user[ \t]+|[ \t]/(?:u|user|ru):?[ \t]*(?:[A-Za-z0-9.-]+\\)?)"?([A-Za-z0-9_][A-Za-z0-9._-]*)'
+    pattern: '(?i)(?:\bnet1?(?:\.exe)?[ \t]+user[ \t]+|[ \t]/(?:u|user|ru):?[ \t]*(?:[^\s\\"]+\\)?)"?([A-Za-z0-9_][A-Za-z0-9._-]*)'
     class: username
     replace_elsewhere: true
     except: *builtin_accounts
@@ -299,7 +453,7 @@ tables:
       - {name: metadata_log_name, type: string, doc: 'Windows channel, syslog facility, osquery query or directory object kind'}
       - {name: metadata_log_provider, type: string, doc: 'Windows provider, syslog program or osquery'}
       - {name: metadata_event_code, type: string, doc: 'Event ID in the source: Windows event ID, or the kind of syslog line'}
-      - {name: metadata_uid, type: string, doc: 'Record ID in the source: event record ID, osquery eid, objectGUID'}
+      - {name: metadata_uid, type: string, doc: 'Record ID in the source: event record ID, osquery eid'}
       - {name: metadata_log_level, type: string, doc: 'Windows event level'}
       - {name: metadata_log_version, type: int, doc: 'Version of the Windows event layout'}
       - {name: metadata_task, type: string, doc: 'Windows task category'}
@@ -312,23 +466,25 @@ tables:
       - {name: syslog_priority, type: int, doc: 'Syslog PRI value'}
       - {name: syslog_facility, type: int, doc: 'Syslog facility number'}
       - {name: syslog_structured_data, type: string, doc: 'RFC 5424 structured data, JSON'}
-      - {name: device_hostname, type: string, doc: 'Computer that logged the event'}
+      - {name: device_hostname, type: string, class: hostname, doc: 'Computer that logged the event'}
       - {name: device_os_name, type: string, doc: 'Operating system'}
       - {name: device_os_type_id, type: int, doc: 'OCSF OS type: 100 Windows, 200 Linux, 300 macOS'}
       - {name: user_name, type: string, class: username, doc: 'Account that logged on, failed to, logged off, or ran sudo: logon name'}
       - {name: user_sid, type: string, class: sid, doc: 'Account that logged on, failed to, logged off, or ran sudo: Windows SID; join to user_directory.user_sid_idx'}
-      - {name: user_domain, type: string, doc: 'Domain of the user as logged'}
+      - {name: user_domain, type: string, class: hostname, doc: 'Domain of the user as logged; for a local account the machine, a token. The AD domain stays clear'}
       - {name: user_account_type, type: string, doc: 'What the SID resolved to: User, WellKnownGroup, Alias'}
+      - {name: user_computer_hostname, type: string, class: hostname, doc: 'A computer account (NAME$) logged on: its full host name; user_name is null then'}
       - {name: actor_user_name, type: string, class: username, doc: 'Account that requested the logon (Subject), such as the user of runas: logon name'}
       - {name: actor_user_sid, type: string, class: sid, doc: 'Account that requested the logon (Subject), such as the user of runas: Windows SID'}
-      - {name: actor_user_domain, type: string, doc: 'Domain of the acting user'}
+      - {name: actor_user_domain, type: string, class: hostname, doc: 'Domain of the acting user'}
       - {name: actor_session_uid, type: string, doc: 'Logon ID of the acting user, hex'}
+      - {name: actor_computer_hostname, type: string, class: hostname, doc: 'Account that requested the logon (Subject), such as the user of runas, if it is a computer account (NAME$): full host name; actor_user_name is null then'}
       - {name: actor_process_name, type: string, doc: 'Process that requested the logon: file name'}
       - {name: actor_process_path, type: string, doc: 'Process that requested the logon: path'}
       - {name: actor_process_pid, type: bigint, doc: 'Process that requested the logon: PID'}
       - {name: target_user_name, type: string, class: username, doc: 'sudo: account switched to'}
       - {name: outbound_user_name, type: string, class: username, doc: 'Account used for network access by a new-credentials logon (type 9)'}
-      - {name: outbound_user_domain, type: string, doc: 'Its domain'}
+      - {name: outbound_user_domain, type: string, class: hostname, doc: 'Its domain'}
       - {name: session_uid, type: string, doc: 'Logon ID of the new session, hex; PID of the sshd session'}
       - {name: session_uid_alt, type: string, doc: 'Logon GUID; correlates with Kerberos events on the KDC'}
       - {name: session_linked_uid, type: string, doc: 'Logon ID of the linked (elevated or filtered) session'}
@@ -354,14 +510,14 @@ tables:
       - {name: sub_status_code, type: string, doc: 'NTSTATUS sub status'}
       - {name: status_detail, type: string, doc: 'Why it failed'}
       - {name: failure_reason_code, type: string, doc: 'Failure reason as the message ID Windows logs'}
-      - {name: src_endpoint_ip, type: string, doc: 'Where the logon came from'}
+      - {name: src_endpoint_ip, type: string, class: ip, doc: 'Where the logon came from'}
       - {name: src_endpoint_port, type: int, doc: 'Source port'}
-      - {name: src_endpoint_hostname, type: string, doc: 'Workstation name as sent by the client; not trustworthy'}
-      - {name: dst_endpoint_hostname, type: string, doc: 'Target server of an explicit-credentials logon'}
-      - {name: service_name, type: string, doc: 'Target service (SPN) of an explicit-credentials logon'}
+      - {name: src_endpoint_hostname, type: string, class: hostname, doc: 'Workstation name as sent by the client; not trustworthy'}
+      - {name: dst_endpoint_hostname, type: string, class: hostname, doc: 'Target server of an explicit-credentials logon'}
+      - {name: service_name, type: string, doc: 'Target service (SPN) of an explicit-credentials logon; its host is a token'}
       - {name: ssh_protocol, type: string, doc: 'ssh protocol version'}
       - {name: ssh_key_type, type: string, doc: 'Type of the accepted public key'}
-      - {name: ssh_key_fingerprint, type: string, doc: 'SHA256 fingerprint of the public key'}
+      - {name: ssh_key_fingerprint, type: string, class: device_id, doc: 'SHA256 fingerprint of the public key'}
       - {name: is_invalid_user, type: boolean, doc: 'sshd did not know the account'}
       - {name: account_switch_type_id, type: int, doc: 'OCSF: 1 substitute user (sudo)'}
       - {name: account_switch_type, type: string, doc: 'Account switch name'}
@@ -391,7 +547,9 @@ tables:
           actor_user_sid: body.event_data.SubjectUserSid
           actor_user_domain: body.event_data.SubjectDomainName
           actor_session_uid: body.event_data.SubjectLogonId
+          actor_computer_hostname: body.event_data.SubjectComputer
           user_name: body.event_data.TargetUserName
+          user_computer_hostname: body.event_data.TargetComputer
           user_sid: body.event_data.TargetUserSid
           user_domain: body.event_data.TargetDomainName
           user_account_type: body.event_data.TargetUserSid_Type
@@ -561,7 +719,7 @@ tables:
       - {name: metadata_log_name, type: string, doc: 'Windows channel, syslog facility, osquery query or directory object kind'}
       - {name: metadata_log_provider, type: string, doc: 'Windows provider, syslog program or osquery'}
       - {name: metadata_event_code, type: string, doc: 'Event ID in the source: Windows event ID, or the kind of syslog line'}
-      - {name: metadata_uid, type: string, doc: 'Record ID in the source: event record ID, osquery eid, objectGUID'}
+      - {name: metadata_uid, type: string, doc: 'Record ID in the source: event record ID, osquery eid'}
       - {name: metadata_log_level, type: string, doc: 'Windows event level'}
       - {name: metadata_log_version, type: int, doc: 'Version of the Windows event layout'}
       - {name: metadata_task, type: string, doc: 'Windows task category'}
@@ -570,13 +728,13 @@ tables:
       - {name: logger_thread_tid, type: bigint, doc: 'Thread that wrote the event'}
       - {name: message, type: string, doc: 'First line of the rendered message, or the syslog text. Free text, may hold tokens'}
       - {name: raw_data, type: string, doc: 'Full rendered message. Free text, holds tokens; use detok_text'}
-      - {name: device_hostname, type: string, doc: 'Computer that logged the event'}
+      - {name: device_hostname, type: string, class: hostname, doc: 'Computer that logged the event'}
       - {name: device_os_name, type: string, doc: 'Operating system'}
       - {name: device_os_type_id, type: int, doc: 'OCSF OS type: 100 Windows, 200 Linux, 300 macOS'}
       - {name: device_os_version, type: string, doc: 'OS version (osquery decoration)'}
-      - {name: device_uid, type: string, doc: 'osquery host identifier (hardware UUID)'}
-      - {name: device_ip, type: string, doc: 'Primary address of the host (osquery decoration)'}
-      - {name: device_hw_serial_number, type: string, doc: 'Hardware serial number (osquery decoration)'}
+      - {name: device_uid, type: string, class: device_id, doc: 'osquery host identifier (hardware UUID)'}
+      - {name: device_ip, type: string, class: ip, doc: 'Primary address of the host (osquery decoration)'}
+      - {name: device_hw_serial_number, type: string, class: device_id, doc: 'Hardware serial number (osquery decoration)'}
       - {name: device_logged_in_user_name, type: string, class: username, doc: 'User logged in at the console when osquery wrote the result; not always the user of the event'}
       - {name: osquery_action, type: string, doc: 'Differential action, or snapshot'}
       - {name: osquery_counter, type: bigint, doc: 'osquery query run counter'}
@@ -584,30 +742,32 @@ tables:
       - {name: osquery_uptime, type: bigint, doc: 'Host uptime in seconds at the event'}
       - {name: user_name, type: string, class: username, doc: 'Account the process runs as (creator for Security 4688): logon name'}
       - {name: user_sid, type: string, class: sid, doc: 'Account the process runs as (creator for Security 4688): Windows SID; join to user_directory.user_sid_idx'}
-      - {name: user_domain, type: string, doc: 'Domain of the user as logged'}
+      - {name: user_domain, type: string, class: hostname, doc: 'Domain of the user as logged; for a local account the machine, a token. The AD domain stays clear'}
       - {name: user_account_type, type: string, doc: 'What the SID resolved to: User, WellKnownGroup, Alias'}
+      - {name: user_computer_hostname, type: string, class: hostname, doc: 'Creator is the machine itself (NAME$): full host name; user_name is null then'}
+      - {name: target_computer_hostname, type: string, class: hostname, doc: 'New process runs as the machine (NAME$): full host name; target_user_name is null then'}
       - {name: user_effective_name, type: string, class: username, doc: 'Account of the effective UID'}
-      - {name: user_uid_numeric, type: bigint, doc: 'Unix real UID'}
-      - {name: user_gid_numeric, type: bigint, doc: 'Unix real GID'}
+      - {name: user_uid_numeric, type: string, class: sid, doc: 'Unix real UID'}
+      - {name: user_gid_numeric, type: string, class: sid, doc: 'Unix real GID'}
       - {name: user_group_name, type: string, doc: 'Unix group name'}
-      - {name: process_auid, type: bigint, doc: 'Audit (login) UID, survives sudo'}
-      - {name: process_euid, type: bigint, doc: 'Effective UID'}
-      - {name: process_egid, type: bigint, doc: 'Effective GID'}
-      - {name: process_suid, type: bigint, doc: 'Saved UID'}
-      - {name: process_sgid, type: bigint, doc: 'Saved GID'}
-      - {name: process_fsuid, type: bigint, doc: 'Filesystem UID'}
-      - {name: process_fsgid, type: bigint, doc: 'Filesystem GID'}
+      - {name: process_auid, type: string, class: sid, doc: 'Audit (login) UID, survives sudo'}
+      - {name: process_euid, type: string, class: sid, doc: 'Effective UID'}
+      - {name: process_egid, type: string, class: sid, doc: 'Effective GID'}
+      - {name: process_suid, type: string, class: sid, doc: 'Saved UID'}
+      - {name: process_sgid, type: string, class: sid, doc: 'Saved GID'}
+      - {name: process_fsuid, type: string, class: sid, doc: 'Filesystem UID'}
+      - {name: process_fsgid, type: string, class: sid, doc: 'Filesystem GID'}
       - {name: target_user_name, type: string, class: username, doc: 'Security 4688: account of the new process if it differs from the creator'}
       - {name: target_user_sid, type: string, class: sid, doc: 'Its SID'}
-      - {name: target_user_domain, type: string, doc: 'Its domain'}
+      - {name: target_user_domain, type: string, class: hostname, doc: 'Its domain'}
       - {name: target_session_uid, type: string, doc: 'Its logon ID'}
       - {name: session_uid, type: string, doc: 'Logon ID, hex'}
-      - {name: session_uid_alt, type: string, doc: 'Logon GUID (Sysmon)'}
+      - {name: session_uid_alt, type: string, class: device_id, doc: 'Logon GUID (Sysmon); begins with part of the machine GUID'}
       - {name: session_terminal_id, type: int, doc: 'Terminal services session'}
       - {name: process_name, type: string, doc: 'File name of the process image'}
       - {name: process_path, type: string, doc: 'Path of the image. May hold a token (C:\Users\<name>)'}
       - {name: process_pid, type: bigint, doc: 'Process ID'}
-      - {name: process_uid, type: string, doc: 'Sysmon process GUID; unique across reboots'}
+      - {name: process_uid, type: string, class: device_id, doc: 'Sysmon process GUID; unique across reboots'}
       - {name: process_cmd_line, type: string, doc: 'Command line. Free text: tokens and [REDACTED:..] marks'}
       - {name: process_working_directory, type: string, doc: 'Working directory. May hold a token'}
       - {name: process_created_time, type: timestamp, doc: 'Process start as reported by the sensor'}
@@ -623,10 +783,10 @@ tables:
       - {name: process_file_desc, type: string, doc: 'File description'}
       - {name: process_file_product, type: string, doc: 'Product name'}
       - {name: process_file_company, type: string, doc: 'Company name'}
-      - {name: process_file_version, type: string, doc: 'File version'}
+      - {name: process_file_version, type: string, doc: 'File version. A version of four numbers has a v before it, so that it is not taken for an address'}
       - {name: process_file_mode, type: string, doc: 'File mode, octal'}
-      - {name: process_file_owner_uid, type: bigint, doc: 'Owner UID of the file'}
-      - {name: process_file_owner_gid, type: bigint, doc: 'Owner GID of the file'}
+      - {name: process_file_owner_uid, type: string, class: sid, doc: 'Owner UID of the file'}
+      - {name: process_file_owner_gid, type: string, class: sid, doc: 'Owner GID of the file'}
       - {name: process_file_accessed_time, type: timestamp, doc: 'File access time'}
       - {name: process_file_modified_time, type: timestamp, doc: 'File modification time'}
       - {name: process_file_changed_time, type: timestamp, doc: 'File metadata change time'}
@@ -643,7 +803,7 @@ tables:
       - {name: parent_process_name, type: string, doc: 'Parent image file name'}
       - {name: parent_process_path, type: string, doc: 'Parent image path. May hold a token'}
       - {name: parent_process_pid, type: bigint, doc: 'Parent process ID'}
-      - {name: parent_process_uid, type: string, doc: 'Parent Sysmon process GUID'}
+      - {name: parent_process_uid, type: string, class: device_id, doc: 'Parent Sysmon process GUID'}
       - {name: parent_process_cmd_line, type: string, doc: 'Parent command line. Free text, may hold tokens'}
       - {name: parent_process_user_name, type: string, class: username, doc: 'Account of the parent'}
       - {name: rule_name, type: string, doc: 'Sysmon rule that matched'}
@@ -667,6 +827,8 @@ tables:
           raw_data: body.rendering_info.message
           device_hostname: body.computer
           user_name: body.event_data.SubjectUserName
+          user_computer_hostname: body.event_data.SubjectComputer
+          target_computer_hostname: body.event_data.TargetComputer
           user_sid: body.event_data.SubjectUserSid
           user_domain: body.event_data.SubjectDomainName
           user_account_type: body.event_data.SubjectUserSid_Type
@@ -725,7 +887,7 @@ tables:
           device_hostname: body.computer
           user_name: body.event_data.User
           session_uid: body.event_data.LogonId
-          session_uid_alt: body.event_data.LogonGuid
+          session_uid_alt: body.event_data.SysmonLogonGuid
           session_terminal_id: body.event_data.TerminalSessionId
           process_name: {path: body.event_data.Image, fn: basename}
           process_path: body.event_data.Image
@@ -873,7 +1035,7 @@ tables:
       - {name: metadata_log_name, type: string, doc: 'Windows channel, syslog facility, osquery query or directory object kind'}
       - {name: metadata_log_provider, type: string, doc: 'Windows provider, syslog program or osquery'}
       - {name: metadata_event_code, type: string, doc: 'Event ID in the source: Windows event ID, or the kind of syslog line'}
-      - {name: metadata_uid, type: string, doc: 'Record ID in the source: event record ID, osquery eid, objectGUID'}
+      - {name: metadata_uid, type: string, doc: 'Record ID in the source: event record ID, osquery eid'}
       - {name: metadata_log_level, type: string, doc: 'Windows event level'}
       - {name: metadata_log_version, type: int, doc: 'Version of the Windows event layout'}
       - {name: metadata_task, type: string, doc: 'Windows task category'}
@@ -882,33 +1044,33 @@ tables:
       - {name: logger_thread_tid, type: bigint, doc: 'Thread that wrote the event'}
       - {name: message, type: string, doc: 'First line of the rendered message, or the syslog text. Free text, may hold tokens'}
       - {name: raw_data, type: string, doc: 'Full rendered message. Free text, holds tokens; use detok_text'}
-      - {name: device_hostname, type: string, doc: 'Computer that logged the event'}
+      - {name: device_hostname, type: string, class: hostname, doc: 'Computer that logged the event'}
       - {name: device_os_name, type: string, doc: 'Operating system'}
       - {name: device_os_type_id, type: int, doc: 'OCSF OS type: 100 Windows, 200 Linux, 300 macOS'}
       - {name: device_os_version, type: string, doc: 'OS version (osquery decoration)'}
-      - {name: device_uid, type: string, doc: 'osquery host identifier (hardware UUID)'}
-      - {name: device_ip, type: string, doc: 'Primary address of the host (osquery decoration)'}
-      - {name: device_hw_serial_number, type: string, doc: 'Hardware serial number (osquery decoration)'}
+      - {name: device_uid, type: string, class: device_id, doc: 'osquery host identifier (hardware UUID)'}
+      - {name: device_ip, type: string, class: ip, doc: 'Primary address of the host (osquery decoration)'}
+      - {name: device_hw_serial_number, type: string, class: device_id, doc: 'Hardware serial number (osquery decoration)'}
       - {name: device_logged_in_user_name, type: string, class: username, doc: 'User logged in at the console when osquery wrote the result; not always the user of the event'}
       - {name: osquery_action, type: string, doc: 'Differential action, or snapshot'}
       - {name: osquery_counter, type: bigint, doc: 'osquery query run counter'}
       - {name: osquery_epoch, type: bigint, doc: 'osquery epoch'}
       - {name: osquery_uptime, type: bigint, doc: 'Host uptime in seconds at the event'}
       - {name: user_name, type: string, class: username, doc: 'Account of the process'}
-      - {name: user_uid_numeric, type: bigint, doc: 'Unix UID (audit UID for socket_events)'}
+      - {name: user_uid_numeric, type: string, class: sid, doc: 'Unix UID (audit UID for socket_events)'}
       - {name: process_name, type: string, doc: 'File name of the process image'}
       - {name: process_path, type: string, doc: 'Path of the image. May hold a token (C:\Users\<name>)'}
       - {name: process_pid, type: bigint, doc: 'Process ID'}
-      - {name: process_uid, type: string, doc: 'Sysmon process GUID; unique across reboots'}
+      - {name: process_uid, type: string, class: device_id, doc: 'Sysmon process GUID; unique across reboots'}
       - {name: process_cmd_line, type: string, doc: 'Command line (open socket snapshot). Free text'}
       - {name: process_hash_sha256, type: string, doc: 'SHA-256 of the image'}
-      - {name: src_endpoint_ip, type: string, doc: 'Side that opened the connection'}
+      - {name: src_endpoint_ip, type: string, class: ip, doc: 'Side that opened the connection'}
       - {name: src_endpoint_port, type: int, doc: 'Its port'}
-      - {name: src_endpoint_hostname, type: string, doc: 'Its host name'}
+      - {name: src_endpoint_hostname, type: string, class: hostname, doc: 'Its host name'}
       - {name: src_endpoint_svc_name, type: string, doc: 'Service name of the source port'}
-      - {name: dst_endpoint_ip, type: string, doc: 'Side that accepted, or the listening address'}
+      - {name: dst_endpoint_ip, type: string, class: ip, doc: 'Side that accepted, or the listening address'}
       - {name: dst_endpoint_port, type: int, doc: 'Its port'}
-      - {name: dst_endpoint_hostname, type: string, doc: 'Its host name'}
+      - {name: dst_endpoint_hostname, type: string, class: hostname, doc: 'Its host name'}
       - {name: dst_endpoint_svc_name, type: string, doc: 'Service name of the destination port'}
       - {name: connection_protocol_num, type: int, doc: 'IP protocol number'}
       - {name: connection_protocol_name, type: string, doc: 'tcp or udp'}
@@ -1223,7 +1385,7 @@ tables:
       - {name: metadata_log_name, type: string, doc: 'Windows channel, syslog facility, osquery query or directory object kind'}
       - {name: metadata_log_provider, type: string, doc: 'Windows provider, syslog program or osquery'}
       - {name: metadata_event_code, type: string, doc: 'Event ID in the source: Windows event ID, or the kind of syslog line'}
-      - {name: metadata_uid, type: string, doc: 'Record ID in the source: event record ID, osquery eid, objectGUID'}
+      - {name: metadata_uid, type: string, doc: 'Record ID in the source: event record ID, osquery eid'}
       - {name: metadata_log_level, type: string, doc: 'Windows event level'}
       - {name: metadata_log_version, type: int, doc: 'Version of the Windows event layout'}
       - {name: metadata_task, type: string, doc: 'Windows task category'}
@@ -1236,15 +1398,15 @@ tables:
       - {name: syslog_priority, type: int, doc: 'Syslog PRI value'}
       - {name: syslog_facility, type: int, doc: 'Syslog facility number'}
       - {name: syslog_structured_data, type: string, doc: 'RFC 5424 structured data, JSON'}
-      - {name: device_hostname, type: string, doc: 'Computer that logged the event'}
+      - {name: device_hostname, type: string, class: hostname, doc: 'Computer that logged the event'}
       - {name: device_os_name, type: string, doc: 'Operating system'}
       - {name: device_os_type_id, type: int, doc: 'OCSF OS type: 100 Windows, 200 Linux, 300 macOS'}
       - {name: user_name, type: string, class: username, doc: 'Account that was changed; the member for group changes: logon name'}
       - {name: user_sid, type: string, class: sid, doc: 'Account that was changed; the member for group changes: Windows SID; join to user_directory.user_sid_idx'}
-      - {name: user_domain, type: string, doc: 'Domain of the user as logged'}
+      - {name: user_domain, type: string, class: hostname, doc: 'Domain of the user as logged; for a local account the machine, a token. The AD domain stays clear'}
       - {name: user_account_type, type: string, doc: 'What the SID resolved to: User, WellKnownGroup, Alias'}
-      - {name: user_uid_numeric, type: bigint, doc: 'Unix UID of the new account'}
-      - {name: user_gid_numeric, type: bigint, doc: 'Unix GID of the new account'}
+      - {name: user_uid_numeric, type: string, class: sid, doc: 'Unix UID of the new account'}
+      - {name: user_gid_numeric, type: string, class: sid, doc: 'Unix GID of the new account'}
       - {name: user_full_name, type: string, class: person_name, doc: 'Display name given to the account'}
       - {name: user_principal_name, type: string, class: username, doc: 'User principal name; same index as the logon name'}
       - {name: user_ldap_dn, type: string, doc: 'Distinguished name of the member; the CN is a token'}
@@ -1253,7 +1415,7 @@ tables:
       - {name: user_script_path, type: string, doc: 'Logon script'}
       - {name: user_profile_path, type: string, doc: 'Profile path. May hold a token'}
       - {name: user_shell, type: string, doc: 'Login shell'}
-      - {name: user_workstations, type: string, doc: 'Computers the user may log on to'}
+      - {name: user_workstations, type: string, doc: 'Computers the user may log on to; each a hostname token of the short name'}
       - {name: user_primary_group_uid, type: string, doc: 'Primary group RID'}
       - {name: user_sid_history, type: string, class: sid, doc: 'SID in a previous domain'}
       - {name: user_password_last_set, type: string, doc: 'As logged, in the locale of the DC; %%1794 = never'}
@@ -1267,12 +1429,13 @@ tables:
       - {name: new_value, type: string, doc: 'usermod: new value'}
       - {name: group_name, type: string, doc: 'Group the account was added to'}
       - {name: group_sid, type: string, class: sid, doc: 'SID of the group; clear for built-in groups'}
-      - {name: group_domain, type: string, doc: 'Domain of the group'}
+      - {name: group_domain, type: string, class: hostname, doc: 'Domain of the group'}
       - {name: actor_user_name, type: string, class: username, doc: 'Administrator or service that made the change: logon name'}
       - {name: actor_user_sid, type: string, class: sid, doc: 'Administrator or service that made the change: Windows SID'}
-      - {name: actor_user_domain, type: string, doc: 'Domain of the acting user'}
+      - {name: actor_user_domain, type: string, class: hostname, doc: 'Domain of the acting user'}
       - {name: actor_session_uid, type: string, doc: 'Logon ID of the acting user, hex'}
-      - {name: src_endpoint_hostname, type: string, doc: '4740: computer the failed logons came from'}
+      - {name: actor_computer_hostname, type: string, class: hostname, doc: 'Administrator or service that made the change, if it is a computer account (NAME$): full host name; actor_user_name is null then'}
+      - {name: src_endpoint_hostname, type: string, class: hostname, doc: '4740: computer the failed logons came from'}
       - {name: src_terminal, type: string, doc: 'useradd: terminal'}
     routes:
       - source: windows_security
@@ -1298,6 +1461,7 @@ tables:
           actor_user_sid: body.event_data.SubjectUserSid
           actor_user_domain: body.event_data.SubjectDomainName
           actor_session_uid: body.event_data.SubjectLogonId
+          actor_computer_hostname: body.event_data.SubjectComputer
           user_name: body.event_data.TargetUserName
           user_sid: body.event_data.TargetSid
           user_domain: body.event_data.TargetDomainName
@@ -1354,10 +1518,10 @@ tables:
           message: {path: body.rendering_info.message, fn: windows_msg}
           raw_data: body.rendering_info.message
           device_hostname: body.computer
-          actor_user_name: body.event_data.SubjectUserName
           actor_user_sid: body.event_data.SubjectUserSid
           actor_user_domain: body.event_data.SubjectDomainName
           actor_session_uid: body.event_data.SubjectLogonId
+          actor_computer_hostname: body.event_data.SubjectComputer
           user_name: body.event_data.TargetUserName
           user_sid: body.event_data.TargetSid
           user_account_type: body.event_data.TargetSid_Type
@@ -1402,6 +1566,7 @@ tables:
           actor_user_sid: body.event_data.SubjectUserSid
           actor_user_domain: body.event_data.SubjectDomainName
           actor_session_uid: body.event_data.SubjectLogonId
+          actor_computer_hostname: body.event_data.SubjectComputer
           user_name: body.event_data.MemberSid_Account
           user_sid: body.event_data.MemberSid
           user_domain: body.event_data.MemberSid_Domain
@@ -1497,24 +1662,23 @@ tables:
       - {name: metadata_log_name, type: string, doc: 'Windows channel, syslog facility, osquery query or directory object kind'}
       - {name: metadata_log_provider, type: string, doc: 'Windows provider, syslog program or osquery'}
       - {name: metadata_event_code, type: string, doc: 'Event ID in the source: Windows event ID, or the kind of syslog line'}
-      - {name: metadata_uid, type: string, doc: 'Record ID in the source: event record ID, osquery eid, objectGUID'}
-      - {name: device_hostname, type: string, doc: 'Domain controller the export was read from'}
+      - {name: device_hostname, type: string, class: hostname, doc: 'Domain controller the export was read from'}
       - {name: user_name, type: string, class: username, doc: sAMAccountName}
       - {name: user_sid, type: string, class: sid, doc: 'objectSid; join key for events'}
       - {name: user_principal_name, type: string, class: username, doc: 'userPrincipalName; same index as user_name'}
       - {name: user_full_name, type: string, class: person_name, doc: displayName}
-      - {name: user_given_name, type: string, class: person_name, doc: givenName}
-      - {name: user_surname, type: string, class: person_name, doc: sn}
+      - {name: user_given_name, type: string, class: contact_part, doc: 'givenName; no index'}
+      - {name: user_surname, type: string, class: contact_part, doc: 'sn; no index'}
       - {name: user_email_addr, type: string, class: email, doc: mail}
       - {name: user_email_aliases, type: array<string>, doc: 'proxyAddresses; each holds an email token'}
-      - {name: user_uid_alt, type: string, doc: objectGUID}
+      - {name: user_uid_alt, type: string, class: sid, doc: objectGUID}
       - {name: user_domain, type: string, doc: 'Active Directory domain'}
       - {name: user_ldap_dn, type: string, doc: 'distinguishedName; the CN is a person_name token'}
       - {name: user_manager_dn, type: string, doc: 'manager; the CN is a person_name token, its index equals the manager''s user_full_name_idx'}
       - {name: user_department, type: string, doc: department}
       - {name: user_job_title, type: string, doc: title}
       - {name: user_company, type: string, doc: company}
-      - {name: user_office_location, type: string, doc: physicalDeliveryOfficeName}
+      - {name: user_office_location, type: string, class: address_part, doc: 'physicalDeliveryOfficeName; no index'}
       - {name: user_employee_type, type: string, doc: employeeType}
       - {name: user_type_id, type: int, doc: 'OCSF: 1 user, 4 service'}
       - {name: user_type, type: string, doc: 'User type name'}
@@ -1533,7 +1697,7 @@ tables:
       - {name: user_home_drive, type: string, doc: homeDrive}
       - {name: user_script_path, type: string, doc: scriptPath}
       - {name: user_groups, type: array<string>, doc: memberOf}
-      - {name: user_service_principal_names, type: array<string>, doc: servicePrincipalName}
+      - {name: user_service_principal_names, type: array<string>, doc: 'servicePrincipalName; hosts are tokens'}
       - {name: user_sid_history, type: array<string>, doc: 'sIDHistory; each a sid token'}
       - {name: valid_from, type: timestamp, doc: 'This version of the account is valid from here (whenChanged). As-of join: latest valid_from not after event_time'}
     routes:
@@ -1542,7 +1706,6 @@ tables:
         map:
           event_time: body.exportedAt
           collected_time: observed_time
-          metadata_uid: body.objectGUID
           device_hostname: body.exportServer
           user_name: body.sAMAccountName
           user_sid: body.objectSid

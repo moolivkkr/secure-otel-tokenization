@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import uuid
 
 UTC = dt.timezone.utc
@@ -48,16 +49,23 @@ PEOPLE = [
 ]
 NEW_HIRES = [("nina.patel", "Nina Patel", 1201, 20201), ("oscar.lindqvist", "Oscar Lindqvist", 1202, 20202),
              ("paula.fischer", "Paula Fischer", 1203, 20203), ("quentin.dubois", "Quentin Dubois", 1204, 20204)]
+# A local account: its SID and its "domain" are those of one machine.
+LOCAL_USER, LOCAL_HOST, LOCAL_SID = "kiosk.ops", "SRV-RDP01", "S-1-5-21-3311902754-1190238845-1650073392"
+COMPUTER_SIDS = {"WS-0147": DOMAIN_SID + "-3003"}
 RENAMED_FROM = ("maria.garcia", "Maria Garcia")
 RENAMED_AT = dt.datetime(2026, 12, 15, 9, 30, tzinfo=UTC)
+NEAR_MISSES = ["1.2.3.4", "10.0.22621.3085", "1.3.6.1.4.1.311.2.1.12", "14.12.2026", "09:12:33", "v10.2.0.1", "FileVersion: 10.2.0.1", "FileVersion: 7.2.1.0",
+               "[Convert]::FromBase64String", "[Ops]::Add(1)", "Microsoft.NET", "v4.0.30319", "0000:03:00.0", "version 3.1.4.1", "std::chrono::seconds",
+               "127.0.0.1", "0.0.0.0", "8.2102.0", "22.04.5 LTS", "15.7.2"]
 PERSONAS = {"alice.johnson", "david.chen", "priya.raman", "maria.lopez"}
 GROUPS = {  # name -> (SID, domain, resolver type)
     "Administrators": ("S-1-5-32-544", "Builtin", "Alias"),
     "Remote Desktop Users": ("S-1-5-32-555", "Builtin", "Alias"),
+    "Kiosk Users": (LOCAL_SID + "-1005", LOCAL_HOST, "Alias"),
     "GRP-VPN-Users": (DOMAIN_SID + "-2107", "CORP", "Alias"),
     "GRP-Finance-RW": (DOMAIN_SID + "-2108", "CORP", "Alias"),
 }
-SERVERS = {"DC01": "10.20.1.10", "SRV-FILE01": "10.20.1.20", "SRV-RDP01": "10.20.1.21", "SRV-SQL01": "10.20.1.31"}
+SERVERS = {"SRV-DC01": "10.20.1.10", "SRV-FILE01": "10.20.1.20", "SRV-RDP01": "10.20.1.21", "SRV-SQL01": "10.20.1.31"}
 AUDIT = ("Microsoft-Windows-Security-Auditing", "{54849625-5478-4994-a5ba-3e3b0328c30d}")
 SYSMON = ("Microsoft-Windows-Sysmon", "{5770385f-c22a-43e0-bf4c-06f5698ffbd9}")
 
@@ -159,7 +167,7 @@ class Gen:
     def __init__(self, seed):
         self.r = random.Random(seed)
         self.win, self.sysmon, self.osq, self.syslog, self.ad = [], [], [], [], []
-        self.counts, self.secrets = {}, []
+        self.counts, self.secrets, self.device_ids = {}, [], set()
         self.sid_names = {"S-1-0-0": ("", "NULL SID", "WellKnownGroup"), "S-1-5-7": ("NT AUTHORITY", "ANONYMOUS LOGON", "WellKnownGroup"),
                           "S-1-5-18": ("NT AUTHORITY", "SYSTEM", "WellKnownGroup"), "S-1-5-19": ("NT AUTHORITY", "LOCAL SERVICE", "WellKnownGroup"),
                           "S-1-5-20": ("NT AUTHORITY", "NETWORK SERVICE", "WellKnownGroup"),
@@ -171,17 +179,20 @@ class Gen:
             self.add_person(*p)
         for p in NEW_HIRES:
             self.add_person(*p, "Engineering", "Software Engineer", "henry.osei", "WS-0170", "10.20.4.170")
+        self.add_person(LOCAL_USER, "Kiosk Operator", 1001, 1001, "IT Operations", "Local account", None, LOCAL_HOST, "10.20.1.21", LOCAL_HOST, LOCAL_SID)
+        for host, sid in COMPUTER_SIDS.items():
+            self.sid_names[sid] = ("CORP", host + "$", "Computer")
         # Priya's SID cannot be resolved on the server that logs it: only user_directory knows it.
         del self.sid_names[self.people["priya.raman"]["sid"]]
         self.hashes = {k: [hashlib.new(h, ("img:" + k).encode()).hexdigest() for h in ("sha1", "md5", "sha256")]
                        for k in list(IMAGES) + ["bash", "curl-linux", "useradd", "mysqldump", "git", "zoom", "psql", "ssh"]}
         self.background = [n for n in self.people if n not in PERSONAS and "." in n and not n.startswith(("svc.", "adm."))
-                           and n not in {h[0] for h in NEW_HIRES}]
+                           and n not in {h[0] for h in NEW_HIRES} | {LOCAL_USER}]
 
-    def add_person(self, logon, full, rid, uid, dept, title, manager, host, ip):
-        self.people[logon] = dict(logon=logon, full=full, sid=f"{DOMAIN_SID}-{rid}", uid=uid, dept=dept, title=title, manager=manager,
+    def add_person(self, logon, full, rid, uid, dept, title, manager, host, ip, domain="CORP", prefix=DOMAIN_SID):
+        self.people[logon] = dict(logon=logon, full=full, domain=domain, sid=f"{prefix}-{rid}", uid=uid, dept=dept, title=title, manager=manager,
                                   host=host, ip=ip, mail=f"{logon}@{MAIL}", upn=f"{logon}@{FQDN}", mac=f"mac-{uid % 1000:04d}")
-        self.sid_names[f"{DOMAIN_SID}-{rid}"] = ("CORP", logon, "User")
+        self.sid_names[f"{prefix}-{rid}"] = (domain, logon, "User")
 
     # ---- helpers
     def hexid(self, lo=0x40000, hi=0x7FFFFFF):
@@ -189,6 +200,16 @@ class Gen:
 
     def guid(self):
         return "{" + str(uuid.UUID(int=self.r.getrandbits(128), version=4)) + "}"
+
+    @staticmethod
+    def machine_prefix(host):
+        return hashlib.sha256(("machine:" + host).encode()).hexdigest()[:8]
+
+    def sysmon_guid(self, host):
+        """Sysmon process and logon GUIDs start with four bytes of the machine's GUID."""
+        g = self.guid()
+        self.device_ids.add("{" + self.machine_prefix(host) + "-")
+        return "{" + self.machine_prefix(host) + g[9:]
 
     def when(self):
         return START + dt.timedelta(microseconds=self.r.randrange(SPAN * 1_000_000))
@@ -241,7 +262,7 @@ class Gen:
         """who: a logon name, or None for the machine itself (SYSTEM)."""
         if who is None:
             return {f"{prefix}UserSid": "S-1-5-18", f"{prefix}UserName": self.host + "$", f"{prefix}DomainName": "CORP", f"{prefix}LogonId": "0x3e7"}
-        return {f"{prefix}UserSid": self.people[who]["sid"], f"{prefix}UserName": who, f"{prefix}DomainName": "CORP", f"{prefix}LogonId": self.hexid()}
+        return {f"{prefix}UserSid": self.people[who]["sid"], f"{prefix}UserName": who, f"{prefix}DomainName": self.people[who]["domain"], f"{prefix}LogonId": self.hexid()}
 
     @staticmethod
     def subject_text(d):
@@ -251,7 +272,7 @@ class Gen:
     def logon(self, t, host, who, ltype=3, ip="-", ws="-", name=None, domain="CORP", package="Kerberos", version=2, **over):
         """4624. who: logon name, or a (sid, name, domain) tuple for a built-in account."""
         self.host = host
-        sid, uname, udom = who if isinstance(who, tuple) else (self.people[who]["sid"], name or who, domain)
+        sid, uname, udom = who if isinstance(who, tuple) else (self.people[who]["sid"], name or who, self.people[who]["domain"] if domain == "CORP" else domain)
         local = ltype in (2, 5, 7, 9, 10, 11)
         d = self.subject(None) if local else {"SubjectUserSid": "S-1-0-0", "SubjectUserName": "-", "SubjectDomainName": "-", "SubjectLogonId": "0x0"}
         d.update({
@@ -438,7 +459,10 @@ This event is generated when a process attempts to log on an account by explicit
         """4688."""
         self.host = host
         img = IMAGES[image][0].format(user=who)
-        tgt = self.subject(target, "Target") if target else {"TargetUserSid": "S-1-0-0", "TargetUserName": "-", "TargetDomainName": "-", "TargetLogonId": "0x0"}
+        if isinstance(target, tuple):  # a service account of the machine: its SID, the name of the computer account
+            tgt = {**self.subject(None, "Target"), "TargetUserSid": target[0], "TargetLogonId": target[1]}
+        else:
+            tgt = self.subject(target, "Target") if target else {"TargetUserSid": "S-1-0-0", "TargetUserName": "-", "TargetDomainName": "-", "TargetLogonId": "0x0"}
         d = {**self.subject(who), "NewProcessId": hex(self.r.randrange(0x400, 0x7f00, 4)), "NewProcessName": img, "TokenElevationType": elevation,
              "ProcessId": hex(self.r.randrange(0x400, 0x7f00, 4)), "CommandLine": cmd, **tgt, "ParentProcessName": parent, "MandatoryLabel": label}
         self.windows("process_activity", t, host, 4688, 2, "Process Creation", d, f"""A new process has been created.
@@ -467,11 +491,11 @@ Type 2 is an elevated token with no privileges removed or groups disabled.  An e
 
 Type 3 is a limited token with administrative privileges removed and administrative groups disabled.  The limited token is used when User Account Control is enabled, the application does not require administrative privilege, and the user does not choose to start the program using Run as administrator.""")
 
-    def account(self, t, eid, who, by="adm.jwalker", host="DC01", **over):
+    def account(self, t, eid, who, by="adm.jwalker", host="SRV-DC01", **over):
         """4720 created, 4722 enabled, 4725 disabled, 4726 deleted, 4740 locked out."""
         self.host = host
         p = self.people[who]
-        base = {"TargetUserName": who, "TargetDomainName": "CORP", "TargetSid": p["sid"], **self.subject(by)}
+        base = {"TargetUserName": who, "TargetDomainName": p["domain"], "TargetSid": p["sid"], **self.subject(by)}
         head, tail, title, task, ver = "", "", "Target Account", "User Account Management", 0
         if eid == 4720:
             uac = "%%2080\r\n\t\t%%2082\r\n\t\t%%2084"
@@ -517,7 +541,7 @@ Additional Information:
             if eid == 4726:
                 base["PrivilegeList"] = "-"
                 tail = "\nAdditional Information:\n\tPrivileges\t-"
-        dom = "" if eid == 4740 else "\tAccount Domain:\t\tCORP\n"
+        dom = "" if eid == 4740 else f"\tAccount Domain:\t\t{p['domain']}\n"
         msg = f"{head}\n\n{self.subject_text(base)}\n{title}:\n\tSecurity ID:\t\t{p['sid']}\n\tAccount Name:\t\t{who}\n{dom}{tail}"
         self.windows("account_change", t, host, eid, ver, task, base, msg)
 
@@ -575,24 +599,24 @@ Additional Information:
     def utc(t):
         return t.strftime("%Y-%m-%d %H:%M:%S.") + f"{t.microsecond // 1000:03d}"
 
-    def sysmon_process(self, t, host, who, image, cmd, parent="cmd", parent_cmd=None, cwd=None, integrity="Medium", rule="-"):
+    def sysmon_process(self, t, host, who, image, cmd, parent="cmd", parent_cmd=None, cwd=None, integrity="Medium", rule="-", version=None):
         img, par = IMAGES[image], IMAGES[parent]
         sha1, md5, sha256 = self.hashes[image]
-        user = f"CORP\\{who}" if who in self.people else who
+        user = f"{self.people[who]['domain']}\\{who}" if who in self.people else who
         path = img[0].format(user=who)
         self.sysmon_event("process_activity", t, host, 1, 5, "ProcessCreate", {
-            "RuleName": rule, "UtcTime": self.utc(t), "ProcessGuid": self.guid(), "ProcessId": str(self.r.randrange(1000, 30000, 4)), "Image": path,
-            "FileVersion": img[5], "Description": img[2], "Product": img[3], "Company": img[4], "OriginalFileName": img[1], "CommandLine": cmd,
-            "CurrentDirectory": cwd or f"C:\\Users\\{who}\\", "User": user, "LogonGuid": self.guid(), "LogonId": self.hexid(), "TerminalSessionId": "1",
+            "RuleName": rule, "UtcTime": self.utc(t), "ProcessGuid": self.sysmon_guid(host), "ProcessId": str(self.r.randrange(1000, 30000, 4)), "Image": path,
+            "FileVersion": version or img[5], "Description": img[2], "Product": img[3], "Company": img[4], "OriginalFileName": img[1], "CommandLine": cmd,
+            "CurrentDirectory": cwd or f"C:\\Users\\{who}\\", "User": user, "LogonGuid": self.sysmon_guid(host), "LogonId": self.hexid(), "TerminalSessionId": "1",
             "IntegrityLevel": integrity,
             "Hashes": f"SHA1={sha1.upper()},MD5={md5.upper()},SHA256={sha256.upper()},IMPHASH={hashlib.md5(image.encode()).hexdigest().upper()}",
-            "ParentProcessGuid": self.guid(), "ParentProcessId": str(self.r.randrange(1000, 30000, 4)), "ParentImage": par[0].format(user=who),
+            "ParentProcessGuid": self.sysmon_guid(host), "ParentProcessId": str(self.r.randrange(1000, 30000, 4)), "ParentImage": par[0].format(user=who),
             "ParentCommandLine": parent_cmd or f'"{par[0].format(user=who)}"', "ParentUser": user})
 
     def sysmon_net(self, t, host, src, who, image, dst, dport, dhost="-", proto="tcp", initiated=True, portname="https"):
         six = "true" if ":" in dst else "false"
         self.sysmon_event("network_activity", t, host, 3, 5, "NetworkConnect", {
-            "RuleName": "Usermode", "UtcTime": self.utc(t), "ProcessGuid": self.guid(), "ProcessId": str(self.r.randrange(1000, 30000, 4)),
+            "RuleName": "Usermode", "UtcTime": self.utc(t), "ProcessGuid": self.sysmon_guid(host), "ProcessId": str(self.r.randrange(1000, 30000, 4)),
             "Image": IMAGES[image][0].format(user=who), "User": f"CORP\\{who}" if who in self.people else who, "Protocol": proto,
             "Initiated": "true" if initiated else "false", "SourceIsIpv6": six, "SourceIp": src, "SourceHostname": f"{host}.{FQDN}",
             "SourcePort": str(self.r.randint(49152, 65535)) if initiated else "5353", "SourcePortName": "-" if initiated else "mdns",
@@ -600,22 +624,23 @@ Additional Information:
 
     def sysmon_file(self, t, host, who):  # 11, no route
         self.sysmon_event("unmapped_events", t, host, 11, 2, "FileCreate", {
-            "RuleName": "Downloads", "UtcTime": self.utc(t), "ProcessGuid": self.guid(), "ProcessId": str(self.r.randrange(1000, 30000, 4)),
+            "RuleName": "Downloads", "UtcTime": self.utc(t), "ProcessGuid": self.sysmon_guid(host), "ProcessId": str(self.r.randrange(1000, 30000, 4)),
             "Image": IMAGES["outlook"][0], "TargetFilename": f"C:\\Users\\{who}\\Downloads\\invoice-{self.r.randint(100, 999)}.docm",
             "CreationUtcTime": self.utc(t), "User": f"CORP\\{who}"})
 
     # ---- osquery
-    LINUX = {"web01": ("ubuntu", "Ubuntu", "22.04.5 LTS", "10.20.2.11"), "db01": ("rhel", "Red Hat Enterprise Linux", "9.5", "10.20.2.12")}
+    LINUX = {"app01": ("ubuntu", "Ubuntu", "22.04.5 LTS", "10.20.2.21"), "web01": ("ubuntu", "Ubuntu", "22.04.5 LTS", "10.20.2.11"), "pgsql01": ("rhel", "Red Hat Enterprise Linux", "9.5", "10.20.2.12")}
 
     def osquery(self, table, t, host, name, columns, action="added", logged_in=None):
         mac = host.startswith("mac-")
         plat, osn, osv, ip = ("darwin", "macOS", "15.7.2", "10.20.5.31") if mac else self.LINUX[host]
         log = t + dt.timedelta(seconds=self.r.randint(5, 55))
-        uid = str(uuid.uuid5(uuid.NAMESPACE_DNS, host)).upper()
+        uid, serial = str(uuid.uuid5(uuid.NAMESPACE_DNS, host)).upper(), "SN" + hashlib.md5(host.encode()).hexdigest()[:10].upper()
+        self.device_ids |= {uid, serial}
         rec = {"name": name, "hostIdentifier": uid, "calendarTime": log.strftime("%a %b %d %H:%M:%S %Y UTC"), "unixTime": int(log.timestamp()),
                "epoch": 0, "counter": self.r.randint(100, 9000), "numerics": False,
                "decorations": {"host_uuid": uid, "hostname": f"{host}.{FQDN}", "username": logged_in or "root", "platform": plat, "os_name": osn,
-                               "os_version": osv, "hardware_serial": hashlib.md5(host.encode()).hexdigest()[:10].upper(), "primary_ip": ip}}
+                               "os_version": osv, "hardware_serial": serial, "primary_ip": ip}}
         if isinstance(columns, list):
             rec.update({"snapshot": columns, "action": "snapshot"})
         else:
@@ -623,7 +648,7 @@ Additional Information:
         self.osq.append((t, rec))
         self.count(table, "osquery")
 
-    def osq_process(self, t, host, who, path, cmdline, cwd=None, parent=("/usr/bin/bash", "-bash"), image="bash", env="", root=False, audit=None):
+    def osq_process(self, t, host, who, path, cmdline, cwd=None, parent=("/usr/bin/bash", "-bash"), image="bash", env="", root=False, own_file=False):
         uid = "0" if who == "root" else str(self.people[who]["uid"])
         run = "0" if root else uid
         ts = str(int(t.timestamp()))
@@ -631,7 +656,7 @@ Additional Information:
         self.osquery("process_activity", t, host, "pack_endpoint_process_events", {
             "pid": str(self.r.randint(2000, 90000)), "path": path, "mode": "0100755", "cmdline": cmdline, "cmdline_size": str(len(cmdline)),
             "env": env, "env_count": str(env.count("=")), "env_size": str(len(env)), "cwd": cwd or f"/home/{who}", "auid": uid, "uid": run, "euid": run,
-            "suid": run, "fsuid": run, "gid": run, "egid": run, "sgid": run, "fsgid": run, "owner_uid": "0", "owner_gid": "0", "atime": ts,
+            "suid": run, "fsuid": run, "gid": run, "egid": run, "sgid": run, "fsgid": run, "owner_uid": uid if own_file else "0", "owner_gid": uid if own_file else "0", "atime": ts,
             "mtime": "1764547200", "ctime": "1764633600", "btime": "1764547200", "overflows": "", "parent": str(self.r.randint(1000, 1999)),
             "time": ts, "uptime": str(self.r.randint(10000, 900000)), "eid": f"{self.r.randrange(10**10):010d}", "status": "0", "syscall": "execve",
             # joined in the scheduled query: users, groups, hash, processes AS parent
@@ -662,22 +687,23 @@ Additional Information:
             "pid": str(self.r.randint(2000, 90000)), "fd": str(self.r.randint(3, 40)), "socket": str(self.r.randint(10**5, 10**6)), "family": "2",
             "protocol": "6", "local_address": self.LINUX[host][3], "remote_address": "10.20.2.12", "local_port": str(self.r.randint(32768, 60999)),
             "remote_port": "5432", "state": "ESTABLISHED", "net_namespace": "4026531840", "name": "psql", "path": "/usr/bin/psql",
-            "cmdline": f"psql -h db01 -U {who} claims", "uid": uid, "username": who, "sha256": self.hashes["psql"][2]}, action="snapshot", logged_in=who)
+            "cmdline": f"psql -h pgsql01 -U {who} claims", "uid": uid, "username": who, "sha256": self.hashes["psql"][2]}, action="snapshot", logged_in=who)
 
     # ---- syslog
     def log(self, table, t, host, app, pid, pri, msg, sd="-"):
-        if host == "db01":  # rsyslog, RSYSLOG_SyslogProtocol23Format
+        if host == "pgsql01":  # rsyslog, RSYSLOG_SyslogProtocol23Format
             line = f"<{pri}>1 {t.strftime('%Y-%m-%dT%H:%M:%S.%f')}+00:00 {host}.{FQDN} {app} {pid or '-'} - {sd} {msg}"
         else:  # RFC 3164
             line = f"<{pri}>{t.strftime('%b')} {t.day:2d} {t.strftime('%H:%M:%S')} {host} {app}{f'[{pid}]' if pid else ''}: {msg}"
         self.syslog.append((t, line))
         self.count(table, "syslog")
 
-    SD = '[timeQuality tzKnown="1" isSynced="1" syncAccuracy="1250"]'
+    SD = '[timeQuality tzKnown="1" isSynced="1" syncAccuracy="1250"][origin ip="10.20.2.12" swVersion="8.2102.0"]'
 
     def ssh(self, t, host, who, ip, method="publickey", ok=True, invalid=False, table="authentication"):
         pid, port = self.r.randint(1000, 60000), self.r.randint(32768, 60999)
         fp = "SHA256:" + base64.b64encode(hashlib.sha256(("key:" + who).encode()).digest()).decode().rstrip("=")
+        self.device_ids.add(fp) if method == "publickey" else None
         key = f": ED25519 {fp}" if method == "publickey" else ""
         verb = "Accepted" if ok else "Failed"
         self.log(table, t, host, "sshd", pid, 86, f"{verb} {method} for {'invalid user ' if invalid else ''}{who} from {ip} port {port} ssh2{key if ok or key else ''}", self.SD)
@@ -691,13 +717,13 @@ Additional Information:
             self.log("authentication", t, host, "sshd", pid, 86, f"pam_unix(sshd:session): session closed for user {who}", self.SD)
 
     def sudo(self, t, host, who, cmd, target="root", error=None, tty="pts/0"):
-        self.log("authentication", t, host, "sudo", self.r.randint(1000, 60000) if host == "db01" else None, 85,
+        self.log("authentication", t, host, "sudo", self.r.randint(1000, 60000) if host == "pgsql01" else None, 85,
                  f"{who} : {error + ' ; ' if error else ''}TTY={tty} ; PWD=/home/{who} ; USER={target} ; COMMAND={cmd}", self.SD)
 
     # ---- Active Directory
     def directory(self):
         base = dt.datetime(2026, 12, 14, 2, 0, tzinfo=UTC)
-        rows = [(p, base) for p in self.people.values() if p["logon"] not in {h[0] for h in NEW_HIRES}]
+        rows = [(p, base) for p in self.people.values() if p["logon"] not in {h[0] for h in NEW_HIRES} | {LOCAL_USER}]
         for p, exported in rows:
             changed = dt.datetime(2026, 1 + p["uid"] % 9, 11, 14, 5, p["uid"] % 60, tzinfo=UTC)
             if p["logon"] == "maria.lopez":
@@ -707,7 +733,7 @@ Additional Information:
             self.ad_user(p, changed, exported)
         for host, os_name in (("WS-0142", "Windows 11 Enterprise"), ("SRV-FILE01", "Windows Server 2022 Standard")):  # computers: no route
             self.ad.append((base, {
-                "exportedAt": base.strftime("%Y-%m-%dT%H:%M:%SZ"), "exportServer": f"DC01.{FQDN}", "objectClass": ["top", "person", "organizationalPerson", "user", "computer"],
+                "exportedAt": base.strftime("%Y-%m-%dT%H:%M:%SZ"), "exportServer": f"SRV-DC01.{FQDN}", "objectClass": ["top", "person", "organizationalPerson", "user", "computer"],
                 "sAMAccountType": 805306369, "objectSid": f"{DOMAIN_SID}-{3000 + len(self.ad)}", "sAMAccountName": host + "$", "name": host, "dNSHostName": f"{host}.{FQDN}",
                 "distinguishedName": f"CN={host},OU=Workstations,{BASE_DN}", "operatingSystem": os_name, "userAccountControl": 4096}))
             self.count("unmapped_events", "active_directory")
@@ -721,7 +747,7 @@ Additional Information:
             groups.append(f"CN=Domain Admins,CN=Users,{BASE_DN}")
         given, _, sn = p["full"].partition(" ")
         rec = {
-            "exportedAt": z(exported), "exportServer": f"DC01.{FQDN}", "objectClass": ["top", "person", "organizationalPerson", "user"], "sAMAccountType": 805306368,
+            "exportedAt": z(exported), "exportServer": f"SRV-DC01.{FQDN}", "objectClass": ["top", "person", "organizationalPerson", "user"], "sAMAccountType": 805306368,
             "objectGUID": str(uuid.uuid5(uuid.NAMESPACE_DNS, p["sid"])), "objectSid": p["sid"], "sAMAccountName": p["logon"], "userPrincipalName": p["upn"],
             "cn": p["full"], "name": p["full"], "displayName": p["full"], "givenName": given, "sn": sn, "mail": p["mail"],
             "proxyAddresses": [f"SMTP:{p['mail']}", f"smtp:{p['logon']}@mail.{MAIL}"], "department": p["dept"], "title": p["title"], "company": "Example Corp",
@@ -754,7 +780,7 @@ Additional Information:
         # Alice, Linux and macOS
         pid = self.ssh(at(9, 30), "web01", "alice.johnson", a["ip"])
         self.ssh_session(at(9, 30, 1), "web01", "alice.johnson", pid, True)
-        self.ssh(at(9, 41), "db01", "alice.johnson", a["ip"], "password", ok=False)
+        self.ssh(at(9, 41), "pgsql01", "alice.johnson", a["ip"], "password", ok=False)
         self.sudo(at(9, 33), "web01", "alice.johnson", "/usr/bin/systemctl restart nginx")
         self.ssh_session(at(11, 2), "web01", "alice.johnson", pid, False)
         self.osq_process(at(9, 33), "web01", "alice.johnson", "/usr/bin/sudo", "sudo systemctl restart nginx", root=True)
@@ -766,8 +792,21 @@ Additional Information:
         # Brute force: 25 failures in 5 minutes, then success
         t = at(13, 10)
         for i in range(25):
-            self.logon_failed(t + dt.timedelta(seconds=12 * i), "SRV-RDP01", "david.chen", "203.0.113.77", "KALI")
-        self.logon(t + dt.timedelta(seconds=12 * 25), "SRV-RDP01", "david.chen", 3, "203.0.113.77", "KALI", package="NTLM", version=3)
+            self.logon_failed(t + dt.timedelta(seconds=12 * i), "SRV-RDP01", "david.chen", "203.0.113.77", "KALI-VM7")
+        self.logon(t + dt.timedelta(seconds=12 * 25), "SRV-RDP01", "david.chen", 3, "203.0.113.77", "KALI-VM7", package="NTLM", version=3)
+        # One Linux server in all four event sources; nothing else mentions app01 or 10.20.2.21
+        app, addr = "app01", self.LINUX["app01"][3]
+        self.logon(at(14, 0), "SRV-FILE01", "svc.deploy", 3, addr, "APP01", package="NTLM")
+        self.sysmon_net(at(14, 1), "WS-0148", "10.20.4.148", "frank.miller", "curl", addr, 8443, f"{app}.{FQDN}")
+        self.osq_process(at(14, 2), app, "svc.deploy", "/opt/app/bin/release", "/opt/app/bin/release --target app01", own_file=True, image="bash")
+        self.osq_socket(at(14, 2, 5), app, "svc.deploy", "connect", "/opt/app/bin/release", "10.20.2.12", 5432)
+        self.ssh(at(14, 3), app, "liam.murphy", "10.20.4.153")
+        self.ssh(at(14, 4), "web01", "svc.deploy", addr)
+        # One address in three spellings: plain, IPv4-mapped; and IPv6 compressed and written out
+        self.logon(at(14, 10), "SRV-FILE01", "liam.murphy", 3, "::ffff:10.20.9.9")
+        self.ssh(at(14, 11), "pgsql01", "liam.murphy", "10.20.9.9")
+        self.ssh(at(14, 12), "pgsql01", "liam.murphy", "2001:db8:20::909")
+        self.sysmon_net(at(14, 13), "WS-0153", "2001:db8:20:0:0:0:0:909", "liam.murphy", "curl", "2001:db8:99::10", 443, "cdn.example.com")
         # Renamed account: same SID, two logon names
         old = RENAMED_FROM[0]
         self.logon(at(9, 1), "SRV-FILE01", "maria.lopez", 3, "10.20.4.145", name=old)
@@ -781,41 +820,61 @@ Additional Information:
         self.logon(w(), "WS-0147", ("S-1-5-18", "SYSTEM", "NT AUTHORITY"), 5, package="Negotiate")
         self.logon(w(), "WS-0147", ("S-1-5-90-0-1", "DWM-1", "Window Manager"), 2, package="Negotiate")
         self.logon(w(), "WS-0147", ("S-1-5-96-0-0", "UMFD-0", "Font Driver Host"), 2, package="Negotiate")
-        self.logon(w(), "DC01", ("S-1-5-7", "ANONYMOUS LOGON", "NT AUTHORITY"), 3, "10.20.4.99", "SCANNER01", package="NTLM")
+        self.logon(w(), "SRV-DC01", ("S-1-5-7", "ANONYMOUS LOGON", "NT AUTHORITY"), 3, "10.20.4.99", "SCANNER01", package="NTLM")
         self.logon(w(), "SRV-RDP01", "carol.white", 10, "10.20.4.147", "SRV-RDP01", package="Negotiate", version=3)
         self.logon(w(), "WS-0147", "carol.white", 9, "::1", package="Negotiate", TargetOutboundUserName="adm.jwalker", TargetOutboundDomainName="CORP")
         self.logon(w(), "SRV-SQL01", "svc.deploy", 3, "10.20.1.32", TransmittedServices=f"HTTP/SRV-APP01.{FQDN}")
         self.logon(w(), "SRV-FILE01", "adm.jwalker", 3, "2001:db8:20::160", package="Kerberos")
-        self.logon_failed(w(), "DC01", "backupadmin", "203.0.113.45", "WIN-TEST", sub="0xc0000064", domain="-")
-        self.logon_failed(w(), "DC01", "karen.silva", "10.20.4.152", "WS-0152", sub="0xc0000072")
-        self.logon_failed(w(), "DC01", "grace.kim", "10.20.4.149", "WS-0149", sub="0xc0000234")
-        self.explicit(w(), "WS-0147", "carol.white", "adm.jwalker", "DC01", "::1")
+        self.logon_failed(w(), "SRV-DC01", "backupadmin", "203.0.113.45", "WIN-TEST", sub="0xc0000064", domain="-")
+        self.logon_failed(w(), "SRV-DC01", "karen.silva", "10.20.4.152", "WS-0152", sub="0xc0000072")
+        self.logon_failed(w(), "SRV-DC01", "grace.kim", "10.20.4.149", "WS-0149", sub="0xc0000234")
+        self.explicit(w(), "WS-0147", "carol.white", "adm.jwalker", "SRV-DC01", "::1")
         self.logoff(w(), "SRV-FILE01", "bob.smith")
-        self.ssh(w(), "db01", "carol.white", "10.20.4.147")
-        self.ssh(w(), "db01", "backupadmin", "203.0.113.45", "password", ok=False, invalid=True)
+        self.ssh(w(), "pgsql01", "carol.white", "10.20.4.147")
+        self.ssh(w(), "pgsql01", "backupadmin", "203.0.113.45", "password", ok=False, invalid=True)
         self.ssh(w(), "web01", "root", "198.51.100.200", "password", ok=False)
-        self.ssh_session(w(), "db01", "liam.murphy", 4410, False)
-        self.sudo(w(), "db01", "liam.murphy", "/usr/bin/psql -U postgres", target="postgres")
+        self.ssh_session(w(), "pgsql01", "liam.murphy", 4410, False)
+        self.sudo(w(), "pgsql01", "liam.murphy", "/usr/bin/psql -U postgres", target="postgres")
         self.sudo(w(), "web01", "liam.murphy", "/opt/app/bin/release --check", target="svc.deploy")
         self.sudo(w(), "web01", "grace.kim", "/usr/bin/cat /etc/shadow", error="user NOT in sudoers")
         self.sudo(w(), "web01", "bob.smith", "/usr/bin/apt update", error="3 incorrect password attempts")
         self.sudo(w(), "web01", "carol.white", "/usr/sbin/usermod -aG docker frank.miller")
         self.sudo(w(), "web01", "carol.white", f"/usr/bin/env DB_PASSWORD={self.secret()} /opt/app/migrate.sh")
+        # a computer account; a local account (domain = the machine)
+        self.logon(w(), "SRV-DC01", (COMPUTER_SIDS["WS-0147"], "WS-0147$", "CORP.EXAMPLE.COM"), 3, "10.20.4.147")
+        self.logon(w(), LOCAL_HOST, LOCAL_USER, 2, "127.0.0.1", LOCAL_HOST, package="Negotiate")
+        self.logon(w(), "WS-0147", "carol.white", 9, "::1", package="Negotiate", TargetOutboundUserName=LOCAL_USER, TargetOutboundDomainName=LOCAL_HOST)
+        self.explicit(w(), LOCAL_HOST, LOCAL_USER, "carol.white", "SRV-FILE01")
+        self.created(w(), LOCAL_HOST, LOCAL_USER, "cmd", f"runas /user:{LOCAL_HOST}\\{LOCAL_USER} cmd.exe", "C:\\Windows\\explorer.exe", target=LOCAL_USER)
+        self.sysmon_process(w(), LOCAL_HOST, LOCAL_USER, "cmd", f"cmd.exe /c ping -n 1 SRV-DC01 && net use \\\\10.20.1.20\\share && type \\\\SRV-FILE01.{FQDN}\\public\\readme.txt")
+        self.account(w(), 4722, LOCAL_USER, by=LOCAL_USER, host=LOCAL_HOST)
+        self.account(w(), 4725, LOCAL_USER, by=None, host=LOCAL_HOST)
+        # built-in local account: a well-known name and RID, but the SID is that of the machine
+        self.logon(w(), LOCAL_HOST, (LOCAL_SID + "-500", "Administrator", LOCAL_HOST), 2, "127.0.0.1", LOCAL_HOST, package="Negotiate")
+        self.logon(w(), "SRV-DC01", (DOMAIN_SID + "-500", "Administrator", "CORP"), 2, "127.0.0.1", "SRV-DC01", package="Negotiate")
+        self.member_added(w(), LOCAL_HOST, "Kiosk Users", self.people[LOCAL_USER]["sid"], "-", by=LOCAL_USER)
+        # near misses: they look like addresses or names of machines and are not (NEAR_MISSES)
+        self.sysmon_process(w(), "WS-0147", "carol.white", "sqlbackup", "sqlbackup.exe --version 1.2.3.4 --min-os 10.0.22621.3085 --policy-oid 1.3.6.1.4.1.311.2.1.12 --since 14.12.2026 --at 09:12:33", version="10.2.0.1")
+        self.sysmon_process(w(), "WS-0147", "carol.white", "powershell", "powershell.exe [Convert]::FromBase64String($a); [Ops]::Add(1); C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe")
+        self.log("unmapped_events", w(), "web01", "kernel", None, 6, "[ 1.402911] ixgbe 0000:03:00.0: firmware version 3.1.4.1, std::chrono::seconds, bus 03:00:00")
+        self.osquery("unmapped_events", w(), "web01", "pack_endpoint_interface_details", {"interface": "eth0", "mac": "02:42:ac:11:00:02", "type": "1", "mtu": "1500"})
+        self.log("unmapped_events", w(), "web01", "kernel", None, 6, "eth0: link up, hwaddr 02:42:ac:11:00:02, addr 10.20.2.11/24, gw fe80::1%eth0, loopback 127.0.0.1 and ::1, any 0.0.0.0")
+        self.device_ids.add("02:42:ac:11:00:02")
         # process_activity
         self.created(w(), "WS-0147", "carol.white", "cmd", "cmd.exe /c runas /user:CORP\\adm.jwalker mmc.exe", "C:\\Windows\\explorer.exe", target="adm.jwalker", elevation="%%1937", label="S-1-16-12288")
-        self.created(w(), "WS-0147", None, "svchost", SYS32 + "svchost.exe -k netsvcs -p", SYS32 + "services.exe", elevation="%%1936", label="S-1-16-16384")
+        self.created(w(), "WS-0147", None, "svchost", SYS32 + "svchost.exe -k netsvcs -p", SYS32 + "services.exe", target=("S-1-5-20", "0x3e4"), elevation="%%1936", label="S-1-16-16384")
         cmd = f'net user nina.patel {self.secret(10)} /add /domain /fullname:"Nina Patel"'
-        self.created(w(), "DC01", "adm.jwalker", "net", cmd, SYS32 + "cmd.exe", elevation="%%1937", label="S-1-16-12288")
-        self.sysmon_process(w(), "DC01", "adm.jwalker", "net", cmd, integrity="High", rule="technique_id=T1136.002,technique_name=Domain Account")
+        self.created(w(), "SRV-DC01", "adm.jwalker", "net", cmd, SYS32 + "cmd.exe", elevation="%%1937", label="S-1-16-12288")
+        self.sysmon_process(w(), "SRV-DC01", "adm.jwalker", "net", cmd, integrity="High", rule="technique_id=T1136.002,technique_name=Domain Account")
         self.sysmon_process(w(), "WS-0148", "frank.miller", "curl", f'curl.exe -H "Authorization: Bearer {self.secret(40)}" https://api.example.com/v1/export', parent="powershell")
         self.sysmon_process(w(), "SRV-SQL01", "NT AUTHORITY\\SYSTEM", "sqlbackup", f"sqlbackup.exe --server=SRV-SQL01 --password={self.secret()} --out=D:\\backup", parent="svchost", cwd=SYS32, integrity="System")
         self.sysmon_process(w(), "WS-0146", "bob.smith", "cmd", f"cmd.exe /c curl -u bob.smith:{self.secret()} https://files.example.com/drop")
-        self.osq_process(w(), "db01", "liam.murphy", "/usr/bin/mysqldump", f"mysqldump --user=backup --password={self.secret()} claims", image="mysqldump")
+        self.osq_process(w(), "pgsql01", "liam.murphy", "/usr/bin/mysqldump", f"mysqldump --user=backup --password={self.secret()} claims", image="mysqldump")
         aws = "".join(r.choice("abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789/+") for _ in range(39)) + "Q"
         akid = "AKIA" + "".join(r.choice("ABCDEFGHJKLMNPQRSTUVWXYZ234567") for _ in range(16))
         self.secrets += [aws, akid]
         self.osq_process(w(), "web01", "frank.miller", "/usr/bin/bash", "bash deploy.sh", env=f"HOME=/home/frank.miller USER=frank.miller AWS_ACCESS_KEY_ID={akid} AWS_SECRET_ACCESS_KEY={aws}")
-        self.osq_process(w(), "web01", "frank.miller", "/usr/bin/psql", f"psql postgres://reporting:{self.secret()}@db01:5432/claims", image="psql")
+        self.osq_process(w(), "web01", "frank.miller", "/usr/bin/psql", f"psql postgres://reporting:{self.secret()}@pgsql01:5432/claims", image="psql")
         self.osq_process(w(), "web01", "carol.white", "/usr/sbin/useradd", 'useradd -m -c "Oscar Lindqvist" -s /bin/bash oscar.lindqvist', image="useradd", root=True)
         self.osq_process(w(), "web01", "root", "/usr/sbin/logrotate", "/usr/sbin/logrotate /etc/logrotate.conf", cwd="/", parent=("/usr/sbin/cron", "/usr/sbin/CRON -f"))
         self.osq_mac(w(), "mac-0109", "carol.white", "/usr/bin/ssh", "ssh liam.murphy@web01", image="ssh", team="", signing="com.apple.ssh")
@@ -823,8 +882,8 @@ Additional Information:
         # network_activity
         self.sysmon_net(w(), "WS-0147", "10.20.4.147", "NT AUTHORITY\\NETWORK SERVICE", "svchost", "224.0.0.251", 5353, proto="udp", initiated=False, portname="mdns")
         self.sysmon_net(w(), "WS-0148", "2001:db8:20::148", "frank.miller", "curl", "2001:db8:99::10", 443, "cdn.example.com")
-        self.osq_socket(w(), "db01", "root", "bind", "/usr/bin/postgres", "", 0, local="0.0.0.0", lport=5432)
-        self.osq_socket(w(), "db01", "root", "accept", "/usr/sbin/sshd", "10.20.4.147", 51514, lport=22)
+        self.osq_socket(w(), "pgsql01", "root", "bind", "/usr/bin/postgres", "", 0, local="0.0.0.0", lport=5432)
+        self.osq_socket(w(), "pgsql01", "root", "accept", "/usr/sbin/sshd", "10.20.4.147", 51514, lport=22)
         self.osq_socket(w(), "web01", "frank.miller", "connect", "/usr/bin/curl", "203.0.113.150", 8443, image="curl-linux", status="failed")
         self.osq_open_socket(w(), "web01", "frank.miller")
         # account_change
@@ -835,20 +894,20 @@ Additional Information:
         for eid, who in ((4722, "nina.patel"), (4725, "karen.silva"), (4726, "quentin.dubois")):
             self.account(w(), eid, who)
         self.account(w(), 4740, "grace.kim", by=None)
-        self.member_added(w(), "DC01", "GRP-VPN-Users", self.people["bob.smith"]["sid"], self.dn("Bob Smith"))
+        self.member_added(w(), "SRV-DC01", "GRP-VPN-Users", self.people["bob.smith"]["sid"], self.dn("Bob Smith"))
         self.member_added(w(), "SRV-RDP01", "Administrators", self.people["carol.white"]["sid"], "-")
         self.useradd(w(), "web01", "oscar.lindqvist")
-        self.useradd(w(), "db01", "nina.patel")
+        self.useradd(w(), "pgsql01", "nina.patel")
         self.usermod(w(), "web01", "frank.miller")
-        self.log("account_change", w(), "db01", "usermod", 5120, 86, "lock user 'karen.silva' password", self.SD)
-        self.log("account_change", w(), "db01", "usermod", 5121, 86, "change user 'karen.silva' shell from '/bin/bash' to '/sbin/nologin'", self.SD)
-        self.log("account_change", w(), "db01", "userdel", 5122, 86, "delete user 'quentin.dubois'", self.SD)
+        self.log("account_change", w(), "pgsql01", "usermod", 5120, 86, "lock user 'karen.silva' password", self.SD)
+        self.log("account_change", w(), "pgsql01", "usermod", 5121, 86, "change user 'karen.silva' shell from '/bin/bash' to '/sbin/nologin'", self.SD)
+        self.log("account_change", w(), "pgsql01", "userdel", 5122, 86, "delete user 'quentin.dubois'", self.SD)
         # no route
-        self.special_logon(w(), "DC01", "adm.jwalker")
+        self.special_logon(w(), "SRV-DC01", "adm.jwalker")
         self.log_cleared(w(), "WS-0147", "carol.white")
         self.sysmon_file(w(), "WS-0149", "grace.kim")
         self.sysmon_event("unmapped_events", w(), "WS-0149", 22, 5, "DnsQuery", {
-            "RuleName": "-", "UtcTime": self.utc(START), "ProcessGuid": self.guid(), "ProcessId": "8120", "QueryName": "login.example.com", "QueryStatus": "0",
+            "RuleName": "-", "UtcTime": self.utc(START), "ProcessGuid": self.sysmon_guid("WS-0149"), "ProcessId": "8120", "QueryName": "login.example.com", "QueryStatus": "0",
             "QueryResults": "::ffff:198.51.100.80;", "Image": IMAGES["outlook"][0], "User": "CORP\\grace.kim"})
         self.osquery("unmapped_events", w(), "web01", "pack_endpoint_users", {
             "uid": "20108", "gid": "20108", "username": "bob.smith", "description": "Bob Smith", "directory": "/home/bob.smith", "shell": "/bin/bash", "uuid": ""})
@@ -859,8 +918,8 @@ Additional Information:
         self.log("unmapped_events", w(), "web01", "CRON", 7001, 78, "(carol.white) CMD (/home/carol.white/bin/rotate.sh)")
         self.log("unmapped_events", w(), "web01", "sshd", 7002, 86, "Disconnected from user bob.smith 10.20.4.146 port 40222")
         self.log("unmapped_events", w(), "web01", "sshd", 7003, 86, "Connection closed by authenticating user liam.murphy 10.20.4.153 port 40991 [preauth]")
-        self.log("unmapped_events", w(), "db01", "sshd", 7004, 85, "pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=10.20.4.149  user=grace.kim", self.SD)
-        self.log("unmapped_events", w(), "db01", "systemd-logind", 702, 38, "New session 42 of user carol.white.", self.SD)
+        self.log("unmapped_events", w(), "pgsql01", "sshd", 7004, 85, "pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=10.20.4.149  user=grace.kim", self.SD)
+        self.log("unmapped_events", w(), "pgsql01", "systemd-logind", 702, 38, "New session 42 of user carol.white.", self.SD)
 
     def useradd(self, t, host, who):
         uid, pid = self.people[who]["uid"], self.r.randint(1000, 60000)
@@ -875,12 +934,12 @@ Additional Information:
     def noise(self):
         r, t = self.r, self.when()
         who = r.choice(self.background)
-        p, lin = self.people[who], r.choice(["web01", "db01"])
+        p, lin = self.people[who], r.choice(["web01", "pgsql01"])
         doc = f"C:\\Users\\{who}\\Documents\\{r.choice(['plan', 'notes', 'budget'])}.xlsx"
         kinds = [
-            (20, lambda: self.logon(t, r.choice(["SRV-FILE01", "DC01"]), who, 3, p["ip"])),
+            (20, lambda: self.logon(t, r.choice(["SRV-FILE01", "SRV-DC01"]), who, 3, p["ip"])),
             (4, lambda: self.logon(t, p["host"], who, 2, "127.0.0.1", p["host"], package="Negotiate")),
-            (12, lambda: self.logoff(t, r.choice(["SRV-FILE01", "DC01"]), who)),
+            (12, lambda: self.logoff(t, r.choice(["SRV-FILE01", "SRV-DC01"]), who)),
             (3, lambda: self.logon_failed(t, p["host"], who, "127.0.0.1", p["host"], 2)),
             (2, lambda: self.explicit(t, p["host"], who, "svc.sqlbackup", "SRV-SQL01")),
             (12, lambda: self.created(t, p["host"], who, "outlook", f'"{IMAGES["outlook"][0]}" /safe "{doc}"', "C:\\Windows\\explorer.exe")),
@@ -890,10 +949,10 @@ Additional Information:
             (3, lambda: self.sudo(t, lin, who, r.choice(["/usr/bin/apt update", "/usr/bin/journalctl -u nginx", "/usr/bin/tail /var/log/syslog"]))),
             (8, lambda: self.osq_process(t, lin, who, "/usr/bin/git", f"git -C /home/{who}/repo fetch", image="git")),
             (6, lambda: self.osq_socket(t, lin, who, "connect", "/usr/bin/curl", f"203.0.113.{r.randint(100, 200)}", 443, image="curl-linux")),
-            (2, lambda: self.special_logon(t, "DC01", "adm.jwalker")),
+            (2, lambda: self.special_logon(t, "SRV-DC01", "adm.jwalker")),
             (1, lambda: self.sysmon_file(t, p["host"], who)),
             (1, lambda: self.account(t, 4740, who, by=None)),
-            (1, lambda: self.member_added(t, "DC01", r.choice(["GRP-VPN-Users", "GRP-Finance-RW"]), p["sid"], self.dn(p["full"]))),
+            (1, lambda: self.member_added(t, "SRV-DC01", r.choice(["GRP-VPN-Users", "GRP-Finance-RW"]), p["sid"], self.dn(p["full"]))),
             (1, lambda: self.log("unmapped_events", t, lin, "CRON", r.randint(1000, 60000), 78, "pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)")),
         ]
         r.choices([k for _, k in kinds], [n for n, _ in kinds])[0]()
@@ -922,19 +981,30 @@ Additional Information:
     def planted(self, written):
         """written: the source files. Only values that occur in them are listed."""
         everyone = list(self.people.values())
+        full = lambda h: f"{h}.{FQDN}"  # noqa: E731
+        machines = [p["host"] for p in everyone] + list(SERVERS) + list(self.LINUX) + ["SRV-APP01", "WS-0171", "mac-0104", "mac-0109"]
+        outside = ["KALI-VM7", "WIN-TEST", "SCANNER01"] + [h + ".example.com" for h in ("api", "cdn", "mail", "login", "files")]
+        ips = set(re.findall(r"(?<![0-9a-z.])(?:10\.20|192\.0\.2|198\.51\.100|203\.0\.113|224\.0)\.[0-9.]*[0-9]", written)) | set(re.findall(r"2001:db8:[0-9a-f:]*[0-9a-f]|fe80::1", written))
         old_logon, old_full = RENAMED_FROM
         sid = lambda n: self.people[n]["sid"]  # noqa: E731
         sensitive = {
             "username": sorted([p["logon"] for p in everyone] + [old_logon]),
-            "sid": sorted([p["sid"] for p in everyone] + [f"{OLD_DOMAIN_SID}-{n}" for n in (5112, 5109, 5203)]),
+            "sid": sorted([p["sid"] for p in everyone] + [f"{OLD_DOMAIN_SID}-{n}" for n in (5112, 5109, 5203)] + list(COMPUTER_SIDS.values()) + [LOCAL_SID]),
             "person_name": sorted([p["full"] for p in everyone] + [old_full]),
             "email": sorted([p["mail"] for p in everyone] + [p["upn"] for p in everyone] + [f"{old_logon}@{MAIL}", f"{old_logon}@{FQDN}"]),
+            "hostname": sorted({h for m in machines for h in (m, full(m))} | set(outside)),
+            "ip": sorted(ips),
+            "device_id": sorted(self.device_ids),
+            "address_part": ["Austin HQ", "Dublin"],
         }
+        short = {"web01", "app01", "pgsql01"}  # so short that they occur by chance in the text of an index
+        sensitive["hostname"] = [h for h in sensitive["hostname"] if h not in short]
         return {
             "sensitive": {c: [v for v in vs if v.lower() in written] for c, vs in sensitive.items()},
             "never_revealable": self.secrets,
             "row_counts": {t: {**c, "total": sum(c.values())} for t, c in sorted(self.counts.items())},
             "personas": {
+                "search": {"src_endpoint_ip": "ip", "device_hostname": "hostname", "note": "clear host names and addresses below: get the index of the value from /v1/index with this class, filter on <column>_idx"},
                 "note": "Counts are rows whose *_idx equals the index of the value. They do not depend on --rows.",
                 "same_user_everywhere": {
                     "username": "alice.johnson", "sid": sid("alice.johnson"), "person_name": "Alice Johnson", "email": f"alice.johnson@{MAIL}",
@@ -962,7 +1032,40 @@ Additional Information:
                     "rows_by_old_user_name_idx": {"authentication": {"windows_security": 1}, "user_directory": {"active_directory": 1}},
                     "rows_by_new_user_name_idx": {"authentication": {"windows_security": 2}, "user_directory": {"active_directory": 1}},
                 },
-                "stays_clear": {"user_name_tok": ["SYSTEM", "DWM-1", "UMFD-0", "ANONYMOUS LOGON", "root"], "user_sid_tok": ["S-1-5-18", "S-1-5-7", "S-1-5-90-0-1"]},
+                "one_machine": {
+                    "hostname": f"app01.{FQDN}", "note": "syslog and Windows log it without the domain; the operators complete it",
+                    "rows": [
+                        {"table": "authentication", "source": "windows_security", "column": "src_endpoint_hostname_idx", "count": 1},
+                        {"table": "authentication", "source": "syslog", "column": "device_hostname_idx", "count": 1},
+                        {"table": "network_activity", "source": "windows_sysmon", "column": "dst_endpoint_hostname_idx", "count": 1},
+                        {"table": "network_activity", "source": "osquery", "column": "device_hostname_idx", "count": 1},
+                        {"table": "process_activity", "source": "osquery", "column": "device_hostname_idx", "count": 1}],
+                },
+                "one_address": {
+                    "ip": self.LINUX["app01"][3],
+                    "rows": [
+                        {"table": "authentication", "source": "windows_security", "column": "src_endpoint_ip_idx", "count": 1},
+                        {"table": "authentication", "source": "syslog", "column": "src_endpoint_ip_idx", "count": 1},
+                        {"table": "network_activity", "source": "windows_sysmon", "column": "dst_endpoint_ip_idx", "count": 1},
+                        {"table": "network_activity", "source": "osquery", "column": "src_endpoint_ip_idx", "count": 1},
+                        {"table": "network_activity", "source": "osquery", "column": "device_ip_idx", "count": 1},
+                        {"table": "process_activity", "source": "osquery", "column": "device_ip_idx", "count": 1}],
+                },
+                "one_address_two_spellings": {
+                    "ip": "10.20.9.9", "spellings": ["10.20.9.9", "::ffff:10.20.9.9"],
+                    "rows": [
+                        {"table": "authentication", "source": "windows_security", "column": "src_endpoint_ip_idx", "count": 1},
+                        {"table": "authentication", "source": "syslog", "column": "src_endpoint_ip_idx", "count": 1}],
+                },
+                "one_ipv6_two_spellings": {
+                    "ip": "2001:db8:20::909", "spellings": ["2001:db8:20::909", "2001:db8:20:0:0:0:0:909"],
+                    "rows": [
+                        {"table": "authentication", "source": "syslog", "column": "src_endpoint_ip_idx", "count": 1},
+                        {"table": "network_activity", "source": "windows_sysmon", "column": "src_endpoint_ip_idx", "count": 1}],
+                },
+                "near_misses": NEAR_MISSES,
+                "short_hostnames": sorted(short),
+                "stays_clear": {"src_endpoint_ip_tok": ["127.0.0.1", "::1"], "user_domain_tok": ["CORP", "NT AUTHORITY"], "user_name_tok": ["SYSTEM", "DWM-1", "UMFD-0", "ANONYMOUS LOGON", "root"], "user_sid_tok": ["S-1-5-18", "S-1-5-7", "S-1-5-90-0-1", DOMAIN_SID + "-500"]},
             },
         }
 

@@ -8,6 +8,7 @@ real collector and processor.
 import base64
 import datetime as dt
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -25,6 +26,7 @@ DATASET = os.path.join(HERE, "..", "..", "datasets", "endpoint_security.yaml")
 PACKS = os.path.join(HERE, "..", "..", "..", "internal", "patternengine", "rulepacks")
 COLLECTED = dt.datetime(2026, 12, 17, tzinfo=dt.timezone.utc)
 failures = []
+NO_INDEX = set()
 
 
 def check(ok, what, detail=""):
@@ -56,16 +58,55 @@ def syslog_header(line):
     return when, a, msg
 
 
-def condition(expr, attrs, message):
-    """The two forms the syslog operators use: `attributes.X in [..]` and `body.message matches ".."`."""
-    for part in expr.split(" and "):
-        m = re.fullmatch(r"attributes\.(\w+) in (\[.*\])", part)
-        n = re.fullmatch(r'body\.message matches (".*")', part)
-        if not m and not n:
-            raise SystemExit(f"check.py cannot read the condition {part!r}")
-        if m and attrs.get(m[1]) not in json.loads(m[2]) or n and not re.search(json.loads(n[1]), message):
-            return False
-    return True
+PATH = r"(?:attributes|body)(?:\.\w+)*"
+
+
+def evaluate(expr, rec):
+    """The part of expr-lang the operators use, as Python: paths, matches, ==, !=, in, and, or, not, +, type(), trimSuffix()."""
+    def get(path):
+        node = rec
+        for k in path.split("."):
+            if node is not None and not isinstance(node, dict):
+                raise TypeError(f"{path}: {k} of a {type(node).__name__}")  # a run-time error in the collector too
+            node = (node or {}).get(k)
+        return node
+
+    parts = re.split(r'("(?:[^"\\]|\\.)*")', expr)
+    for i in range(0, len(parts), 2):
+        parts[i] = re.sub(PATH, lambda m: f"get({m[0]!r})", parts[i]).replace(" matches ", " |matches| ").replace("nil", "None")
+    code = re.sub(r"(get\('[^']*'\)) \|matches\| (\"(?:[^\"\\]|\\.)*\")", r"matches(\1, \2)", "".join(parts))
+    kind = lambda v: "nil" if v is None else "map" if isinstance(v, dict) else "string" if isinstance(v, str) else "other"  # noqa: E731
+    return eval(code, {"__builtins__": {}}, {"get": get, "matches": lambda v, p: re.search(p, v) is not None, "type": kind,  # noqa: S307 - our own dataset file
+                                             "trimSuffix": lambda v, x: v[:-len(x)] if v.endswith(x) else v})
+
+
+def operate(rec, operators):
+    """add, remove, move and regex_parser; the parsers of the source format have run already."""
+    def parent(path):
+        *way, last = path.split(".")
+        node = rec
+        for k in way:
+            node = node[k]
+        return node, last
+
+    for op in operators:
+        if op["type"] not in ("add", "remove", "move", "regex_parser") or "if" in op and not evaluate(op["if"], rec):
+            continue
+        if op["type"] == "add":
+            node, k = parent(op["field"])
+            m = re.fullmatch(r"EXPR\((.*)\)", op["value"])
+            node[k] = evaluate(m[1], rec) if m else op["value"]
+        elif op["type"] == "remove":
+            node, k = parent(op["field"])
+            del node[k]
+        elif op["type"] == "move":
+            (a, x), (b, y) = parent(op["from"]), parent(op["to"])
+            b[y] = a.pop(x)
+        else:
+            m = re.search(op["regex"], evaluate(op["parse_from"], rec))
+            check(bool(m), f"{op['id']} matches its lines") if not m else None
+            rec["attributes"].update({k: v or "" for k, v in m.groupdict().items()} if m else {})
+    return rec
 
 
 def syslog_record(line, operators):
@@ -73,14 +114,7 @@ def syslog_record(line, operators):
     if got is None:
         return None
     when, attrs, msg = got
-    for op in operators:
-        if "event_kind" in str(op.get("field")) and condition(op["if"], attrs, msg):
-            attrs["event_kind"] = op["value"]
-        if op["type"] == "regex_parser" and condition(op["if"], attrs, msg):
-            m = re.search(op["regex"], msg)
-            check(bool(m), f"{op['id']} matches its lines") if not m else None
-            attrs.update({k: v or "" for k, v in m.groupdict().items()} if m else {})
-    return {"attributes": attrs, "body": {"message": msg}, "time": when}
+    return operate({"attributes": attrs, "body": {"message": msg}, "time": when}, [o for o in operators if o.get("to") != "body.message"])
 
 
 def read(spec, folder):
@@ -94,7 +128,7 @@ def read(spec, folder):
                         check(False, "syslog line parses", line)
                         continue
                 else:
-                    rec = {"attributes": {}, "body": json.loads(line), "time": COLLECTED}
+                    rec = operate({"attributes": {}, "body": json.loads(line), "time": COLLECTED}, s["operators"])
                 yield source, {**rec, "resource": {"source": source}, "observed_time": COLLECTED, "extra": {}}
 
 
@@ -107,7 +141,15 @@ MARK = re.compile(r"\[REDACTED:[^\]]*\]")
 def norm(cls, v):
     if cls == "username":
         return v.rsplit("\\", 1)[-1].split("@")[0].lower()
-    return {"sid": v.upper, "person_name": lambda: " ".join(v.lower().split())}.get(cls, lambda: v)()
+    if cls == "ip":
+        try:
+            a = ipaddress.ip_address(v)
+            return str(getattr(a, "ipv4_mapped", None) or a)
+        except ValueError:
+            return v.lower()
+    if cls == "hostname":
+        return v.lower().rstrip(".") or v
+    return {"sid": v.upper, "device_id": v.upper, "person_name": lambda: " ".join(v.lower().split())}.get(cls, lambda: v)()
 
 
 def index(cls, v):
@@ -115,7 +157,7 @@ def index(cls, v):
 
 
 def token(cls, v):
-    return f"tok:{cls}:v1:{index(cls, v)}.{'K' * 16}.{hashlib.sha256(v.encode()).hexdigest()}~"
+    return f"tok:{cls}:v1:{'' if cls in NO_INDEX else index(cls, v)}.{'K' * 16}.{hashlib.sha256(v.encode()).hexdigest()}~"
 
 
 class Tokenizer:
@@ -172,7 +214,7 @@ class Tokenizer:
         out = {k: self.keys(rec[k], k, found) for k in ("attributes", "body")}
         out = {k: strings(v, lambda s: self.text(s, found)) for k, v in out.items()}
         for v, r in sorted(found, key=lambda x: -len(x[0])):
-            rx = re.compile(r"(?<!\w)" + re.escape(v) + r"(?!\w)", re.I)
+            rx = re.compile((r"(?<!\w)" if re.match(r"\w", v) else "") + re.escape(v) + (r"(?!\w)" if re.search(r"\w$", v) else ""), re.I)
             out = {k: strings(n, lambda s: self.sub(rx, 0, s, lambda x: self.put(dict(r, replace_elsewhere=False), x, []))) for k, n in out.items()}
         return {**rec, **out}
 
@@ -206,11 +248,12 @@ def run(spec, ds, rows):
     tk, engine = Tokenizer(spec["field_rules"]), normalize.Normalizer(ds)
     tables, reasons, leaks, classes, seen_raw = {}, set(), set(), set(), json.dumps([r for _, r in records], default=str, ensure_ascii=False).lower()
     secret = [(c, v.lower()) for c, vs in planted["sensitive"].items() for v in vs] + [("never_revealable", v.lower()) for v in planted["never_revealable"]]
-    done = []
+    done, texts = [], []
     for source, rec in records:
         out = tk.record(rec)
         done.append((source, out))
         text = json.dumps(out, default=str, ensure_ascii=False)
+        texts.append(text)
         classes |= {m[1] for m in TOKEN.finditer(text)}
         low = json.dumps(strings(json.loads(text), lambda s: TOKEN.sub("", s)), ensure_ascii=False).lower()
         leaks |= {(source, c, v) for c, v in secret if v in low}
@@ -245,17 +288,65 @@ def run(spec, ds, rows):
                         if n != by_source.get(s, 0):
                             check(False, f"{name} {key} {t}/{s}", f"{n} != {by_source.get(s, 0)}")
     check(True, "persona counts compared")
-    burst = [r for r in tables["authentication"] if r["src_endpoint_ip"] == P["brute_force"]["src_endpoint_ip"]]
-    check(sorted(r["status_id"] for r in burst) == [1] + [2] * 25 and max(burst, key=lambda r: r["event_time"])["status_id"] == 1, "brute force: 25 failures, then success")
-    sid_row = [r for r in tables["account_change"] if r["user_sid_idx"] == index("sid", P["sid_only"]["sid"])]
-    check(len(sid_row) == 1 and sid_row[0]["user_name_tok"] is None and sid_row[0]["actor_user_name_tok"] == "SRV-RDP01$", "SID-only event has no user name")
+    B, one = P["brute_force"], P["sid_only"]
+    burst = [r for r in tables["authentication"] if r["src_endpoint_ip_idx"] == index("ip", B["src_endpoint_ip"]) and r["device_hostname_idx"] == index("hostname", B["device_hostname"])]
+    check(sorted(r["status_id"] for r in burst) == [1] + [2] * 25 and max(burst, key=lambda r: r["event_time"])["status_id"] == 1, "brute force, by address index: 25 failures, then success")
+    sid_row = [r for r in tables["account_change"] if r["user_sid_idx"] == index("sid", one["sid"])]
+    check(len(sid_row) == 1 and sid_row[0]["user_name_tok"] is None and sid_row[0]["actor_user_name_tok"] is None
+          and sid_row[0]["device_hostname_idx"] == sid_row[0]["actor_computer_hostname_idx"] == index("hostname", one["device_hostname"]),
+          "SID-only event has no user name; the machine added the member")
+    for name in ("one_machine", "one_address", "one_address_two_spellings", "one_ipv6_two_spellings"):
+        cls = "hostname" if name == "one_machine" else "ip"
+        for w in P[name]["rows"]:
+            n = {count(w["table"], w["source"], w["column"], cls, v) for v in P[name].get("spellings", [P[name][cls]])}
+            check(n == {w["count"]}, f"{name}: {w['table']}/{w['source']} {w['column']}", n)
+        total = sum(1 for t, rs in tables.items() for r in rs for c, v in r.items() if c.endswith("_idx") and v == index(cls, P[name][cls]))
+        check(total == sum(w["count"] for w in P[name]["rows"]), f"{name}: no other row has this index", total)
+    clear = "\n".join(TOKEN.sub("", x) for x in texts)
+    gone = [v for v in P["near_misses"] if json.dumps(v, ensure_ascii=False)[1:-1] not in clear]
+    check(not gone, f"{len(P['near_misses'])} near misses stay clear", gone)
+    low = clear.lower()
+    short = [v for v in P["short_hostnames"] if re.search(r"(?<![a-z0-9])" + v + r"(?![a-z0-9])", low)]
+    check(not short, "short host names are gone, as whole words", short)
+    wrong = {(t, c.name) for t, table in ds.tables.items() for c in table.columns.values() if c.cls for r in tables[t]
+             for m in TOKEN.finditer(r[c.name + "_tok"] or "") if m[1] != c.cls or TOKEN.fullmatch(r[c.name + "_tok"]) is None}
+    check(not wrong, "a column holds whole tokens of its own class only", sorted(wrong))
+    # What is still readable in a classed column, and which clear value stands for one machine only
+    rest = {}
+    for t, table in ds.tables.items():
+        for c in table.columns.values():
+            if c.cls:
+                rest.setdefault(c.cls, set()).update(v for r in tables[t] for v in [r[c.name + "_tok"]] if v and not TOKEN.search(v))
+    if "-v" in sys.argv:
+        print("clear in classed columns", {k: sorted(v)[:40] for k, v in rest.items()})
+    check(rest["ip"] <= {"127.0.0.1", "::1", "0.0.0.0", "::"} and not rest["device_id"] and not rest["address_part"] and not rest["contact_part"], "addresses and device IDs: only loopback and unspecified stay clear", rest)
+    check(rest["hostname"] <= {"CORP", "CORP.EXAMPLE.COM", "NT AUTHORITY", "BUILTIN", "Builtin", "Window Manager", "Font Driver Host", "-"}, "host name columns: only the AD domain and built-in authorities stay clear", rest["hostname"])
+    check(all(not v.isdigit() or int(v) < 1000 for v in rest["sid"]), "Unix IDs of people are tokens", rest["sid"])
+    # A clear value on 5 rows or more that all come from one machine, while the column has several values: it could stand for the machine.
+    for t, table in ds.tables.items():
+        tied = {}
+        for c, _, _ in table.schema:
+            by = {}
+            if c == "ingest_time" or c.endswith(("_tok", "_idx")) or "device_hostname_idx" not in tables[t][0]:
+                continue
+            for r in tables[t]:
+                if isinstance(r[c], str) and not TOKEN.search(r[c]):
+                    by.setdefault(r[c], []).append((r["source"], r["device_hostname_idx"]))
+            hit = [v for v, w in by.items() if len(w) >= 5 and len(set(w)) == 1]
+            if hit and len(by) > 1:
+                tied[c] = sorted(hit)[:4]
+        # event_code, message, severity, group_name: kinds of event that only a domain controller logs.
+        # OS: a system that one machine only runs does point to it; clear, and documented as a residual.
+        tied = {c: v for c, v in tied.items() if c not in ("metadata_event_code", "message", "severity", "group_name", "device_os_name", "device_os_version")}
+        if t != "user_directory":  # one domain controller exports all of it
+            check(not tied, f"{t}: no clear value stands for one machine", tied)
     look = [r for r in tables["user_directory"] if r["user_sid_idx"] == index("sid", P["sid_only"]["sid"])]
     check(len(look) == 1 and look[0]["user_name_idx"] == index("username", "priya.raman"), "user_directory resolves it")
     for col, vals in P["stays_clear"].items():
         have = {r.get(col) for t in tables.values() for r in t}
         check(set(vals) <= have, f"built-in values stay clear in {col}", set(vals) - have)
     used = "\n".join(json.dumps(r, default=str) for t in tables.values() for r in t)
-    check(all(g in used for g in ("GRP-VPN-Users", "Remote Desktop Users", "SRV-FILE01$")), "group and computer names stay clear")
+    check(all(g in used for g in ("GRP-VPN-Users", "Remote Desktop Users")), "group names stay clear")
     check(len({r["event_uid"] for t in tables.values() for r in t}) == len(records), "event_uid is unique")
     for t, table in ds.tables.items():
         empty = [c for c, _, _ in table.schema if c != "ingest_time" and all(r[c] is None for r in tables[t])]
@@ -278,6 +369,7 @@ def main():
     ds = normalize.load_dataset(DATASET)
     with open(DATASET, encoding="utf-8") as f:
         spec = yaml.safe_load(f)
+    NO_INDEX.update(ds.no_index_classes)
     check(True, "YAML parses and loads in normalize.py")
     pats = [r[k] for r in spec["field_rules"] for k in ("pattern", "only", "except_pattern") if k in r]
     pats += [o["regex"] for s in spec["sources"].values() for o in s["operators"] if "regex" in o]
