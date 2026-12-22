@@ -1,0 +1,828 @@
+# Payment application logs. Format: ../CONTRACTS.md sections 1 and 3.
+#
+# Stays clear in this version, by decision: BIN, last4, countries, region/city, postcode region, IP.
+# PCI REVIEW marks the columns whose combination needs a review before production: a keyed index of a
+# PAN stored beside its BIN and last4 narrows the PAN to the middle digits (PCI DSS v4.0.1 req. 3.5.1).
+dataset: payments
+tenant: payments
+namespace: payments
+bucket: payments-lake
+classes: [card, iban, card_expiry, email, phone, person_name, customer_id, address]
+
+sources:
+  # Card gateway: one nested JSON object per line. The PAN is a string (plain, spaced, dashed) or an
+  # integer, depending on the calling SDK, and is often repeated in `message`.
+  payment_gateway:
+    file: payment_gateway.jsonl
+    operators:
+      # Quiet: a JSON error text can quote the input, so it must not reach the collector's own log.
+      - {type: json_parser, parse_from: body, parse_to: body, parse_ints: true, on_error: send_quiet}
+      # Fail closed: names in a line that did not parse cannot be found by key, so withhold the text.
+      - type: add
+        if: 'type(body) == "string"'
+        field: body
+        value: '[WITHHELD: unparsed payment_gateway line]'
+      - {type: time_parser, parse_from: body.ts, layout_type: gotime, layout: '2006-01-02T15:04:05.000Z07:00', on_error: send_quiet}
+      - {type: severity_parser, parse_from: body.level, on_error: send_quiet}
+      - {type: trace_parser, trace_id: {parse_from: body.trace.trace_id}, span_id: {parse_from: body.trace.span_id}, on_error: send_quiet}
+      - {type: move, from: body.level, to: 'attributes["log.level"]', on_error: send_quiet}
+      - {type: move, from: body.trace.trace_id, to: attributes.trace_id, on_error: send_quiet}
+      - {type: move, from: body.trace.span_id, to: attributes.span_id, on_error: send_quiet}
+      - {type: move, from: body.service.name, to: 'resource["service.name"]', on_error: send_quiet}
+      - {type: move, from: body.service.version, to: 'resource["service.version"]', on_error: send_quiet}
+      - {type: move, from: body.service.environment, to: 'resource["deployment.environment.name"]', on_error: send_quiet}
+      - {type: move, from: body.service.host, to: 'resource["host.name"]', on_error: send_quiet}
+      - {type: move, from: body.service.region, to: 'resource["cloud.region"]', on_error: send_quiet}
+
+  # Legacy authorization switch: syslog-like prefix, then key=value pairs with quoted strings, ISO 8583
+  # field names abbreviated. Operational lines are plain text.
+  legacy_processor:
+    file: legacy_processor.log
+    operators:
+      - type: regex_parser
+        parse_from: body
+        parse_to: body
+        regex: '^(?P<ts>\S+) (?P<host>\S+) (?P<proc>[A-Z]+)\[(?P<pid>[0-9]+)\]: (?P<level>[A-Z]+) (?P<text>.*)$'
+        on_error: send_quiet
+      - type: add
+        if: 'type(body) == "string"'
+        field: body
+        value: '[WITHHELD: unparsed legacy_processor line]'
+      - {type: time_parser, parse_from: body.ts, layout_type: gotime, layout: '2006-01-02T15:04:05.000Z07:00', on_error: send_quiet}
+      - {type: severity_parser, parse_from: body.level, mapping: {warn: WARNING, fatal: CRIT}, on_error: send_quiet}
+      - {type: move, from: body.level, to: 'attributes["log.level"]', on_error: send_quiet}
+      - {type: move, from: body.host, to: 'resource["host.name"]', on_error: send_quiet}
+      - type: key_value_parser
+        if: 'type(body) == "map" and body.text startsWith "evt="'
+        parse_from: body.text
+        parse_to: body
+        on_error: send_quiet
+      # The raw pairs repeat every field, so they go once parsed, and are withheld if parsing failed.
+      - {type: remove, if: 'type(body) == "map" and "evt" in body', field: body.text, on_error: send_quiet}
+      - type: add
+        if: 'type(body) == "map" and "text" in body and body.text startsWith "evt="'
+        field: body.text
+        value: '[WITHHELD: unparsed legacy_processor pairs]'
+      - type: regex_parser
+        if: 'type(body) == "map" and "traceparent" in body'
+        parse_from: body.traceparent
+        parse_to: attributes
+        regex: '^00-(?P<trace_id>[0-9a-f]{32})-(?P<span_id>[0-9a-f]{16})-[0-9a-f]{2}$'
+        on_error: send_quiet
+      - {type: trace_parser, trace_id: {parse_from: attributes.trace_id}, span_id: {parse_from: attributes.span_id}, on_error: send_quiet}
+      - {type: move, from: body.svcver, to: 'resource["service.version"]', on_error: send_quiet}
+      - {type: add, field: 'resource["service.name"]', value: auth-switch}
+      - {type: add, field: 'resource["deployment.environment.name"]', value: sandbox}
+      - {type: add, field: 'resource["cloud.region"]', value: onprem-east}
+
+  # Dispute case management: flat camelCase JSON.
+  dispute_service:
+    file: dispute_service.jsonl
+    operators:
+      - {type: json_parser, parse_from: body, parse_to: body, parse_ints: true, on_error: send_quiet}
+      - type: add
+        if: 'type(body) == "string"'
+        field: body
+        value: '[WITHHELD: unparsed dispute_service line]'
+      - {type: time_parser, parse_from: body.timestamp, layout_type: gotime, layout: '2006-01-02T15:04:05.000Z07:00', on_error: send_quiet}
+      - {type: severity_parser, parse_from: body.severity, on_error: send_quiet}
+      - {type: trace_parser, trace_id: {parse_from: body.traceId}, span_id: {parse_from: body.spanId}, on_error: send_quiet}
+      - {type: move, from: body.severity, to: 'attributes["log.level"]', on_error: send_quiet}
+      - {type: move, from: body.traceId, to: attributes.trace_id, on_error: send_quiet}
+      - {type: move, from: body.spanId, to: attributes.span_id, on_error: send_quiet}
+      - {type: move, from: body.appVersion, to: 'resource["service.version"]', on_error: send_quiet}
+      - {type: move, from: body.env, to: 'resource["deployment.environment.name"]', on_error: send_quiet}
+      - {type: move, from: body.host, to: 'resource["host.name"]', on_error: send_quiet}
+      - {type: move, from: body.region, to: 'resource["cloud.region"]', on_error: send_quiet}
+      - {type: add, field: 'resource["service.name"]', value: dispute-service}
+
+  # Payout batch journal: pipe-delimited, PO detail lines and a TRL trailer per batch.
+  payout_service:
+    file: payout_service.psv
+    operators:
+      - type: csv_parser
+        if: 'body startsWith "PO|"'
+        parse_from: body
+        parse_to: body
+        delimiter: '|'
+        header: 'rec|ts|level|host|version|environment|region|trace_id|span_id|event_id|event_type|payout_id|batch_id|instruction_id|end_to_end_id|uetr|merchant_id|merchant_name|amount|currency|fee_amount|net_amount|source_amount|source_currency|fx_rate|scheme|purpose_code|beneficiary_name|beneficiary_type|beneficiary_iban|beneficiary_bic|beneficiary_bank_name|beneficiary_bank_country|beneficiary_email|beneficiary_phone|beneficiary_address|beneficiary_country|debtor_name|debtor_iban|debtor_bic|remittance_info|status|status_reason_code|status_reason|created_at|requested_execution_date|settlement_date|completed_at|attempt|screening_result|screening_ref|risk_score|processing_ms|message'
+        on_error: send_quiet
+      - type: add
+        if: 'type(body) == "string" and body startsWith "PO|"'
+        field: body
+        value: '[WITHHELD: unparsed payout_service line]'
+      - {type: time_parser, if: 'type(body) == "map"', parse_from: body.ts, layout_type: gotime, layout: '2006-01-02T15:04:05.000Z07:00', on_error: send_quiet}
+      - {type: severity_parser, if: 'type(body) == "map"', parse_from: body.level, on_error: send_quiet}
+      - {type: trace_parser, if: 'type(body) == "map"', trace_id: {parse_from: body.trace_id}, span_id: {parse_from: body.span_id}, on_error: send_quiet}
+      - {type: move, if: 'type(body) == "map"', from: body.level, to: 'attributes["log.level"]', on_error: send_quiet}
+      - {type: move, if: 'type(body) == "map"', from: body.trace_id, to: attributes.trace_id, on_error: send_quiet}
+      - {type: move, if: 'type(body) == "map"', from: body.span_id, to: attributes.span_id, on_error: send_quiet}
+      - {type: move, if: 'type(body) == "map"', from: body.version, to: 'resource["service.version"]', on_error: send_quiet}
+      - {type: move, if: 'type(body) == "map"', from: body.environment, to: 'resource["deployment.environment.name"]', on_error: send_quiet}
+      - {type: move, if: 'type(body) == "map"', from: body.host, to: 'resource["host.name"]', on_error: send_quiet}
+      - {type: move, if: 'type(body) == "map"', from: body.region, to: 'resource["cloud.region"]', on_error: send_quiet}
+      - {type: add, field: 'resource["service.name"]', value: payout-service}
+
+field_rules:
+  # --- Sensitive authentication data: masked, never stored after authorization (PCI DSS 3.3.1) ---
+  - {id: cvv, keys: [cvv, cvv2, cvc, cvc2, csc, security_code], action: mask}
+  - {id: pin-block, keys: [pin_block, pinblk, de52], action: mask}
+  - {id: track-data, keys: [track1, track2, trk1, trk2, de35, de45], action: mask}
+  # Chip data is hex TLV: tag 5A/57 holds the PAN inside a longer hex string, where no card pattern finds it.
+  - {id: emv-data, keys: [emv_data, icc_data, de55], action: mask}
+  - {id: cvv-in-text, pattern: '(?i)\b(?:cvv2?|cvc2?|csc|security_code)["'']?\s*[:=]\s*["'']?([0-9]{3,4})\b', action: mask}
+  - {id: pin-block-in-text, pattern: '(?i)\bpin[_ -]?(?:block|blk)["'']?\s*[:=]\s*["'']?([0-9A-F]{16})\b', action: mask}
+  # The PII pack has already tokenized the PAN, so match a token or digits before the separator.
+  - {id: track2-in-text, pattern: '(?:[0-9]{12,19}|~)=([0-9]{7,}\??)', action: mask}
+  - {id: track1-in-text, pattern: '\^([^\^]{2,26}\^[0-9]{7,}[^?\s]*)', action: mask}
+
+  # The B before a track 1 PAN is a word character, so the PII pack sees no word boundary there.
+  - {id: track1-pan-in-text, pattern: '%B([0-9]{12,19})\^', class: card}
+
+  # --- Card ---
+  # No `only`: an unexpected PAN spelling is tokenized, not left clear. Truncated PANs stay as they are.
+  - id: pan
+    keys: [card.number, pan, cardNumber]
+    class: card
+    except_pattern: '[*xX]{4,}'
+    replace_elsewhere: true
+  # No replace_elsewhere: four digits also occur in amounts, years and codes.
+  - {id: card-expiry, keys: [card.expiry, exp, cardExpiry], class: card_expiry}
+  - id: card-expiry-in-text
+    pattern: '(?i)\bexp(?:iry|iration)?["'']?\s*[:= ]\s*["'']?((?:0[1-9]|1[0-2])[/-](?:20)?[0-9]{2}|[2-4][0-9](?:0[1-9]|1[0-2]))\b'
+    class: card_expiry
+
+  # --- People ---
+  - id: person-name
+    keys: [customer.name, card.holder, shipping.name, chname, cardholderName, beneficiary_name]
+    class: person_name
+    replace_elsewhere: true
+  - {id: person-name-in-text, pattern: '(?i)\b(?:holder|chname|cardholder_?name)["'']?\s*[:=]\s*"([^"]{2,80})"', class: person_name}
+  - {id: email-fields, keys: [email, customerEmail, beneficiary_email], class: email, replace_elsewhere: true}
+  - {id: phone-fields, keys: [phone, customerPhone, beneficiary_phone], class: phone, replace_elsewhere: true}
+  # National spelling; the PII pack only knows E.164.
+  - {id: phone-us-in-text, pattern: '(?:^|[^0-9A-Za-z.-])(\(?[2-9][0-9]{2}\)?[ .-][2-9][0-9]{2}[.-][0-9]{4})\b', class: phone}
+  - {id: customer-id, keys: [customer.id, custid, customerId], class: customer_id, replace_elsewhere: true}
+  - {id: customer-id-in-text, pattern: '\b(cus_[A-Za-z0-9]{14})\b', class: customer_id}
+
+  # --- Addresses: street and full postcode. City, region, postcode region and country stay clear ---
+  - {id: street-address, keys: [billing.line1, shipping.line1, addr1, beneficiary_address], class: address, replace_elsewhere: true}
+  # Backstop for text whose address is in no field. English street names only.
+  - id: street-in-text
+    pattern: '\b([0-9]{1,5}[A-Za-z]? (?:[A-Z][A-Za-z''-]+ ){1,3}(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Way|Close|Court|Ct|Terrace|Row|Boulevard|Blvd|Place|Square))\b'
+    class: address
+  - {id: address-detail, keys: [billing.line2, shipping.line2, addr2, billing.postal_code, shipping.postal_code, zip], class: address}
+
+  # --- Bank accounts ---
+  - {id: iban-fields, keys: [beneficiary_iban, debtor_iban], class: iban, replace_elsewhere: true}
+  # Exact length per country. The PII pack matches greedily, so an IBAN followed by a short
+  # upper-case word ("... 0475 34 VIA") fails its checksum there and would stay clear.
+  - id: iban-in-text
+    pattern: '\b((?:BE[0-9]{2}(?: ?[0-9]{4}){3})|(?:AT[0-9]{2}(?: ?[0-9]{4}){4})|(?:ES[0-9]{2}(?: ?[0-9]{4}){5})|(?:NL[0-9]{2} ?[A-Z]{4}(?: ?[0-9]{4}){2} ?[0-9]{2})|(?:DE[0-9]{2}(?: ?[0-9]{4}){4} ?[0-9]{2})|(?:(?:GB|IE)[0-9]{2} ?[A-Z]{4}(?: ?[0-9]{4}){3} ?[0-9]{2})|(?:(?:FR|IT)[0-9]{2}(?: ?[A-Z0-9]{4}){5} ?[A-Z0-9]{3})|(?:CH[0-9]{2}(?: ?[A-Z0-9]{4}){4} ?[A-Z0-9]))\b'
+    class: iban
+
+tables:
+  payment_events:
+    doc: One row per payment operation (authorization, capture, refund, reversal, void) from the gateway or the legacy switch.
+    partition: [days(event_time)]
+    sort: [event_time]
+    columns:
+      # Identifiers
+      - {name: event_time, type: timestamp, doc: When the operation was logged by the producer}
+      - {name: received_time, type: timestamp, doc: When the gateway received the request}
+      - {name: event_id, type: string, doc: Producer id of this operation}
+      - {name: parent_event_id, type: string, doc: Operation this one acts on (a refund points at its capture)}
+      - {name: event_type, type: string, doc: 'authorization, capture, refund, reversal or void'}
+      - {name: transaction_id, type: string, doc: Payment id shared by every operation and dispute of one payment; the join key}
+      - {name: order_id, type: string, doc: Merchant order number. 16 digits and Luhn-valid but without a card prefix}
+      - {name: merchant_reference, type: string, doc: Free reference set by the merchant}
+      - {name: idempotency_key, type: string, doc: Client key that makes a retry safe}
+      - {name: rrn, type: string, doc: Retrieval reference number (DE 37)}
+      - {name: stan, type: string, doc: System trace audit number (DE 11)}
+      - {name: auth_code, type: string, doc: Authorization code from the issuer (DE 38)}
+      - {name: arn, type: string, doc: 'Acquirer reference number, 23 digits, on cleared captures and refunds'}
+      - {name: network_transaction_id, type: string, doc: 'Scheme transaction id. A 15-digit Visa id starts with 3 or 4, so about one in ten can pass the card check and be tokenized'}
+      # ISO 8583 message
+      - {name: mti, type: string, doc: Message type indicator}
+      - {name: processing_code, type: string, doc: DE 3}
+      - {name: pos_entry_mode, type: string, doc: 'DE 22, for example 051 chip, 071 contactless, 010 credential on file'}
+      - {name: pos_condition_code, type: string, doc: DE 25}
+      - {name: response_code, type: string, doc: DE 39; 00 is approved}
+      - {name: response_text, type: string, doc: Text for the response code}
+      - {name: transmission_time, type: timestamp, doc: DE 7}
+      # Money
+      - {name: amount, type: 'decimal(18,3)', doc: Transaction amount in major units}
+      - {name: amount_minor, type: bigint, doc: Transaction amount in minor units (DE 4)}
+      - {name: currency, type: string, doc: Transaction currency (ISO 4217 alpha)}
+      - {name: currency_numeric, type: string, doc: Transaction currency (ISO 4217 numeric; DE 49)}
+      - {name: settlement_amount, type: 'decimal(18,3)', doc: Amount settled to the merchant account}
+      - {name: settlement_currency, type: string, doc: Settlement currency}
+      - {name: settlement_date, type: date, doc: Expected settlement date}
+      - {name: cardholder_amount, type: 'decimal(18,3)', doc: Amount billed to the cardholder (DE 6)}
+      - {name: cardholder_currency, type: string, doc: Cardholder billing currency}
+      - {name: fx_rate, type: 'decimal(18,8)', doc: Transaction to settlement currency rate}
+      - {name: fee_amount, type: 'decimal(18,3)', doc: Total fees in the settlement currency}
+      - {name: interchange_fee, type: 'decimal(18,3)', doc: Interchange part of the fee}
+      - {name: scheme_fee, type: 'decimal(18,3)', doc: Card scheme part of the fee}
+      - {name: tax_amount, type: 'decimal(18,3)', doc: Tax included in the amount}
+      - {name: tip_amount, type: 'decimal(18,3)', doc: Tip included in the amount}
+      - {name: surcharge_amount, type: 'decimal(18,3)', doc: Card surcharge included in the amount}
+      - {name: cashback_amount, type: 'decimal(18,3)', doc: Cash given at the terminal}
+      - {name: captured_total, type: 'decimal(18,3)', doc: Captured so far for this payment}
+      - {name: refunded_total, type: 'decimal(18,3)', doc: Refunded so far for this payment}
+      # Merchant, terminal, acquirer
+      - {name: merchant_id, type: string, doc: Card acceptor id (DE 42)}
+      - {name: merchant_name, type: string, doc: Merchant trading name}
+      - {name: merchant_descriptor, type: string, doc: Text on the cardholder statement (DE 43)}
+      - {name: merchant_mcc, type: string, doc: Merchant category code}
+      - {name: merchant_city, type: string, doc: Merchant city}
+      - {name: merchant_country, type: string, doc: Merchant country (ISO 3166 alpha-2)}
+      - {name: terminal_id, type: string, doc: Card acceptor terminal id (DE 41)}
+      - {name: terminal_type, type: string, doc: 'pos, mpos, unattended, ecommerce or atm'}
+      - {name: acquirer_id, type: string, doc: Acquiring institution id (DE 32)}
+      - {name: acquirer_name, type: string, doc: Acquirer name}
+      - {name: acquirer_country, type: string, doc: Acquirer country}
+      # Card
+      - {name: card, type: string, class: card, doc: 'Card number. PCI REVIEW: its index sits beside card_bin and card_last4. A PAN already truncated by the source stays clear in card_tok'}
+      - {name: card_bin, type: string, doc: 'First six digits, clear. PCI REVIEW: beside card_idx'}
+      - {name: card_last4, type: string, doc: 'Last four digits, clear. PCI REVIEW: beside card_idx'}
+      - {name: card_expiry, type: string, class: card_expiry, doc: 'Expiry as the source wrote it (MM/YY or YYMM), so indexes match only within one source. PCI REVIEW: about 120 possible values, so index frequencies reveal it'}
+      - {name: card_brand, type: string, doc: Card scheme}
+      - {name: card_funding, type: string, doc: 'credit, debit or prepaid'}
+      - {name: card_product, type: string, doc: Issuer product name}
+      - {name: card_issuer, type: string, doc: Issuing bank}
+      - {name: card_issuer_country, type: string, doc: Issuer country}
+      - {name: is_network_token, type: boolean, doc: True when a network token was used instead of the PAN}
+      - {name: wallet_type, type: string, doc: 'apple_pay, google_pay or samsung_pay'}
+      - {name: card_vault_ref, type: string, doc: Gateway vault reference; not a card number}
+      - {name: is_card_present, type: boolean, doc: Card or device was at the terminal}
+      - {name: payment_method, type: string, doc: 'card or wallet'}
+      # Customer
+      - {name: cardholder_name, type: string, class: person_name, doc: Name on the card}
+      - {name: customer_id, type: string, class: customer_id, doc: Merchant customer id}
+      - {name: customer_name, type: string, class: person_name, doc: Account holder name}
+      - {name: customer_email, type: string, class: email, doc: Customer email; one index across sources}
+      - {name: customer_phone, type: string, class: phone, doc: 'Customer phone. The index covers digits only, so +1 202 555 0143 and 202-555-0143 differ'}
+      - {name: customer_since, type: timestamp, doc: When the customer account was created}
+      - {name: billing_address_line1, type: string, class: address, doc: Billing street}
+      - {name: billing_address_line2, type: string, class: address, doc: Billing apartment or unit}
+      - {name: billing_city, type: string, doc: Billing city}
+      - {name: billing_region, type: string, doc: Billing state or region}
+      - {name: billing_postal_code, type: string, class: address, doc: Full billing postcode}
+      - {name: billing_postcode_region, type: string, doc: 'Clear part of the postcode: ZIP3 or outward code'}
+      - {name: billing_country, type: string, doc: Billing country}
+      - {name: shipping_name, type: string, class: person_name, doc: Recipient}
+      - {name: shipping_address_line1, type: string, class: address, doc: Shipping street}
+      - {name: shipping_address_line2, type: string, class: address, doc: Shipping apartment or unit}
+      - {name: shipping_city, type: string, doc: Shipping city}
+      - {name: shipping_region, type: string, doc: Shipping state or region}
+      - {name: shipping_postal_code, type: string, class: address, doc: Full shipping postcode}
+      - {name: shipping_postcode_region, type: string, doc: 'Clear part of the postcode: ZIP3 or outward code'}
+      - {name: shipping_country, type: string, doc: Shipping country}
+      - {name: shipping_method, type: string, doc: 'standard, express or pickup'}
+      # Channel and device
+      - {name: channel, type: string, doc: 'web, mobile_app, pos, moto or recurring'}
+      - {name: client_ip, type: string, doc: 'Client address, clear in this version'}
+      - {name: client_ip_country, type: string, doc: Country of the client address}
+      - {name: user_agent, type: string, doc: Browser or app user agent}
+      - {name: device_id, type: string, doc: Device fingerprint}
+      - {name: device_type, type: string, doc: 'desktop, mobile, tablet or terminal'}
+      - {name: session_id, type: string, doc: Checkout session}
+      - {name: accept_language, type: string, doc: Browser language}
+      # Authentication and verification results
+      - {name: three_ds_version, type: string, doc: EMV 3-D Secure version}
+      - {name: three_ds_status, type: string, doc: 'Transaction status: Y, A, N, U, C or R'}
+      - {name: three_ds_flow, type: string, doc: 'frictionless or challenge'}
+      - {name: three_ds_transaction_id, type: string, doc: Directory server transaction id}
+      - {name: eci, type: string, doc: Electronic commerce indicator}
+      - {name: sca_exemption, type: string, doc: 'PSD2 exemption requested: low_value, tra, trusted_beneficiary, recurring'}
+      - {name: liability_shift, type: boolean, doc: Fraud liability moved to the issuer}
+      - {name: avs_result, type: string, doc: Address verification result code}
+      - {name: cvv_result, type: string, doc: 'Security code check result (M, N, P, U). The code itself is masked'}
+      - {name: cvm_method, type: string, doc: 'Cardholder verification: online_pin, offline_pin, signature, cdcvm, none'}
+      # Risk
+      - {name: risk_score, type: int, doc: 0 to 100}
+      - {name: risk_decision, type: string, doc: 'accept, review or reject'}
+      - {name: risk_rules_hit, type: 'array<string>', doc: Risk rules that fired}
+      - {name: risk_model_version, type: string, doc: Scoring model}
+      - {name: velocity_24h, type: int, doc: Attempts on this card in 24 hours}
+      # Recurring, instalments, merchant initiated
+      - {name: is_recurring, type: boolean, doc: Part of a subscription}
+      - {name: recurring_type, type: string, doc: 'initial or subsequent'}
+      - {name: subscription_id, type: string, doc: Subscription}
+      - {name: is_installment, type: boolean, doc: Paid in instalments}
+      - {name: installment_number, type: int, doc: This instalment}
+      - {name: installment_count, type: int, doc: Number of instalments}
+      - {name: is_merchant_initiated, type: boolean, doc: Merchant initiated transaction}
+      - {name: mit_reason, type: string, doc: 'recurring, unscheduled, installment, no_show or resubmission'}
+      - {name: is_stored_credential, type: boolean, doc: Card on file}
+      # Outcome
+      - {name: status, type: string, doc: 'approved, partially_approved, declined, captured, refunded, reversed, voided or error'}
+      - {name: decline_reason, type: string, doc: Normalized decline reason}
+      - {name: decline_category, type: string, doc: 'soft (may retry) or hard'}
+      - {name: latency_ms, type: int, doc: Total processing time}
+      - {name: acquirer_latency_ms, type: int, doc: Time spent waiting for the acquirer or issuer}
+      - {name: retry_count, type: int, doc: Attempts before this one}
+      # Service and trace
+      - {name: service_name, type: string, doc: Producing service}
+      - {name: service_version, type: string, doc: Producing service version}
+      - {name: environment, type: string, doc: Deployment environment}
+      - {name: host_name, type: string, doc: Producing host}
+      - {name: region, type: string, doc: Cloud or data centre region}
+      - {name: trace_id, type: string, doc: W3C trace id}
+      - {name: span_id, type: string, doc: W3C span id}
+      - {name: severity, type: string, doc: Level as the source wrote it}
+      - {name: message, type: string, doc: Free text; may hold tokens (use detok_text)}
+    routes:
+      - source: payment_gateway
+        when: {body.event.type: [payment.authorization, payment.capture, payment.refund, payment.reversal, payment.void]}
+        map:
+          event_time: time
+          received_time: {path: body.event.received_at_ns, fn: epoch_ns}
+          event_id: body.event.id
+          parent_event_id: body.event.parent_id
+          transaction_id: body.payment.id
+          order_id: body.payment.order_id
+          merchant_reference: body.payment.merchant_reference
+          idempotency_key: body.payment.idempotency_key
+          rrn: body.payment.rrn
+          stan: body.payment.stan
+          auth_code: body.payment.auth_code
+          arn: body.payment.arn
+          network_transaction_id: body.payment.network_transaction_id
+          mti: body.iso8583.mti
+          processing_code: body.iso8583.processing_code
+          pos_entry_mode: body.iso8583.pos_entry_mode
+          pos_condition_code: body.iso8583.pos_condition_code
+          response_code: body.iso8583.response_code
+          response_text: body.iso8583.response_text
+          transmission_time: body.iso8583.transmission_time
+          amount: body.amount.value
+          amount_minor: body.amount.minor
+          currency: body.amount.currency
+          currency_numeric: body.amount.currency_numeric
+          tax_amount: body.amount.tax
+          tip_amount: body.amount.tip
+          surcharge_amount: body.amount.surcharge
+          cashback_amount: body.amount.cashback
+          captured_total: body.amount.captured_total
+          refunded_total: body.amount.refunded_total
+          settlement_amount: body.settlement.amount
+          settlement_currency: body.settlement.currency
+          settlement_date: body.settlement.date
+          fx_rate: body.settlement.fx_rate
+          cardholder_amount: body.cardholder_billing.amount
+          cardholder_currency: body.cardholder_billing.currency
+          fee_amount: body.fees.total
+          interchange_fee: body.fees.interchange
+          scheme_fee: body.fees.scheme
+          merchant_id: body.merchant.id
+          merchant_name: body.merchant.name
+          merchant_descriptor: body.merchant.descriptor
+          merchant_mcc: body.merchant.mcc
+          merchant_city: body.merchant.city
+          merchant_country: body.merchant.country
+          terminal_id: body.terminal.id
+          terminal_type: body.terminal.type
+          acquirer_id: body.acquirer.id
+          acquirer_name: body.acquirer.name
+          acquirer_country: body.acquirer.country
+          card: body.card.number
+          card_bin: body.card.bin
+          card_last4: body.card.last4
+          card_expiry: body.card.expiry
+          card_brand: body.card.brand
+          card_funding: body.card.funding
+          card_product: body.card.product
+          card_issuer: body.card.issuer
+          card_issuer_country: body.card.issuer_country
+          is_network_token: body.card.network_token
+          wallet_type: body.card.wallet
+          card_vault_ref: body.card.vault_ref
+          is_card_present: body.card.present
+          payment_method: body.payment.method
+          cardholder_name: body.card.holder
+          customer_id: body.customer.id
+          customer_name: body.customer.name
+          customer_email: body.customer.email
+          customer_phone: body.customer.phone
+          customer_since: body.customer.created_at
+          billing_address_line1: body.billing.line1
+          billing_address_line2: body.billing.line2
+          billing_city: body.billing.city
+          billing_region: body.billing.region
+          billing_postal_code: body.billing.postal_code
+          billing_postcode_region: body.billing.postcode_region
+          billing_country: body.billing.country
+          shipping_name: body.shipping.name
+          shipping_address_line1: body.shipping.line1
+          shipping_address_line2: body.shipping.line2
+          shipping_city: body.shipping.city
+          shipping_region: body.shipping.region
+          shipping_postal_code: body.shipping.postal_code
+          shipping_postcode_region: body.shipping.postcode_region
+          shipping_country: body.shipping.country
+          shipping_method: body.shipping.method
+          channel: body.client.channel
+          client_ip: body.client.ip
+          client_ip_country: body.client.ip_country
+          user_agent: body.client.user_agent
+          device_id: body.client.device_id
+          device_type: body.client.device_type
+          session_id: body.client.session_id
+          accept_language: body.client.accept_language
+          three_ds_version: body.authentication.three_ds_version
+          three_ds_status: body.authentication.three_ds_status
+          three_ds_flow: body.authentication.three_ds_flow
+          three_ds_transaction_id: body.authentication.ds_transaction_id
+          eci: body.authentication.eci
+          sca_exemption: body.authentication.sca_exemption
+          liability_shift: body.authentication.liability_shift
+          avs_result: body.authentication.avs_result
+          cvv_result: body.authentication.cvv_result
+          cvm_method: body.authentication.cvm_method
+          risk_score: body.risk.score
+          risk_decision: body.risk.decision
+          risk_rules_hit: body.risk.rules_hit
+          risk_model_version: body.risk.model_version
+          velocity_24h: body.risk.velocity_24h
+          is_recurring: body.recurring.enabled
+          recurring_type: body.recurring.type
+          subscription_id: body.recurring.subscription_id
+          is_installment: body.installment.enabled
+          installment_number: body.installment.number
+          installment_count: body.installment.count
+          is_merchant_initiated: body.initiation.merchant_initiated
+          mit_reason: body.initiation.mit_reason
+          is_stored_credential: body.initiation.stored_credential
+          status: body.payment.status
+          decline_reason: body.decline.reason
+          decline_category: body.decline.category
+          latency_ms: body.performance.latency_ms
+          acquirer_latency_ms: body.performance.acquirer_latency_ms
+          retry_count: body.performance.retry_count
+          service_name: resource.service.name
+          service_version: resource.service.version
+          environment: resource.deployment.environment.name
+          host_name: resource.host.name
+          region: resource.cloud.region
+          trace_id: attributes.trace_id
+          span_id: attributes.span_id
+          severity: attributes.log.level
+          message: body.message
+        lookup:
+          event_type:
+            path: body.event.type
+            values: {payment.authorization: authorization, payment.capture: capture, payment.refund: refund, payment.reversal: reversal, payment.void: void}
+            default: unknown
+      - source: legacy_processor
+        when: {body.evt: [AUTH, CAPT, RFND, RVSL, VOID]}
+        map:
+          event_time: time
+          event_id: body.evid
+          parent_event_id: body.pevid
+          transaction_id: body.txn
+          order_id: body.ord
+          merchant_reference: body.mref
+          rrn: body.rrn
+          stan: body.stan
+          auth_code: body.auth
+          arn: body.arn
+          network_transaction_id: body.ntid
+          mti: body.mti
+          processing_code: body.pcode
+          pos_entry_mode: body.pem
+          pos_condition_code: body.pcc
+          response_code: body.rc
+          response_text: body.rctext
+          transmission_time: body.xmit
+          amount: body.amt
+          amount_minor: body.de4
+          currency: body.ccy
+          currency_numeric: body.ccyn
+          settlement_amount: body.stlamt
+          settlement_currency: body.stlccy
+          settlement_date: body.stldt
+          fx_rate: body.fx
+          fee_amount: body.fee
+          interchange_fee: body.ifee
+          tax_amount: body.tax
+          tip_amount: body.tip
+          cashback_amount: body.cashback
+          merchant_id: body.mid
+          merchant_name: body.mname
+          merchant_mcc: body.mcc
+          merchant_city: body.mcity
+          merchant_country: body.mctry
+          terminal_id: body.tid
+          terminal_type: body.ttype
+          acquirer_id: body.acq
+          acquirer_name: body.acqname
+          acquirer_country: body.acqctry
+          card: body.pan
+          card_bin: body.bin
+          card_last4: body.last4
+          card_expiry: body.exp
+          card_brand: body.scheme
+          card_funding: body.fund
+          card_issuer: body.iss
+          card_issuer_country: body.issctry
+          is_card_present: {path: body.cp, fn: bool_yes}
+          cardholder_name: body.chname
+          customer_id: body.custid
+          customer_email: body.email
+          customer_phone: body.phone
+          billing_address_line1: body.addr1
+          billing_address_line2: body.addr2
+          billing_city: body.city
+          billing_region: body.state
+          billing_postal_code: body.zip
+          billing_postcode_region: body.zipreg
+          billing_country: body.ctry
+          channel: body.chan
+          eci: body.eci
+          avs_result: body.avs
+          cvv_result: body.cvvres
+          cvm_method: body.cvm
+          decline_reason: body.dreason
+          latency_ms: body.lat
+          retry_count: body.retry
+          service_name: resource.service.name
+          service_version: resource.service.version
+          environment: resource.deployment.environment.name
+          host_name: resource.host.name
+          region: resource.cloud.region
+          trace_id: attributes.trace_id
+          span_id: attributes.span_id
+          severity: attributes.log.level
+          message: body.msg
+        const: {payment_method: card}
+        lookup:
+          event_type:
+            path: body.evt
+            values: {AUTH: authorization, CAPT: capture, RFND: refund, RVSL: reversal, VOID: void}
+            default: unknown
+          status:
+            path: body.st
+            values: {APP: approved, PAR: partially_approved, DEC: declined, CAP: captured, REF: refunded, REV: reversed, VOI: voided}
+            default: error
+
+  chargebacks:
+    doc: One row per step in the life of a card dispute.
+    partition: [days(event_time)]
+    sort: [event_time]
+    columns:
+      - {name: event_time, type: timestamp, doc: When the step was logged}
+      - {name: event_id, type: string, doc: Id of this step}
+      - {name: event_type, type: string, doc: 'opened, evidence_submitted, won, lost, accepted or escalated'}
+      - {name: dispute_id, type: string, doc: Dispute id shared by all its steps}
+      - {name: network_case_id, type: string, doc: Case number at the card scheme}
+      - {name: transaction_id, type: string, doc: Disputed payment; joins payment_events.transaction_id}
+      - {name: original_event_id, type: string, doc: Disputed operation; joins payment_events.event_id}
+      - {name: original_transaction_time, type: timestamp, doc: When the disputed payment was made}
+      - {name: original_amount, type: 'decimal(18,3)', doc: Amount of the disputed payment}
+      - {name: original_currency, type: string, doc: Currency of the disputed payment}
+      - {name: order_id, type: string, doc: Merchant order number}
+      - {name: rrn, type: string, doc: Retrieval reference number of the payment}
+      - {name: arn, type: string, doc: Acquirer reference number of the capture}
+      - {name: network, type: string, doc: Card scheme}
+      - {name: reason_code, type: string, doc: 'Scheme reason code, for example Visa 10.4 or Mastercard 4837'}
+      - {name: reason_category, type: string, doc: 'fraud, authorization, processing_error or consumer_dispute'}
+      - {name: reason_description, type: string, doc: Scheme text for the reason code}
+      - {name: stage, type: string, doc: 'inquiry, chargeback, pre_arbitration or arbitration'}
+      - {name: status, type: string, doc: 'needs_response, under_review, won, lost or accepted'}
+      - {name: outcome, type: string, doc: 'Who won, once closed'}
+      - {name: liability, type: string, doc: 'merchant, issuer or acquirer'}
+      - {name: is_fraud, type: boolean, doc: Fraud reason code}
+      - {name: fraud_type, type: string, doc: 'card_not_present, lost_stolen, counterfeit or account_takeover'}
+      - {name: dispute_amount, type: 'decimal(18,3)', doc: Disputed amount}
+      - {name: dispute_currency, type: string, doc: Currency of the dispute}
+      - {name: settlement_amount, type: 'decimal(18,3)', doc: Amount debited from the merchant}
+      - {name: settlement_currency, type: string, doc: Currency of the debit}
+      - {name: dispute_fee, type: 'decimal(18,3)', doc: Fee charged for the dispute}
+      - {name: opened_time, type: timestamp, doc: When the issuer opened the dispute}
+      - {name: respond_by, type: timestamp, doc: Evidence deadline}
+      - {name: responded_time, type: timestamp, doc: When evidence was sent}
+      - {name: resolved_time, type: timestamp, doc: When the dispute closed}
+      - {name: evidence_submitted, type: boolean, doc: Evidence was sent}
+      - {name: evidence_types, type: 'array<string>', doc: Kinds of evidence sent}
+      - {name: evidence_count, type: int, doc: Number of documents sent}
+      - {name: evidence_ref, type: string, doc: Object key of the evidence package}
+      - {name: assigned_queue, type: string, doc: Case queue}
+      - {name: merchant_id, type: string, doc: Card acceptor id}
+      - {name: merchant_name, type: string, doc: Merchant trading name}
+      - {name: merchant_mcc, type: string, doc: Merchant category code}
+      - {name: merchant_country, type: string, doc: Merchant country}
+      - {name: acquirer_id, type: string, doc: Acquiring institution id}
+      - {name: card, type: string, class: card, doc: 'Disputed card. PCI REVIEW: its index sits beside card_bin and card_last4'}
+      - {name: card_bin, type: string, doc: 'First six digits, clear. PCI REVIEW: beside card_idx'}
+      - {name: card_last4, type: string, doc: 'Last four digits, clear. PCI REVIEW: beside card_idx'}
+      - {name: card_expiry, type: string, class: card_expiry, doc: Expiry as MM/YY}
+      - {name: card_issuer, type: string, doc: Issuing bank}
+      - {name: card_issuer_country, type: string, doc: Issuer country}
+      - {name: cardholder_name, type: string, class: person_name, doc: Name on the card}
+      - {name: customer_id, type: string, class: customer_id, doc: Merchant customer id}
+      - {name: customer_email, type: string, class: email, doc: Customer email}
+      - {name: customer_phone, type: string, class: phone, doc: Customer phone}
+      - {name: cardholder_statement, type: string, doc: 'What the cardholder wrote; may hold tokens. A person named here but in no field of the record is not detected, nor is an address outside the English street pattern'}
+      - {name: service_name, type: string, doc: Producing service}
+      - {name: service_version, type: string, doc: Producing service version}
+      - {name: environment, type: string, doc: Deployment environment}
+      - {name: host_name, type: string, doc: Producing host}
+      - {name: region, type: string, doc: Cloud region}
+      - {name: trace_id, type: string, doc: W3C trace id}
+      - {name: span_id, type: string, doc: W3C span id}
+      - {name: severity, type: string, doc: Level as the source wrote it}
+      - {name: message, type: string, doc: Free text; may hold tokens (use detok_text)}
+    routes:
+      - source: dispute_service
+        when: {body.eventType: [dispute.opened, dispute.evidence_submitted, dispute.won, dispute.lost, dispute.accepted, dispute.escalated]}
+        map:
+          event_time: time
+          event_id: body.eventId
+          dispute_id: body.disputeId
+          network_case_id: body.networkCaseId
+          transaction_id: body.transactionId
+          original_event_id: body.originalEventId
+          original_transaction_time: body.originalTransactionTime
+          original_amount: body.originalAmount
+          original_currency: body.originalCurrency
+          order_id: body.orderId
+          rrn: body.rrn
+          arn: body.arn
+          network: body.network
+          reason_code: body.reasonCode
+          reason_category: body.reasonCategory
+          reason_description: body.reasonDescription
+          stage: body.stage
+          status: body.status
+          outcome: body.outcome
+          liability: body.liability
+          is_fraud: body.isFraud
+          fraud_type: body.fraudType
+          dispute_amount: body.disputeAmount
+          dispute_currency: body.disputeCurrency
+          settlement_amount: body.settlementAmount
+          settlement_currency: body.settlementCurrency
+          dispute_fee: body.disputeFee
+          opened_time: body.openedAt
+          respond_by: body.respondBy
+          responded_time: body.respondedAt
+          resolved_time: body.resolvedAt
+          evidence_submitted: body.evidenceSubmitted
+          evidence_types: body.evidenceTypes
+          evidence_count: body.evidenceCount
+          evidence_ref: body.evidenceRef
+          assigned_queue: body.assignedQueue
+          merchant_id: body.merchantId
+          merchant_name: body.merchantName
+          merchant_mcc: body.merchantMcc
+          merchant_country: body.merchantCountry
+          acquirer_id: body.acquirerId
+          card: body.cardNumber
+          card_bin: body.cardBin
+          card_last4: body.cardLast4
+          card_expiry: body.cardExpiry
+          card_issuer: body.cardIssuer
+          card_issuer_country: body.cardIssuerCountry
+          cardholder_name: body.cardholderName
+          customer_id: body.customerId
+          customer_email: body.customerEmail
+          customer_phone: body.customerPhone
+          cardholder_statement: body.cardholderStatement
+          service_name: resource.service.name
+          service_version: resource.service.version
+          environment: resource.deployment.environment.name
+          host_name: resource.host.name
+          region: resource.cloud.region
+          trace_id: attributes.trace_id
+          span_id: attributes.span_id
+          severity: attributes.log.level
+          message: body.message
+        lookup:
+          event_type:
+            path: body.eventType
+            values: {dispute.opened: opened, dispute.evidence_submitted: evidence_submitted, dispute.won: won, dispute.lost: lost, dispute.accepted: accepted, dispute.escalated: escalated}
+            default: unknown
+
+  payouts:
+    doc: One row per step of a bank transfer to a merchant or seller.
+    partition: [days(event_time)]
+    sort: [event_time]
+    columns:
+      - {name: event_time, type: timestamp, doc: When the step was logged}
+      - {name: event_id, type: string, doc: Id of this step}
+      - {name: event_type, type: string, doc: 'created, submitted, settled, returned or rejected'}
+      - {name: payout_id, type: string, doc: Payout id shared by all its steps}
+      - {name: batch_id, type: string, doc: Batch the payout was sent in}
+      - {name: instruction_id, type: string, doc: ISO 20022 InstrId}
+      - {name: end_to_end_id, type: string, doc: ISO 20022 EndToEndId}
+      - {name: uetr, type: string, doc: Unique end-to-end transaction reference (UUID)}
+      - {name: merchant_id, type: string, doc: Merchant paid}
+      - {name: merchant_name, type: string, doc: Merchant trading name}
+      - {name: amount, type: 'decimal(18,3)', doc: Amount instructed}
+      - {name: currency, type: string, doc: Payout currency}
+      - {name: fee_amount, type: 'decimal(18,3)', doc: Payout fee}
+      - {name: net_amount, type: 'decimal(18,3)', doc: Amount credited}
+      - {name: source_amount, type: 'decimal(18,3)', doc: Amount debited from the merchant balance}
+      - {name: source_currency, type: string, doc: Merchant balance currency}
+      - {name: fx_rate, type: 'decimal(18,8)', doc: Source to payout currency rate}
+      - {name: scheme, type: string, doc: 'sepa_ct, sepa_instant, faster_payments or swift'}
+      - {name: purpose_code, type: string, doc: ISO 20022 purpose code}
+      - {name: beneficiary_name, type: string, class: person_name, doc: Account owner; a person or a business}
+      - {name: beneficiary_type, type: string, doc: 'individual or business'}
+      - {name: beneficiary_iban, type: string, class: iban, doc: Account paid}
+      - {name: beneficiary_bic, type: string, doc: Bank identifier of the account paid}
+      - {name: beneficiary_bank_name, type: string, doc: Beneficiary bank}
+      - {name: beneficiary_bank_country, type: string, doc: Beneficiary bank country}
+      - {name: beneficiary_email, type: string, class: email, doc: Address for the payout notice}
+      - {name: beneficiary_phone, type: string, class: phone, doc: Contact phone}
+      - {name: beneficiary_address, type: string, class: address, doc: 'Full address on one line, tokenized whole'}
+      - {name: beneficiary_country, type: string, doc: Beneficiary country}
+      - {name: debtor_name, type: string, doc: Our paying legal entity; not a person}
+      - {name: debtor_iban, type: string, class: iban, doc: Our account debited}
+      - {name: debtor_bic, type: string, doc: Our bank}
+      - {name: remittance_info, type: string, doc: Text for the beneficiary statement; may hold tokens}
+      - {name: status, type: string, doc: 'pending, in_transit, paid, returned or failed'}
+      - {name: status_reason_code, type: string, doc: 'ISO 20022 reason, for example AC04 closed account'}
+      - {name: status_reason, type: string, doc: Text for the reason}
+      - {name: created_time, type: timestamp, doc: When the payout was created}
+      - {name: requested_execution_date, type: date, doc: Date asked of the bank}
+      - {name: settlement_date, type: date, doc: Interbank settlement date}
+      - {name: completed_time, type: timestamp, doc: 'When it was paid, returned or rejected'}
+      - {name: attempt, type: int, doc: Attempt number}
+      - {name: screening_result, type: string, doc: 'Sanctions screening: clear or review'}
+      - {name: screening_ref, type: string, doc: Screening case reference}
+      - {name: risk_score, type: int, doc: 0 to 100}
+      - {name: processing_ms, type: int, doc: Processing time of this step}
+      - {name: service_name, type: string, doc: Producing service}
+      - {name: service_version, type: string, doc: Producing service version}
+      - {name: environment, type: string, doc: Deployment environment}
+      - {name: host_name, type: string, doc: Producing host}
+      - {name: region, type: string, doc: Cloud region}
+      - {name: trace_id, type: string, doc: W3C trace id}
+      - {name: span_id, type: string, doc: W3C span id}
+      - {name: severity, type: string, doc: Level as the source wrote it}
+      - {name: message, type: string, doc: Free text; may hold tokens (use detok_text)}
+    routes:
+      - source: payout_service
+        when: {body.rec: PO, body.event_type: [payout.created, payout.submitted, payout.settled, payout.returned, payout.rejected]}
+        map:
+          event_time: time
+          event_id: body.event_id
+          payout_id: body.payout_id
+          batch_id: body.batch_id
+          instruction_id: body.instruction_id
+          end_to_end_id: body.end_to_end_id
+          uetr: body.uetr
+          merchant_id: body.merchant_id
+          merchant_name: body.merchant_name
+          amount: body.amount
+          currency: body.currency
+          fee_amount: body.fee_amount
+          net_amount: body.net_amount
+          source_amount: body.source_amount
+          source_currency: body.source_currency
+          fx_rate: body.fx_rate
+          scheme: {path: body.scheme, fn: lower}
+          purpose_code: body.purpose_code
+          beneficiary_name: body.beneficiary_name
+          beneficiary_type: body.beneficiary_type
+          beneficiary_iban: body.beneficiary_iban
+          beneficiary_bic: body.beneficiary_bic
+          beneficiary_bank_name: body.beneficiary_bank_name
+          beneficiary_bank_country: body.beneficiary_bank_country
+          beneficiary_email: body.beneficiary_email
+          beneficiary_phone: body.beneficiary_phone
+          beneficiary_address: body.beneficiary_address
+          beneficiary_country: body.beneficiary_country
+          debtor_name: body.debtor_name
+          debtor_iban: body.debtor_iban
+          debtor_bic: body.debtor_bic
+          remittance_info: body.remittance_info
+          status: body.status
+          status_reason_code: body.status_reason_code
+          status_reason: body.status_reason
+          created_time: body.created_at
+          requested_execution_date: body.requested_execution_date
+          settlement_date: body.settlement_date
+          completed_time: body.completed_at
+          attempt: body.attempt
+          screening_result: body.screening_result
+          screening_ref: body.screening_ref
+          risk_score: body.risk_score
+          processing_ms: body.processing_ms
+          service_name: resource.service.name
+          service_version: resource.service.version
+          environment: resource.deployment.environment.name
+          host_name: resource.host.name
+          region: resource.cloud.region
+          trace_id: attributes.trace_id
+          span_id: attributes.span_id
+          severity: attributes.log.level
+          message: body.message
+        lookup:
+          event_type:
+            path: body.event_type
+            values: {payout.created: created, payout.submitted: submitted, payout.settled: settled, payout.returned: returned, payout.rejected: rejected}
+            default: unknown
