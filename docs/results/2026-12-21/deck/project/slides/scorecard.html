@@ -1,0 +1,13 @@
+<section id="scorecard" class="" data-transition="fade">
+<p class="eyebrow">Scorecard</p><h2>Accuracy met; CPU at the line for typical records</h2><table class="st"><tr><th>Measure</th><th>Target</th><th>Measured</th><th>Status</th></tr><tr><td>CPU at peak, 1 KiB, 2 PII</td><td>≤ 5% of 2 vCPU at 1,000 logs/s</td><td>5.1% measured (forwarding alone 3.7%)</td><td>At the line</td></tr><tr><td>CPU at peak, 8 KiB, 2 PII</td><td>≤ 5% of 2 vCPU at 1,000 logs/s</td><td>about 8.9% (floor + measured increment)</td><td>Not met</td></tr><tr><td>False positives</td><td>100% of decoys unchanged</td><td>100.0% (basic 29%)</td><td>Met</td></tr><tr><td>PII leaks</td><td>0 cleartext values at the sink</td><td>0</td><td>Met</td></tr><tr><td>Loss</td><td>0 records lost</td><td>0, up to 20,000/s on 1, 2 and 4 cores</td><td>Met</td></tr><tr><td>Memory</td><td>No target set yet</td><td>41–186 MiB peak</td><td>In the test plan</td></tr><tr><td>Startup</td><td>No target set yet</td><td>210 ms to ready (median)</td><td>In the test plan</td></tr><tr><td>Target EC2 instances</td><td>Same matrix on target instances</td><td>Not yet measured</td><td>In the test plan</td></tr></table>
+<p class="footer">Tokenization performance matrix · 42 · all runs</p>
+<aside>KEY MESSAGE: Accuracy and safety targets are met; CPU is at the 5% line for typical records and over it for 8 KiB records, mostly because of the per-request floor.
+- CPU at peak, 1 KiB, 2 PII: target ≤ 5% of 2 vCPU at 1,000 logs/s; measured 5.1% measured (forwarding alone 3.7%); At the line.
+- CPU at peak, 8 KiB, 2 PII: target ≤ 5% of 2 vCPU at 1,000 logs/s; measured about 8.9% (floor + measured increment); Not met.
+- False positives: target 100% of decoys unchanged; measured 100.0% (basic 29%); Met.
+- PII leaks: target 0 cleartext values at the sink; measured 0; Met.
+- Loss: target 0 records lost; measured 0, up to 20,000/s on 1, 2 and 4 cores; Met.
+- Memory: target No target set yet; measured 41–186 MiB peak; In the test plan.
+- Startup: target No target set yet; measured 210 ms to ready (median); In the test plan.
+- Target EC2 instances: target Same matrix on target instances; measured Not yet measured; In the test plan.</aside>
+</section>

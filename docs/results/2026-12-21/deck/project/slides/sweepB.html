@@ -1,0 +1,7 @@
+<section id="sweepB" class="" data-transition="fade">
+<p class="eyebrow">Sweep B · 1 core · 2,000/s · 1 KiB · 2 PII</p><h2>More decoys, same answer: advanced leaves them all alone</h2><table class="st"><tr><th>Decoys per record</th><th class="r">Basic µs</th><th class="r">Advanced µs</th><th class="r">Basic decoys kept</th><th class="r">Advanced decoys kept</th><th class="r">FP rejects per record</th></tr><tr><td>0</td><td class="r">42.2</td><td class="r">44.9</td><td class="r">–</td><td class="r">–</td><td class="r">1.8</td></tr><tr><td>2</td><td class="r">49.0</td><td class="r">52.7</td><td class="r">29%</td><td class="r">100%</td><td class="r">4.1</td></tr><tr><td>5</td><td class="r">69.8</td><td class="r">69.0</td><td class="r">29%</td><td class="r">100%</td><td class="r">7.5</td></tr><tr><td>10</td><td class="r">86.9</td><td class="r">79.4</td><td class="r">29%</td><td class="r">100%</td><td class="r">13.2</td></tr></table>
+<p class="footer">Tokenization performance matrix · 05 · sweep B plus the matching sweep A cell</p>
+<aside>KEY MESSAGE: As the share of look-alike values grows, basic tokenizes more of them; advanced rejects them with the false-positive stage and keeps every one.
+- FP rejects per record is the collector’s processor_tokenize_suppressed counter divided by records: candidates the regex matched that the false-positive stage turned down.
+- Decoys per record cycle through the seven decoy kinds in test/perf/corpus.json.</aside>
+</section>

@@ -71,3 +71,4 @@ For the manual steps, configuration, rule packs, revealing tokens, metrics and p
 - [Design documents](docs/design): technical specification (with the full configuration reference in Appendices C–E), proposal and white paper
 - [Presentation](docs/Secure%20Telemetry%20Tokenization.pdf): iterations, architecture and endpoint resource use ([PPTX](docs/Secure%20Telemetry%20Tokenization.pptx))
 - [Raw results](docs/results/2026-10-16): load matrix, identity timings and live test summaries
+- [Performance matrix results, 2026-12-21](docs/results/2026-12-21/report.html): none vs basic vs advanced tokenization across cores, rates, record sizes, PII values and decoys ([DOCX](docs/results/2026-12-21/report.docx), [Markdown](docs/results/2026-12-21/report.md), [deck source](docs/results/2026-12-21/deck), [raw data](docs/results/2026-12-21/raw)); regenerate with `make perf-matrix`, `scripts/perf-report.py` and `scripts/perf-deck.py`

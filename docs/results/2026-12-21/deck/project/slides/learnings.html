@@ -1,0 +1,8 @@
+<section id="learnings" class="" data-transition="fade">
+<p class="eyebrow">What we learned</p><h2>Check after the match, and send fewer, larger requests</h2><div class="cards"><div class="card"><h3>The stage costs little</h3><p class="small">Median −1% CPU against basic. It runs only on candidate matches; even at 10 PII values per record it is −5% to +12% against basic.</p></div><div class="card"><h3>Requests cost more than records</h3><p class="small">At 1,000 logs/s the agent without tokenization already uses 3.7% of 2 vCPU. Fewer, larger requests from the log source are the cheapest saving.</p></div><div class="card"><h3>A leading \b is expensive</h3><p class="small">Go’s regexp loses its literal-prefix fast path with a leading word boundary: the ARN zone check fell from 83 µs to 0.8 µs on 8 KiB when it was removed.</p></div></div>
+<p class="footer">Tokenization performance matrix · 41 · this matrix and the microbenchmarks</p>
+<aside>KEY MESSAGE: Post-match filtering buys accuracy cheaply; the bigger CPU lever at endpoint rates is how records arrive.
+- The false-positive stage applies the composer schema (proximity, suppressions, exclude and include expressions) to candidate matches after the vector match.
+- The forwarding floor is per request: 100 OTLP requests a second cost about the same at 1,000 and 2,000 records/s. An idle agent uses about 0.2% of a core.
+- The word-boundary finding is now a tip in the user guide.</aside>
+</section>

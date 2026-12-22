@@ -1,0 +1,12 @@
+<section id="close" class="dark" data-transition="fade">
+<p class="eyebrow">Summary</p><h2>Questions</h2><div class="cards"><div class="card"><h3>What it proves</h3><p class="small">Advanced tokenization removes false positives on identical traffic at about basic’s CPU, with no PII leaks and no loss.</p></div><div class="card"><h3>What it costs</h3><p class="small">1.4 points of a 2-vCPU instance at 1,000 logs/s for 1 KiB records, on top of a 3.7% forwarding floor.</p></div><div class="card"><h3>What is next</h3><p class="small">Cut the per-request floor, bring 8 KiB records under budget, and run the matrix on target EC2 instances: the larger test plan.</p></div></div>
+<p class="footer">Tokenization performance matrix · 43</p>
+<aside>KEY MESSAGE: Accurate tokenization at the endpoint is affordable; the CPU work left is the forwarding floor and large records.
+Likely questions:
+- Why is p99 latency about 200 ms everywhere? The batch processor’s timeout; it is the same for all three configurations.
+- Is the CPU difference between basic and advanced real? Mostly within noise: −5% to +12% at 10 PII values per record, where the stage rejects about 11 candidates a record; the 256 B one-core cell is the largest gap.
+- Why does basic tokenize decoys? Its loose SSN and phone rules match ARN account IDs, order numbers and test SSNs; the false-positive stage fixes that.
+- Why is the floor so high at 1,000 logs/s? Per-request cost: the load generator sends 100 requests a second at every rate.
+- Were these on EC2? No, in a CPU-limited Linux container; target-instance runs are in the larger test plan.
+- Was anything else running? Other containers shared the Docker host during the run; the agent had a hard CPU limit, and repeat runs on dedicated instances are in the test plan.</aside>
+</section>
