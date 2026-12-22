@@ -31,7 +31,8 @@ pd.COLOR = {"none": "#00A07E", "basic": "#C9A227", "advanced": "#2A78B8"}
 pd.NAME = {"none": "No tokenization", "basic": "Basic: rules only", "advanced": "Ours: with false-positive checks"}
 pd.DECK_TITLE = TITLE
 pd.SHORT = {"none": "None", "basic": "Basic", "advanced": "Ours"}
-pd.DATE = "2026-12-21"
+pd.DATE = "2026-12-22"
+FP = {"med": 0.0, "lo": 0.0, "hi": 0.0}  # advanced vs basic CPU per cell, set in main()
 
 
 def footer(n, src=""):
@@ -302,7 +303,7 @@ def fpstage(n):
             '<p class="small"><b>Candidate:</b> a match the regex found and the validator accepted. In order, cheapest first:</p>'
             f'<div class="fprow">{row}</div>'
             '<div class="cards">'
-            '<div class="card"><h3>Clean text pays nothing</h3><p class="small">The checks run only where a rule already matched. Across the matrix, CPU with them is a median 1% lower than without; the cells range from −15% to +14%.</p></div>'
+            f'<div class="card"><h3>Clean text pays nothing</h3><p class="small">The checks run only where a rule already matched. Across the matrix, CPU with them is a median {FP["med"]:+.0f}% against the same rules without; cells range from {FP["lo"]:+.0f}% to {FP["hi"]:+.0f}%.</p></div>'
             '<div class="card"><h3>A real value next to a look-alike is still caught</h3><p class="small">A rejected candidate is retried inside its span, so one false match cannot hide a true one.</p></div>'
             '<div class="card"><h3>Every rejection is counted</h3><p class="small">processor_tokenize_suppressed, per rule: how often each check fires in production.</p></div>'
             '</div>')
@@ -416,7 +417,7 @@ def edit_old(sid, s, num, d):
                         "- 8 KiB is the money shot: 673 µs against 81 µs per record, about 8× less, and ours is reversible.\n"
                         f"- These are per-record costs at 2,000 records/s. The earlier version of this slide halved them to estimate 1,000 logs/s; the December matrix showed that understates the cost, because part of the agent’s CPU is per request, not per record. Slide {num['budget']} has the direct measurement.")
     if sid == "endpoint":
-        s = sub(s, "Tokenizing costs the endpoint less than OpenTelemetry’s default redaction", "Tokenizing adds 1.4 points to what forwarding already costs", sid)
+        s = sub(s, "Tokenizing costs the endpoint less than OpenTelemetry’s default redaction", f"Tokenizing adds {d['adv'] - d['none']:.1f} points to what forwarding already costs", sid)
         s = sub(s, ">3.4%<", f">{d['adv']:.1f}%<", sid)
         s = sub(s, "of one core at 1,000 logs/s (1 KiB, 2 PII, full auth): 1.7% of a 2-vCPU instance, inside the 5% budget",
                 f"of a 2-vCPU instance at 1,000 logs/s (1 KiB, 2 PII, ours), measured directly; forwarding alone is {d['none']:.1f}%", sid)
@@ -490,14 +491,77 @@ def edit_old(sid, s, num, d):
         s = sub(s, "• “When will we have EC2 numbers?” It’s the first item in the test plan.",
                 "• “When will we have EC2 numbers?” It’s the first item in the test plan.\n"
                 "• “Why did the CPU number go up since October?” October halved a 2,000 records/s measurement; December measured 1,000 logs/s directly, and the per-request part of the cost does not halve.\n"
-                "• “Do the false-positive checks slow things down?” Median −1% against the same rules without them; −15% to +14% across cells.\n"
+                f"• “Do the false-positive checks slow things down?” Median {FP['med']:+.0f}% against the same rules without them; {FP['lo']:+.0f}% to {FP['hi']:+.0f}% across cells.\n"
                 "• “Can teams add their own suppressions?” Yes, in the composer schema; unsupported fields are rejected when the pack loads.", sid)
     return s
 
 
 # ----------------------------------------------------------------------------- assemble
+def inproc_startup(perf):
+    """Median in-process startup (collector 'Starting' to 'Everything is ready', from agent logs) per config."""
+    from datetime import datetime
+    out = {}
+    for r in os.listdir(os.path.join(perf, "runs")):
+        f = os.path.join(perf, "runs", r, "agent.log")
+        if not os.path.exists(f):
+            continue
+        st = en = None
+        for line in open(f):
+            if st is None and "Starting otelcol" in line:
+                st = line[:23]
+            if "Everything is ready" in line:
+                en = line[:23]
+                break
+        if st and en:
+            t = lambda x: datetime.strptime(x, "%Y-%m-%dT%H:%M:%S.%f")
+            out.setdefault(r.split("-")[0], []).append((t(en) - t(st)).total_seconds() * 1000)
+    import statistics
+    return {k: statistics.median(v) for k, v in out.items()}
+
+
+def pqperf(n, cmp, sb, sa, before, after):
+    bc = cmp["by_config"]
+    cpu = {c: bc[c]["metrics"]["AgentCPUusPerRecord"] for c in bc}
+    mem = {c: bc[c]["metrics"]["MemPeakMiB"] for c in bc}
+    noise = max(abs(cpu["none"]["min"]), abs(cpu["none"]["max"]))
+    # The headline claims no measurable change: hold it to the data.
+    assert all(abs(cpu[c]["median"]) <= noise for c in ("basic", "advanced")), cpu
+    def cell(m):
+        return f'{m["median"]:+.1f}%<br><span class="rng">{m["min"]:+.0f} to {m["max"]:+.0f}</span>'
+    k = ("advanced", 2, 1000, 1024, 2, 2)
+    kn = ("none", 2, 1000, 1024, 2, 2)
+    rows = (f'<tr><td><b>CPU per record</b></td><td>{cell(cpu["none"])}</td><td>{cell(cpu["basic"])}</td><td>{cell(cpu["advanced"])}</td></tr>'
+            f'<tr><td><b>Peak memory</b></td><td>{cell(mem["none"])}</td><td>{cell(mem["basic"])}</td><td>{cell(mem["advanced"])}</td></tr>'
+            f'<tr><td><b>Startup, in process (median)</b></td><td>{sb["none"]:.0f} → {sa["none"]:.0f} ms</td><td>{sb["basic"]:.0f} → {sa["basic"]:.0f} ms</td><td>{sb["advanced"]:.0f} → {sa["advanced"]:.0f} ms</td></tr>')
+    body = ('<p class="eyebrow">Results · post-quantum switch</p>'
+            '<h2>The post-quantum switch did not change the cost per record</h2>'
+            f'<p class="small">Same {cmp["cells"]} cells, same messages and rules, before and after; change per run, median and range. No tokenization is the control: its code did not change, so its spread is the run-to-run noise.</p>'
+            '<table class="st pq"><tr><th width="31%"></th><th width="23%">No tokenization (control)</th><th width="23%">Basic</th><th width="23%">Ours</th></tr>'
+            f'{rows}</table>'
+            '<div class="cards">'
+            f'<div class="card"><h3>Within the noise</h3><p class="small">Ours moved {cpu["advanced"]["median"]:+.1f}% per record; the unchanged control moved {cpu["none"]["median"]:+.1f}%, ranging ±{noise:.0f}%.</p></div>'
+            f'<div class="card"><h3>Cost is at start and rotation</h3><p class="small">Sealing 5 classes’ keys: 0.45 → 3.2 ms on one core. In-process startup rose about {sa["advanced"] - sb["advanced"]:.0f} ms.</p></div>'
+            f'<div class="card"><h3>Still 0 lost, 0 leaked</h3><p class="small">{cmp["runs"]} runs after the switch; every look-alike left intact by ours.</p></div>'
+            '</div>')
+    notes = ("KEY MESSAGE: Sealing data keys with ML-KEM-1024 + P-384 costs milliseconds at start and rotation, and nothing measurable per record.\n"
+             f"- We re-ran the full matrix ({cmp['runs']} runs) after the switch: same plan, messages, rules, durations and harness as {before}.\n"
+             f"- The control (no tokenization) runs code the switch does not touch; it moved {cpu['none']['median']:+.1f}% at the median and between {cpu['none']['min']:+.0f}% and {cpu['none']['max']:+.0f}% per cell. That is the host’s run-to-run noise. Basic and ours moved {cpu['basic']['median']:+.1f}% and {cpu['advanced']['median']:+.1f}%, inside it.\n"
+             f"- At the budget cell (2 vCPU, 1,000 logs/s, 1 KiB, 2 PII) ours measured {after[k]['AgentCPUPctOfLimit']:.2f}% after and {before_r(before, k):.2f}% before; the control measured {after[kn]['AgentCPUPctOfLimit']:.2f}% and {before_r(before, kn):.2f}%. Differences of a third of a point either way are noise.\n"
+             "- Startup is where the cost shows: sealing one data key per class with the hybrid takes about 0.6 ms instead of 0.1 ms, and the registry entry is 2.4 KB instead of 276 bytes.\n"
+             "IF ASKED, why not lower? The record path never touches the post-quantum part: values are still AES-256-GCM under a data key that changes every 4 hours.")
+    return sec("pqperf", body, notes, n, f"scripts/perf-compare.py; before {before}, after {pd.DATE}")
+
+
+BEFORE = {}
+
+
+def before_r(_, k):
+    return BEFORE[k]["AgentCPUPctOfLimit"]
+
+
 def main():
     perf, expath, root = sys.argv[1], sys.argv[2], sys.argv[3]
+    before = sys.argv[4] if len(sys.argv) > 4 else None  # earlier matrix run, for the post-quantum comparison slide
     lines = open(expath).read().splitlines()
     ex = {lines[i].rstrip(":"): lines[i + 1] for i in range(0, len(lines) - 1, 2)}
     runs, by = pd.load(perf)
@@ -506,7 +570,9 @@ def main():
         if r["_cell"] not in cells:
             cells.append(r["_cell"])
     import statistics
-    pd.DURATION_NOTE = f"{statistics.median(r['DurationS'] for r in runs):.0f} s per configuration, 2026-12-21"
+    pd.DURATION_NOTE = f"{statistics.median(r['DurationS'] for r in runs):.0f} s per configuration, {pd.DATE}"
+    rel = [by[("advanced",) + c]["AgentCPUusPerRecord"] / by[("basic",) + c]["AgentCPUusPerRecord"] * 100 - 100 for c in cells]
+    FP.update(med=statistics.median(rel), lo=min(rel), hi=max(rel))
     pre, post, _ = pd.build_summary(runs, by, cells, perf)
     P = dict(pre + post)
     d2 = {c: by[(c, 2, 1000, 1024, 2, 2)] for c in pd.CONFIGS}
@@ -524,6 +590,17 @@ def main():
         rs = {cfg: by[(cfg,) + c] for cfg in pd.CONFIGS}
         return lambda n: pd.iteration_slide(sid, n, i, c, rs, perf).replace(f"Iteration {i:02d} ·", f"Test cell {i:02d} of {len(cells)} ·").replace("<h2>Advanced:", "<h2>Ours:")
 
+    pq = []
+    if before:
+        cs = importlib.util.spec_from_file_location("perfcompare", os.path.join(ROOT, "scripts", "perf-compare.py"))
+        pc = importlib.util.module_from_spec(cs)
+        cs.loader.exec_module(pc)
+        bres, ares = pc.load(before), pc.load(perf)
+        BEFORE.update(bres)
+        cmp = pc.compare(bres, ares)
+        label = "the December 21 run" if "2026-12-21" in before else os.path.basename(before.rstrip("/"))
+        sb, sa = inproc_startup(before), inproc_startup(perf)
+        pq = [("pqperf", lambda n: pqperf(n, cmp, sb, sa, label, ares))]
     order = [
         ("cover", "old"), ("problem", "old"), ("baseline", "old"), ("results", "old"),
         ("iterations", "old"), ("iterations2", iterations2), ("engine", "old"), ("learnings", "old"),
@@ -531,6 +608,7 @@ def main():
         ("decisions", "old"), ("costpath", "old"),
         ("fpproblem", fpproblem), ("fpstage", fpstage), ("fpschema", fpschema), ("fparn", lambda n: fparn(n, ex)), ("sweepB", P["sweepB"]),
         ("method", P["method"]), ("outcome", P["outcome"]), ("sweepA", P["sweepA"]), ("sweepC", P["sweepC"]), ("budget", P["budget"]),
+    ] + pq + [
         ("cell1k", cellslide((1, 2000, 1024, 2, 2), "cell1k")), ("cell20k", cellslide((1, 20000, 1024, 2, 2), "cell20k")),
         ("learnings2", P["learnings"]),
         ("endpoint", "old"), ("cpu", "old"), ("memory", "old"), ("ux", "old"), ("worstcase", "old"),
