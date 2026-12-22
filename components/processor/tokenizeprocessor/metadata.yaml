@@ -52,6 +52,14 @@ telemetry:
         value_type: int
         monotonic: true
       stability: development
+    processor_tokenize_suppressed:
+      enabled: true
+      description: Candidate matches dropped by false-positive checks, per rule (attribute rule_id). Values are never recorded.
+      unit: "{match}"
+      sum:
+        value_type: int
+        monotonic: true
+      stability: development
     processor_tokenize_tokens:
       enabled: true
       description: Tokens issued, per data class (attribute class). Values are never recorded.

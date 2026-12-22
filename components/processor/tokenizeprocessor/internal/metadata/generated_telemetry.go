@@ -30,6 +30,7 @@ type TelemetryBuilder struct {
 	ProcessorTokenizeDuration     metric.Float64Histogram
 	ProcessorTokenizeFailures     metric.Int64Counter
 	ProcessorTokenizeMasked       metric.Int64Counter
+	ProcessorTokenizeSuppressed   metric.Int64Counter
 	ProcessorTokenizeTokens       metric.Int64Counter
 }
 
@@ -85,6 +86,12 @@ func NewTelemetryBuilder(settings component.TelemetrySettings, options ...Teleme
 		"otelcol_processor_tokenize_masked",
 		metric.WithDescription("Values masked by mask rules, per rule (attribute rule_id). Values are never recorded. [Development]"),
 		metric.WithUnit("{value}"),
+	)
+	errs = errors.Join(errs, err)
+	builder.ProcessorTokenizeSuppressed, err = builder.meter.Int64Counter(
+		"otelcol_processor_tokenize_suppressed",
+		metric.WithDescription("Candidate matches dropped by false-positive checks, per rule (attribute rule_id). Values are never recorded. [Development]"),
+		metric.WithUnit("{match}"),
 	)
 	errs = errors.Join(errs, err)
 	builder.ProcessorTokenizeTokens, err = builder.meter.Int64Counter(

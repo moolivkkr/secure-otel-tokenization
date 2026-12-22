@@ -38,6 +38,14 @@ Values masked by mask rules, per rule (attribute rule_id). Values are never reco
 | ---- | ----------- | ---------- | --------- | --------- |
 | {value} | Sum | Int | true | Development |
 
+### otelcol_processor_tokenize_suppressed
+
+Candidate matches dropped by false-positive checks, per rule (attribute rule_id). Values are never recorded.
+
+| Unit | Metric Type | Value Type | Monotonic | Stability |
+| ---- | ----------- | ---------- | --------- | --------- |
+| {match} | Sum | Int | true | Development |
+
 ### otelcol_processor_tokenize_tokens
 
 Tokens issued, per data class (attribute class). Values are never recorded.

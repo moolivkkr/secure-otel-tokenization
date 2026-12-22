@@ -23,6 +23,7 @@ func TestSetupTelemetry(t *testing.T) {
 	tb.ProcessorTokenizeDuration.Record(context.Background(), 1)
 	tb.ProcessorTokenizeFailures.Add(context.Background(), 1)
 	tb.ProcessorTokenizeMasked.Add(context.Background(), 1)
+	tb.ProcessorTokenizeSuppressed.Add(context.Background(), 1)
 	tb.ProcessorTokenizeTokens.Add(context.Background(), 1)
 	AssertEqualProcessorTokenizeBytesScanned(t, testTel,
 		[]metricdata.DataPoint[int64]{{Value: 1}},
@@ -34,6 +35,9 @@ func TestSetupTelemetry(t *testing.T) {
 		[]metricdata.DataPoint[int64]{{Value: 1}},
 		metricdatatest.IgnoreTimestamp())
 	AssertEqualProcessorTokenizeMasked(t, testTel,
+		[]metricdata.DataPoint[int64]{{Value: 1}},
+		metricdatatest.IgnoreTimestamp())
+	AssertEqualProcessorTokenizeSuppressed(t, testTel,
 		[]metricdata.DataPoint[int64]{{Value: 1}},
 		metricdatatest.IgnoreTimestamp())
 	AssertEqualProcessorTokenizeTokens(t, testTel,

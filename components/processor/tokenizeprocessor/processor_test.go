@@ -3,6 +3,7 @@ package tokenizeprocessor
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -242,4 +243,38 @@ func TestCredentialsPackOff(t *testing.T) {
 	require.NoError(t, p.ConsumeLogs(context.Background(), ld))
 	require.NoError(t, p.Shutdown(context.Background()))
 	assert.Equal(t, "key AKIAABCDEFGHIJKLMNOP", sink.AllLogs()[0].ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Str())
+}
+
+// Matches dropped by the false-positive stage are counted per rule: here the PII pack's ARN
+// account-ID suppression stops a loose SSN rule from tokenizing part of the account ID.
+func TestSuppressedMetric(t *testing.T) {
+	ke := newKeyExt(t, allClasses...)
+	tt := componenttest.NewTelemetry()
+	t.Cleanup(func() { require.NoError(t, tt.Shutdown(context.Background())) })
+	pack := filepath.Join(t.TempDir(), "loose.yaml")
+	require.NoError(t, os.WriteFile(pack, []byte(`name: loose
+version: "1"
+rules:
+  - id: ssn-nodash
+    class: ssn
+    regex: '[0-8][0-9]{8}'
+    validator: us_ssn
+    action: tokenize
+`), 0o600))
+	cfg := cfgWith(keysID)
+	cfg.RulePacks = []string{pack}
+	sink := new(consumertest.LogsSink)
+	p, err := NewFactory().CreateLogs(context.Background(), metadatatest.NewSettings(tt), cfg, sink)
+	require.NoError(t, err)
+	require.NoError(t, p.Start(context.Background(), host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: ke}}))
+	ld := plog.NewLogs()
+	in := "assumed arn:aws:iam::123456789012:role/deploy"
+	ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr(in)
+	require.NoError(t, p.ConsumeLogs(context.Background(), ld))
+	require.NoError(t, p.Shutdown(context.Background()))
+
+	assert.Equal(t, in, sink.AllLogs()[0].ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Str())
+	metadatatest.AssertEqualProcessorTokenizeSuppressed(t, tt, []metricdata.DataPoint[int64]{
+		{Value: 1, Attributes: attribute.NewSet(attribute.String("rule_id", "ssn-nodash"))},
+	}, metricdatatest.IgnoreTimestamp())
 }

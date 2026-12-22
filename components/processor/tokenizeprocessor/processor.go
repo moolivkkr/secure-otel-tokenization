@@ -134,6 +134,11 @@ func (t *tokenizer) run(ctx context.Context, walk func(pdatawalk.Walker)) {
 			tb.ProcessorTokenizeTokens.Add(ctx, n, t.classAttrs[c])
 		}
 	}
+	for i, n := range st.Suppressed {
+		if n > 0 {
+			tb.ProcessorTokenizeSuppressed.Add(ctx, int64(n), t.ruleAttrs[i])
+		}
+	}
 }
 
 func (t *tokenizer) processLogs(ctx context.Context, ld plog.Logs) (plog.Logs, error) {
