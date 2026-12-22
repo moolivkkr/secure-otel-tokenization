@@ -1,0 +1,23 @@
+.r .steps { display:grid; grid-template-columns:repeat(4, 1fr); gap:24px; }
+.r .step { background:#FDFCFA; border-radius:12px; border-top:6px solid #2A78B8; padding:24px 28px; box-sizing:border-box; display:flex; flex-direction:column; gap:8px; }
+.r .step.last { background:#14213D; border-top-color:#F0A374; }
+.r .step.last h3 { color:#F7F6F2; }
+.r .step.last .small { color:#C9D3E0; }
+.r .step.last .sn { color:#F0A374; }
+.r .sn { font-size:32px; font-weight:600; color:#A84A1C; margin:0; }
+.r .lbl { font-size:24px; font-weight:600; color:#3F4A5C; margin:0; }
+.r .code { font-family:'JetBrains Mono', 'Courier New', monospace; font-size:24px; line-height:1.45; background:#FDFCFA; border:1px solid #DDD9CF; border-radius:12px; padding:16px 24px; margin:0; word-break:break-all; color:#14213D; }
+.r .tk { background:#E3EBF4; color:#1F5F94; }
+.r .mk { background:#F6E3D8; color:#A84A1C; font-weight:600; }
+.r .kp { background:#D7EFE7; color:#00593F; font-weight:600; }
+.r .legend .tk, .r .legend .mk, .r .legend .kp { font-family:'JetBrains Mono', 'Courier New', monospace; padding:2px 8px; margin-left:24px; margin-right:8px; }
+.r .legend .tk:first-child { margin-left:0; }
+.r .it2 { font-size:24px; color:#14213D; width:1664px; border-collapse:collapse; }
+.r .it2 th, .r .it2 td { padding:12px 14px; text-align:left; vertical-align:top; line-height:1.35; }
+.r .st td.mono, .r .mono { font-family:'JetBrains Mono', 'Courier New', monospace; word-break:break-all; }
+.r .fprow { display:flex; align-items:stretch; gap:12px; }
+.r .fpbox { flex:1; background:#FDFCFA; border-radius:12px; border-top:6px solid #2A78B8; padding:20px 22px; box-sizing:border-box; display:flex; flex-direction:column; gap:8px; }
+.r .arrow { font-size:32px; color:#5B6475; margin:0; align-self:center; }
+.r .two { display:flex; gap:40px; align-items:flex-start; }
+.r .col { flex:1; display:flex; flex-direction:column; gap:20px; }
+.r .yaml { font-family:'JetBrains Mono', 'Courier New', monospace; font-size:24px; line-height:1.4; background:#14213D; color:#F7F6F2; border-radius:12px; padding:24px 28px; margin:0; white-space:pre; flex:none; }

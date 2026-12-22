@@ -1,0 +1,30 @@
+<section id="costpath" data-transition="fade" style="background:#ECEAE3;color:#14213D;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:40px">
+<p style="font-size:24px;font-weight:600;letter-spacing:3px;text-transform:uppercase;color:#A84A1C">Where the cost lands</p>
+<h2 style="font-size:64px;font-weight:600;line-height:1.15">Identity costs stay off the record path</h2>
+<div style="display:flex;gap:32px">
+<div style="flex:1;display:flex;flex-direction:column;background:#FDFCFA;padding:32px 40px;border:1px solid #DDD9CF;border-top:8px solid #2A78B8;border-radius:12px">
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">Every record (hot path)</h3>
+<p style="font-size:24px;color:#3F4A5C;padding:0 0 16px 0">Microseconds, all local</p>
+<div style="display:flex;justify-content:space-between;border-top:1px solid #DDD9CF;padding:12px 0"><p style="font-size:24px">Detect and tokenize one value</p><p style="font-size:24px;font-weight:600">0.7 µs</p></div>
+<div style="display:flex;justify-content:space-between;border-top:1px solid #DDD9CF;padding:12px 0"><p style="font-size:24px">Tokenize processor, per record</p><p style="font-size:24px;font-weight:600">10.5 µs</p></div>
+<div style="display:flex;justify-content:space-between;border-top:1px solid #DDD9CF;padding:12px 0"><p style="font-size:24px">Access token from cache</p><p style="font-size:24px;font-weight:600">1 µs</p></div>
+<div style="display:flex;justify-content:space-between;border-top:1px solid #DDD9CF;padding:12px 0"><p style="font-size:24px">Gateway check, per export request</p><p style="font-size:24px;font-weight:600">0.71 ms</p></div>
+</div>
+<div style="flex:1;display:flex;flex-direction:column;background:#FDFCFA;padding:32px 40px;border:1px solid #DDD9CF;border-top:8px solid #8E7CC3;border-radius:12px">
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">Once at start, or per rotation</h3>
+<p style="font-size:24px;color:#3F4A5C;padding:0 0 16px 0">Milliseconds, a few times a day</p>
+<div style="display:flex;justify-content:space-between;border-top:1px solid #DDD9CF;padding:12px 0"><p style="font-size:24px">identity-agent launch to ready</p><p style="font-size:24px;font-weight:600">97.5 ms</p></div>
+<div style="display:flex;justify-content:space-between;border-top:1px solid #DDD9CF;padding:12px 0"><p style="font-size:24px">cyber-otel launch to healthy</p><p style="font-size:24px;font-weight:600">64.8 ms</p></div>
+<div style="display:flex;justify-content:space-between;border-top:1px solid #DDD9CF;padding:12px 0"><p style="font-size:24px">ZTS role token, cold</p><p style="font-size:24px;font-weight:600">19.3 ms</p></div>
+<div style="display:flex;justify-content:space-between;border-top:1px solid #DDD9CF;padding:12px 0"><p style="font-size:24px">Certificate refresh</p><p style="font-size:24px;font-weight:600">32.4 ms</p></div>
+<div style="display:flex;justify-content:space-between;border-top:1px solid #DDD9CF;padding:12px 0"><p style="font-size:24px">Data key: create, wrap, register</p><p style="font-size:24px;font-weight:600">0.88 ms</p></div>
+</div>
+</div>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 15 · p50, make idperf against the live dev Athenz, 16 Oct 2026</p>
+<aside>KEY MESSAGE: Strong identity doesn’t make every log line expensive. Network round trips happen a few times a day, not per record.
+• The left column runs on every record: microseconds, all local.
+• The right column runs at start-up and rotation: milliseconds, a handful of times a day.
+• The gateway checks once per export batch, not once per record.
+• Data keys: about 30 a day per agent, under 1 ms each.
+• One-liner: “Security here is a start-up cost, not a running cost.”</aside>
+</section>

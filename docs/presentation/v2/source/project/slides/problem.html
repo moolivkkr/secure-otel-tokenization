@@ -1,0 +1,28 @@
+<section id="problem" data-transition="fade" style="background:#F7F6F2;color:#14213D;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:40px">
+<p style="font-size:24px;font-weight:600;letter-spacing:3px;text-transform:uppercase;color:#A84A1C">The problem</p>
+<h2 style="font-size:64px;font-weight:600;line-height:1.15">Why tokenize at the endpoint</h2>
+<div style="display:flex;gap:32px">
+<div style="flex:1;display:flex;flex-direction:column;gap:16px;background:#FDFCFA;padding:40px;border:1px solid #DDD9CF;border-radius:16px">
+<x-icon name="Warning" style="color:#A84A1C;width:48px;height:48px"></x-icon>
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">Logs carry PII and secrets</h3>
+<p style="font-size:24px;line-height:1.45;color:#3F4A5C">Card numbers, SSNs, emails, IBANs and API keys reach every downstream store in cleartext: gateway, queues, SIEM, archives.</p>
+</div>
+<div style="flex:1;display:flex;flex-direction:column;gap:16px;background:#FDFCFA;padding:40px;border:1px solid #DDD9CF;border-radius:16px">
+<x-icon name="Lock" style="color:#A84A1C;width:48px;height:48px"></x-icon>
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">Masking loses the value</h3>
+<p style="font-size:24px;line-height:1.45;color:#3F4A5C">OpenTelemetry’s redaction processor is one-way. An analyst working a case cannot get the original card or account back.</p>
+</div>
+<div style="flex:1;display:flex;flex-direction:column;gap:16px;background:#FDFCFA;padding:40px;border:1px solid #DDD9CF;border-radius:16px">
+<x-icon name="Activity" style="color:#A84A1C;width:48px;height:48px"></x-icon>
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">Default redaction is costly</h3>
+<p style="font-size:24px;line-height:1.45;color:#3F4A5C">It runs every regex over every value. On 8 KiB records it used 53% of one core at 1,000 logs/s.</p>
+</div>
+</div>
+<p style="font-size:32px;line-height:1.4;color:#14213D;background:#E8EEF5;padding:32px 40px;border-radius:16px;border-left:8px solid #2A78B8"><b>Goal:</b> no PII leaves the machine in cleartext, secrets are never revealable, and an authorized analyst can recover one value, for a named case, through one audited service.</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 02</p>
+<aside>KEY MESSAGE: Today we choose between privacy and investigations, and pay a CPU tax for the privacy we get.
+• “Every log line with a card number is a copy of that card in every store downstream: gateway, queue, SIEM, archive.”
+• Masking breaks investigations: once it says REDACTED, the fraud team can’t get the value back.
+• OpenTelemetry’s default redaction is expensive: 53% of one core at 1,000 logs/s on 8 KiB records. Half a CPU just to hide data.
+• Land the goal: cleartext never leaves, secrets never come back, and one audited door for the values we do need.</aside>
+</section>

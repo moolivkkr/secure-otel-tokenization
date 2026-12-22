@@ -1,0 +1,9 @@
+<section id="outcome" class="r " data-transition="fade">
+<p class="eyebrow">Outcome</p><h2>No false positives, no leaks, CPU close to basic</h2><div class="big"><div class="stat"><p class="n">100%</p><p class="l">of decoys reach the sink unchanged with advanced; basic keeps 29%</p></div><div class="stat"><p class="n">0</p><p class="l">cleartext PII values at the sink across 8,996,500 tokenized records</p></div><div class="stat"><p class="n">−1%</p><p class="l">median CPU per record, advanced against basic, over all cells</p></div><div class="stat"><p class="n">5.1%</p><p class="l">of a 2-vCPU instance at 1,000 logs/s, 1 KiB with 2 PII (budget 5%); forwarding alone is 3.7%</p></div></div><p class="callout"><b>The open item is CPU, not accuracy.</b> A typical 1 KiB record sits at the 5% line, and most of it is the collector receiving requests. 8 KiB records come to about 9% (estimate: measured forwarding floor plus measured tokenization increment).</p>
+<p class="footer">Secure telemetry tokenization · 22 · all runs</p>
+<aside>KEY MESSAGE: Advanced tokenization fixes false positives without costing CPU.
+- Decoys: advanced kept 100.0% unchanged, basic 28.6%. Basic tokenizes ARN account IDs, order numbers and test SSNs; advanced leaves them alone.
+- Leaks: 0 with basic and 0 with advanced. Every real PII value was tokenized.
+- CPU: the median difference is −1%; individual cells range from −15% to +14%.
+- Budget: measured at 1,000 logs/s on 2 vCPU, advanced uses 5.1% of total CPU against a 5% target; the agent without tokenization already uses 3.7%, so tokenization adds 1.4 points.</aside>
+</section>

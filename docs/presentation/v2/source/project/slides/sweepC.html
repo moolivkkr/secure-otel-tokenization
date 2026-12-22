@@ -1,0 +1,8 @@
+<section id="sweepC" class="r " data-transition="fade">
+<p class="eyebrow">Sweep C · advanced · 1 KiB · 2 PII · 2 decoys</p><h2>One core carries 20,000 records/s without loss</h2><table class="st"><tr><th>Records/s</th><th class="r">1 core</th><th class="r">2 cores</th><th class="r">4 cores</th></tr><tr><td>1,000</td><td class="r">8% of limit · no loss</td><td class="r">5% of limit · no loss</td><td class="r">3% of limit · no loss</td></tr><tr><td>5,000</td><td class="r">19% of limit · no loss</td><td class="r">10% of limit · no loss</td><td class="r">5% of limit · no loss</td></tr><tr><td>10,000</td><td class="r">29% of limit · no loss</td><td class="r">18% of limit · no loss</td><td class="r">9% of limit · no loss</td></tr><tr><td>20,000</td><td class="r">53% of limit · no loss</td><td class="r">29% of limit · no loss</td><td class="r">14% of limit · no loss</td></tr></table><p class="small">Each cell: agent CPU as a share of its limit, and records lost between load generator and sink. The iteration slides show none and basic beside advanced.</p>
+<p class="footer">Secure telemetry tokenization · 24 · sweep C</p>
+<aside>KEY MESSAGE: Each added core raises the sustainable rate; the agent sheds nothing until its CPU limit is reached.
+- Percent of limit is cgroup CPU over wall time divided by the core limit; near 100% the kernel throttles the container and latency climbs.
+- No configuration lost a record or was throttled anywhere in this sweep; the ceiling is above 20,000 records/s even on one core.
+- CPU per record falls as the rate rises because each request carries more records: the load generator sends 100 requests a second at every rate.</aside>
+</section>

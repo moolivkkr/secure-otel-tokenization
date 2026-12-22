@@ -1,0 +1,32 @@
+<section id="baseline" data-transition="fade" style="background:#ECEAE3;color:#14213D;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:40px">
+<p style="font-size:24px;font-weight:600;letter-spacing:3px;text-transform:uppercase;color:#A84A1C">The baseline</p>
+<h2 style="font-size:64px;font-weight:600;line-height:1.15">What every comparison is measured against</h2>
+<div style="display:flex;gap:32px">
+<div style="flex:1;display:flex;flex-direction:column;gap:16px;background:#FDFCFA;padding:40px;border:1px solid #DDD9CF;border-top:8px solid #D2652A;border-radius:12px">
+<p style="font-size:24px;font-weight:600;letter-spacing:3px;text-transform:uppercase;color:#A84A1C">Baseline</p>
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">OpenTelemetry redaction processor, the default regex component</h3>
+<ul style="font-size:24px;line-height:1.45;color:#3F4A5C">
+<li>Runs each regex over each value: 200 rules means 200 passes</li>
+<li>No validators (Luhn, IBAN, entropy), rule IDs or per-rule metrics</li>
+<li>One-way: a masked value can never be recovered</li>
+</ul>
+</div>
+<div style="flex:1;display:flex;flex-direction:column;gap:16px;background:#FDFCFA;padding:40px;border:1px solid #DDD9CF;border-top:8px solid #2A78B8;border-radius:12px">
+<p style="font-size:24px;font-weight:600;letter-spacing:3px;text-transform:uppercase;color:#1F5F94">Ours</p>
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">Vector-based regex processor, one pass over every pattern</h3>
+<ul style="font-size:24px;line-height:1.45;color:#3F4A5C">
+<li>Checks every rule’s preconditions in one pass; a regex runs only where a match is possible</li>
+<li>Validators, rule packs, allow-lists, per-rule metrics</li>
+<li>Tokenizes PII reversibly; masks secrets</li>
+</ul>
+</div>
+</div>
+<p style="font-size:24px;line-height:1.45;color:#14213D;background:#E3EBF4;padding:24px 32px;border-radius:12px;border-left:8px solid #2A78B8"><b>Fair by construction:</b> same messages, same five PII rules, byte-identical input, asserted inside every comparison test. In the charts, green is no processing at all: the floor any collector pays.</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 03 · Baseline: opentelemetry-collector-contrib redactionprocessor v0.163.0</p>
+<aside>KEY MESSAGE: Every “×” in this deck compares OpenTelemetry’s default redaction processor with our vector-based processor, on identical input.
+• Orange means the baseline: the OpenTelemetry redaction processor that ships with the collector. Blue means ours.
+• The baseline loops: every rule’s regex runs over every value. Its cost grows with every rule you add and every byte you log.
+• Ours is vector-based in the sense the requirement meant: one pass that checks all patterns at once, the job Hyperscan does with SIMD, written in pure Go so it builds everywhere.
+• Fairness is enforced, not promised: the test asserts that both processors received the same rules and byte-identical messages.
+• Purple is no processing at all, so you can see what any collector pays just to forward.</aside>
+</section>

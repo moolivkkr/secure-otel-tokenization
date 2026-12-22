@@ -1,0 +1,9 @@
+<section id="keys" class="r r" data-transition="fade">
+<p class="eyebrow">How tokenization works · keys</p><h2>Each data key is registered before its first token</h2><div class="cards"><div class="card"><h3>One data key per agent and class</h3><p class="small">AES-256, random, held in memory only, rotated every 4 hours.</p></div><div class="card"><h3>Wrapped, then registered</h3><p class="small">HPKE (X25519) to the class’s reveal public key, and registered with the detokenization service before its first token.</p></div><div class="card"><h3>Next key ready early</h3><p class="small">Prepared and registered ahead of rotation, off the record path. If that fails, the current key serves up to 24 hours, then the class is masked.</p></div><div class="card"><h3>Only the service can reveal</h3><p class="small">It alone holds the reveal private keys. A reveal needs a role and a case ID, is rate limited and audited.</p></div></div><p class="callout"><b>The agent can make tokens but never open them:</b> it holds the reveal public key and the index key, never a private key. The detokenization service checks every wrapped key opens before it accepts it into the registry.</p>
+<p class="footer">Secure telemetry tokenization · 13 · internal/tokencrypto (sealer, opener)</p>
+<aside>KEY MESSAGE: No token is ever made with a key the service cannot open, and the agent can never reveal what it tokenized.
+- Data keys are per agent and per class, so a leaked key exposes one machine, one class and one 4-hour window.
+- Registration happens before first use: a crash between tokenizing and registering can no longer leave tokens nobody can reveal.
+- Rotation is prepared in the background. A key-service outage of up to 24 hours costs nothing; after that the class is masked rather than leaked.
+- Reveal: role, case ID, 30 reveals a minute, every attempt audited, value never logged.</aside>
+</section>
