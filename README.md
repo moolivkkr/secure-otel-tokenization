@@ -82,6 +82,8 @@ make lakehouse-e2e
 
 See [lakehouse/README.md](lakehouse/README.md). This runs on open-source Spark; the Databricks deployment is designed but has not been run.
 
+To demonstrate it with a larger saved data set, prepared investigation queries and a load test, see [lakehouse/demo/README.md](lakehouse/demo/README.md).
+
 For the manual steps, configuration, rule packs, revealing tokens, metrics and production deployment, see the **[user guide](docs/user-guide.md)**.
 
 ## Further reading

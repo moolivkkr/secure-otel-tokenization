@@ -117,7 +117,7 @@ numbers.
 |---|---|
 | [CONTRACTS.md](CONTRACTS.md) | Interfaces between the parts, dataset file format |
 | [datasets](datasets), [samples](samples) | Schemas and rules; synthetic data generators with their checks |
-| [spark](spark) | `ingest.py`, `normalize.py`, `detok.py`, `query.py` |
+| [spark](spark) | `ingest.py`, `maintain.py` (merges small files), `normalize.py`, `detok.py`, `query.py` |
 | [databricks](databricks) | Unity Catalog functions and grants (not run) |
 | [demo](demo) | Saved environment, prepared queries, load test and its results |
 | [scripts](scripts), [test](test) | Local stack, identity and key services, collector run; end-to-end test |

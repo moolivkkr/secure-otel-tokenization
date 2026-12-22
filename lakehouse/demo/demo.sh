@@ -2,12 +2,14 @@
 # A saved lakehouse environment to demonstrate and to measure. See README.md in this directory.
 #
 #   demo.sh build [endpoint|payments ...]   create it: ROWS=1000000 PEOPLE=2000 CUSTOMERS=20000 DAYS=30
+#   demo.sh ingest [endpoint|payments ...]  load the tables again from what is on S3 already
 #   demo.sh up | down | status              start or stop it; the data stays
 #   demo.sh shell endpoint|payments         SQL shell with the prepared queries
 #   demo.sh run endpoint|payments [NAME,..] run the prepared queries (default: all)
 #   demo.sh login                           renew the users' credentials (valid for 60 minutes)
 #   demo.sh verify                          compare the loaded data with what was generated
 #   demo.sh loadtest                        measure queries and reveals; writes results/
+#   demo.sh memtest [1g 4g ...]            memory and time by number of rows, per Spark memory size
 #   demo.sh save FILE.tar | restore FILE.tar  everything in one archive, including private keys
 #
 # State: lakehouse/.demo (keys, users, audit logs; mode 0700, git-ignored) and the Docker volume
@@ -38,21 +40,33 @@ up() {
 }
 down() { platform_stop; "$here/scripts/stack.sh" down >/dev/null 2>&1; }
 
-build_one() {
-  local t="$1" ds hp more t0 t1 t2 t3; ds="/datasets/$(platform_dataset "$t").yaml"; hp=$([ "$t" = endpoint ] && echo 18805 || echo 18807)
+collect_one() {
+  local t="$1" hp more t0 t1; hp=$([ "$t" = endpoint ] && echo 18805 || echo 18807)
   more=$([ "$t" = endpoint ] && echo "--people ${PEOPLE:-2000}" || echo "--customers ${CUSTOMERS:-20000} --merchants ${MERCHANTS:-300}")
   local src="$S/source/$t"; mkdir -p "$src"
-  t0=$(date +%s)
   /usr/bin/python3 -B "$here/samples/$t/generate.py" --out "$src" --rows "${ROWS:-1000000}" --seed "${SEED:-7}" --days "${DAYS:-30}" $more >/dev/null
-  t1=$(date +%s); say "$t: generated $(du -sh "$src" | cut -f1)"
+  cp "$src/planted.json" "$S/$t/planted.json"; say "$t: generated $(du -sh "$src" | cut -f1)"
   platform_agent "$t"
-  CREDS="" job "$t" reset.py --dataset "$ds" >/dev/null
-  platform_collect "$t" "$src" "$S/$t/collect" "$hp"
-  t2=$(date +%s); platform_stop "agent-$t"
-  CREDS="" job "$t" ingest.py --dataset "$ds" | grep '^INGEST'
-  t3=$(date +%s)
-  cp "$src/planted.json" "$S/$t/planted.json"
-  echo "BUILD {\"tenant\": \"$t\", \"source_records\": $(cat "$S/$t/collect/metrics.txt" | awk 'index($1,"otelcol_receiver_accepted_log_records")==1 {s+=$2} END {printf "%d", s}'), \"source_mb\": $(du -sm "$src" | cut -f1), \"generate_s\": $((t1-t0)), \"collect_s\": $((t2-t1)), \"ingest_s\": $((t3-t2))}" | tee "$S/$t/build.json"
+  CREDS="" job "$t" reset.py --dataset "/datasets/$(platform_dataset "$t").yaml" >/dev/null
+  t0=$(date +%s); platform_collect "$t" "$src" "$S/$t/collect" "$hp"; t1=$(date +%s)
+  platform_stop "agent-$t"
+  awk -v t="$t" -v s=$((t1-t0)) -v mb="$(du -sm "$src" | cut -f1)" 'index($1,"otelcol_receiver_accepted_log_records")==1 {n+=$2} index($1,"otelcol_process_cpu_seconds")==1 {c=$2}
+    END {printf "{\"tenant\": \"%s\", \"test\": \"collect\", \"records\": %d, \"source_mb\": %d, \"seconds\": %d, \"cpu_seconds\": %d}\n", t, n, mb, s, c}' "$S/$t/collect/metrics.txt" | tee "$S/$t/collect.json"
+}
+ingest_one() {
+  local t="$1" ds t0 t1 t2; ds="/datasets/$(platform_dataset "$t").yaml"
+  t0=$(date +%s); CREDS="" job "$t" ingest.py --dataset "$ds" --max-files "${MAX_FILES:-20}" | grep '^INGEST'
+  t1=$(date +%s); CREDS="" job "$t" maintain.py --dataset "$ds" --keep-days 0 | grep '^MAINTAIN'; t2=$(date +%s)
+  echo "{\"tenant\": \"$t\", \"test\": \"ingest\", \"seconds\": $((t1-t0)), \"compact_seconds\": $((t2-t1))}" | tee "$S/$t/ingest.json"
+}
+reingest_one() { CREDS="" job "$1" reset.py --keep-landing --dataset "/datasets/$(platform_dataset "$1").yaml" >/dev/null; ingest_one "$1"; }
+# Never call these functions with || or &&: that switches off "set -e" inside them.
+collect_all() { # both at once, output in order
+  local t p="" rc=0 j
+  for t in "$@"; do ( collect_one "$t" ) >"$S/log/collect-$t.log" 2>&1 & p="$p $!"; done
+  for j in $p; do wait "$j" || rc=1; done
+  for t in "$@"; do cat "$S/log/collect-$t.log"; done
+  [ $rc = 0 ] || { echo "FAIL collect"; exit 1; }
 }
 
 # GNU tar of the Spark image: the S3 gateway keeps bucket permissions in extended attributes.
@@ -62,13 +76,15 @@ case "${1:-}" in
   build)
     shift; [ $# -gt 0 ] || set -- $all
     up
-    for t in "$@"; do build_one "$t" >"$S/log/build-$t.log" 2>&1 & p="${p:-} $!"; done
-    rc=0; for j in $p; do wait "$j" || rc=1; done
-    for t in "$@"; do cat "$S/log/build-$t.log"; done
-    [ $rc = 0 ] && say "built; the source files ($S/source) are no longer needed" || { echo "FAIL build"; exit 1; } ;;
+    collect_all "$@"
+    for t in "$@"; do ingest_one "$t"; done # one after the other: a load needs up to 12 GB of memory
+    say "built; the source files ($S/source) are no longer needed" ;;
+  ingest) # again from what has landed on S3, after an interrupted build
+    shift; [ $# -gt 0 ] || set -- $all
+    need_up; for t in "$@"; do reingest_one "$t"; done ;;
   up) up; say "up. Try: demo.sh shell endpoint" ;;
   down) down; say "stopped; data and keys are kept" ;;
-  status) is_up && echo "running" || echo "stopped"; du -sh "$S" 2>/dev/null || true; cat "$S"/*/build.json 2>/dev/null || true ;;
+  status) is_up && echo "running" || echo "stopped"; du -sh "$S" 2>/dev/null || true; cat "$S"/*/collect.json "$S"/*/ingest.json 2>/dev/null || true ;;
   login) need_up; login ;;
   shell) need_up; job "$2" /work/shell.py ;;
   run) need_up; job "$2" /work/shell.py --run "${3:-all}" ;;
@@ -81,9 +97,18 @@ case "${1:-}" in
     for t in $all; do # its own detokenizer: the volume cap and rate limits of the demo stay as they are
       platform_detokenizer load "$t" 18803 "$S/$t/audit-load.jsonl" -values-per-hour 1000000000 -batch-rate 1000000 -rate 1000000
       CAP_PORT=18803 job "$t" /work/loadtest.py "${@:2}" | grep -v '^DONE' | tee "$S/$t/load.jsonl"
-      platform_stop load
+      platform_stop load; rm -f "$S/$t/audit-load.jsonl"
     done
-    cat "$S"/*/build.json "$S"/*/load.jsonl | sed 's/^[A-Z]* //' >"$demo/results/$(date +%F).jsonl"; say "written to results/$(date +%F).jsonl" ;;
+    cat "$S"/*/collect.json "$S"/*/ingest.json "$S"/*/load.jsonl | sed 's/^[A-Z]* //' >"$demo/results/$(date +%F).jsonl"; say "written to results/$(date +%F).jsonl" ;;
+  memtest) # [memory sizes], default 1g 2g 4g 8g
+    need_up; shift; [ $# -gt 0 ] || set -- 1g 2g 4g 8g
+    mkdir -p "$demo/results"; f="$demo/results/$(date +%F)-memory.jsonl"; : >"$f"; t="${TENANT:-payments}"
+    for m in "$@"; do # its own detokenizer and audit log; millions of audit records are not kept
+      platform_detokenizer load "$t" 18803 "$S/$t/audit-mem.jsonl" -values-per-hour 1000000000 -batch-rate 1000000 -rate 1000000
+      LAKE_SPARK_DRIVER_MEM="$m" CAP_PORT=18803 job "$t" /work/memtest.py --rows "${ROWS:-1000,10000,100000,1000000}" | sed -n 's/^MEM //p' | tee -a "$f" || echo "Spark with $m stopped early"
+      platform_stop load; ls -l "$S/$t/audit-mem.jsonl" | awk '{print "audit log: " $5/1e6 " MB"}'; rm -f "$S/$t/audit-mem.jsonl"
+    done
+    say "written to $f" ;;
   save)
     f="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"; [ ! -e "$f" ] || { echo "$f exists" >&2; exit 1; }
     down; umask 077; tmp="$(mktemp -d "$(dirname "$f")/.demo-save.XXXX")"; trap 'rm -rf "$tmp"' EXIT
@@ -99,5 +124,5 @@ case "${1:-}" in
     tar -C "$tmp" -xf "$f"; tar -C "$here" -xf "$tmp/state.tar"
     docker volume create --label com.docker.compose.project="$COMPOSE_PROJECT_NAME" --label com.docker.compose.volume=s3 "$volume" >/dev/null
     archive "$tmp" -xf /io/s3.tar -C /data; up; say "restored and running" ;;
-  *) sed -n '2,19p' "$0"; exit 2 ;;
+  *) sed -n '2,21p' "$0"; exit 2 ;;
 esac

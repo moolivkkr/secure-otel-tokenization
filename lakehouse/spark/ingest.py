@@ -152,7 +152,7 @@ class Ingest:
         finally:
             rows.unpersist()
 
-    def run(self, checkpoint=None, max_files=200):
+    def run(self, checkpoint=None, max_files=20):
         path = f"{self.root}/{self.ds.landing_prefix}"
         hpath = self.spark._jvm.org.apache.hadoop.fs.Path(path)
         if not hpath.getFileSystem(self.spark._jsc.hadoopConfiguration()).exists(hpath):
@@ -174,7 +174,8 @@ def main():
     p.add_argument("--dataset", required=True)
     p.add_argument("--checkpoint", help="default: checkpoints/ingest/<dataset> in the tenant's bucket. A new path reads "
                    "everything that landed again, for example after a routing fix; stored rows are not duplicated")
-    p.add_argument("--max-files", type=int, default=200, help="objects per micro-batch")
+    p.add_argument("--max-files", type=int, default=20, help="objects per micro-batch. An object holds up to 5000 records, "
+                   "and a batch is held in memory uncompressed")
     p.add_argument("--tables-only", action="store_true", help="create or extend the tables, read nothing")
     a = p.parse_args()
     t0 = time.time()
