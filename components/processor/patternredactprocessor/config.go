@@ -7,6 +7,7 @@ import (
 
 	engine "github.com/moolivkkr/opentelemetry-custom/internal/patternengine"
 	"github.com/moolivkkr/opentelemetry-custom/internal/patternengine/rulepacks"
+	"github.com/moolivkkr/opentelemetry-custom/internal/pdatawalk"
 )
 
 // Config holds no secrets (NFR-SEC-01): rule packs are patterns, and the hash key and tokenizer
@@ -30,30 +31,41 @@ func (c *Config) Validate() error {
 	if c.MaxRules < 0 || c.MaxPatternLength < 0 {
 		return errors.New("max_rules and max_pattern_length must not be negative")
 	}
-	_, err := c.compile(engine.Options{})
+	_, _, err := c.compile(engine.Options{})
 	return err
 }
 
-func (c *Config) compile(opts engine.Options) (*engine.Engine, error) {
+// compile returns the engine and the shortest number any rule could match (Walker.MinNumberLen).
+func (c *Config) compile(opts engine.Options) (*engine.Engine, int, error) {
 	var packs []*engine.RulePack
 	if c.IncludeDefaultPack {
 		p, err := engine.ParseRulePack(rulepacks.Default)
 		if err != nil {
-			return nil, fmt.Errorf("default rule pack: %w", err)
+			return nil, 0, fmt.Errorf("default rule pack: %w", err)
 		}
 		packs = append(packs, p)
 	}
 	for _, path := range c.RulePacks {
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return nil, fmt.Errorf("rule pack: %w", err)
+			return nil, 0, fmt.Errorf("rule pack: %w", err)
 		}
 		p, err := engine.ParseRulePack(data)
 		if err != nil {
-			return nil, fmt.Errorf("rule pack %s: %w", path, err)
+			return nil, 0, fmt.Errorf("rule pack %s: %w", path, err)
 		}
 		packs = append(packs, p)
 	}
 	opts.MaxRules, opts.MaxPatternLen = c.MaxRules, c.MaxPatternLength
-	return engine.Compile(packs, opts)
+	eng, err := engine.Compile(packs, opts)
+	if err != nil {
+		return nil, 0, err
+	}
+	var patterns []string
+	for _, p := range packs {
+		for _, r := range p.Rules {
+			patterns = append(patterns, r.Regex)
+		}
+	}
+	return eng, pdatawalk.MinNumberLen(patterns...), nil
 }

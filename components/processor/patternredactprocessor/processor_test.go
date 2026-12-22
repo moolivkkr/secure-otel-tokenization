@@ -39,7 +39,8 @@ func TestLogs(t *testing.T) {
 	lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 	lr.Body().SetStr("payment with card " + card + " ok")
 	lr.Attributes().PutStr("aws", "key="+awsKey)
-	lr.Attributes().PutInt("count", 4111111111111111) // non-string values are not rewritten
+	lr.Attributes().PutInt("card", 4111111111111111)  // a card number is masked whatever its type
+	lr.Attributes().PutInt("count", 4111111111111112) // fails Luhn: stays a number
 	nested := lr.Attributes().PutEmptyMap("http")
 	nested.PutEmptySlice("headers").AppendEmpty().SetStr("Authorization: Bearer abcdefghijklmnopqrstuv")
 	structured := plog.NewLogRecord()
@@ -58,7 +59,9 @@ func TestLogs(t *testing.T) {
 	aws, _ := got.Attributes().Get("aws")
 	assert.Equal(t, "key=[REDACTED:aws-access-key-id]", aws.Str())
 	cnt, _ := got.Attributes().Get("count")
-	assert.Equal(t, int64(4111111111111111), cnt.Int())
+	assert.Equal(t, int64(4111111111111112), cnt.Int())
+	num, _ := got.Attributes().Get("card")
+	assert.Equal(t, "[REDACTED:payment-card]", num.Str())
 	httpAttr, _ := got.Attributes().Get("http")
 	hdrs, _ := httpAttr.Map().Get("headers")
 	assert.Equal(t, "Authorization: Bearer [REDACTED:authorization-bearer]", hdrs.Slice().At(0).Str())
@@ -68,9 +71,11 @@ func TestLogs(t *testing.T) {
 	ruleDP := func(id string) metricdata.DataPoint[int64] {
 		return metricdata.DataPoint[int64]{Value: 1, Attributes: attribute.NewSet(attribute.String("rule_id", id))}
 	}
+	cardDP := ruleDP("payment-card")
+	cardDP.Value = 2 // once in the body, once as an integer attribute
 	metadatatest.AssertEqualProcessorPatternredactMatches(t, tt, []metricdata.DataPoint[int64]{
 		ruleDP("aws-access-key-id"), ruleDP("github-token"), ruleDP("authorization-bearer"),
-		ruleDP("password-assignment"), ruleDP("payment-card"),
+		ruleDP("password-assignment"), cardDP,
 	}, metricdatatest.IgnoreTimestamp())
 	metadatatest.AssertEqualProcessorPatternredactDuration(t, tt,
 		[]metricdata.HistogramDataPoint[float64]{{}}, metricdatatest.IgnoreValue(), metricdatatest.IgnoreTimestamp())

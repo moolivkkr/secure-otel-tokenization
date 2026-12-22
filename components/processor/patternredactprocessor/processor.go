@@ -20,13 +20,14 @@ import (
 type redactor struct {
 	eng       *engine.Engine
 	resource  bool
+	minNumber int // shortest number a rule could match; numbers can be card numbers too
 	telemetry *metadata.TelemetryBuilder
 	ruleAttrs []metric.MeasurementOption // per rule index: rule_id attribute set
 }
 
 func newRedactor(set processor.Settings, cfg *Config) (*redactor, error) {
 	// Existing tokens (from the tokenize processor) are protected so they are never masked.
-	eng, err := cfg.compile(engine.Options{Protect: tokencrypto.TokenRegexp})
+	eng, minNumber, err := cfg.compile(engine.Options{Protect: tokencrypto.TokenRegexp})
 	if err != nil {
 		return nil, err
 	}
@@ -34,7 +35,7 @@ func newRedactor(set processor.Settings, cfg *Config) (*redactor, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &redactor{eng: eng, resource: cfg.ResourceAttributes, telemetry: tb}
+	r := &redactor{eng: eng, resource: cfg.ResourceAttributes, minNumber: minNumber, telemetry: tb}
 	for _, id := range eng.RuleIDs() {
 		r.ruleAttrs = append(r.ruleAttrs, metric.WithAttributeSet(attribute.NewSet(attribute.String("rule_id", id))))
 	}
@@ -53,6 +54,7 @@ func (r *redactor) run(ctx context.Context, walk func(pdatawalk.Walker)) {
 	st := r.eng.NewStats()
 	walk(pdatawalk.Walker{
 		ResourceAttributes: r.resource,
+		MinNumberLen:       r.minNumber,
 		Fn:                 func(s string, scope engine.Scope) (string, bool) { return r.eng.Redact(s, scope, st) },
 	})
 	tb := r.telemetry
