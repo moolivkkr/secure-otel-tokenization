@@ -560,3 +560,24 @@ func BenchmarkFieldRules(b *testing.B) {
 		})
 	}
 }
+
+// The end of a SID can look like a card and pass its checksum: the SID must stay whole for the sid
+// rule, and a card that only stands behind such a prefix must still be found.
+func TestSIDIsNoCard(t *testing.T) {
+	const sid = "S-1-5-21-2718903415-3950112467-3612345679-1001"
+	rules := []FieldRule{{ID: "s", Pattern: `\b(S-1-5-21-[0-9]+-[0-9]+-[0-9]+(?:-[0-9]+)?)\b`, Class: "sid"}}
+	for name, c := range map[string]struct {
+		rules []FieldRule
+		class string
+	}{"with a sid rule": {rules, "tok:sid:"}, "packs only": {nil, "S-1-5-21-2718903415"}} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, c.rules)
+			got := r.message("x", "logon of "+sid+" ok")
+			assert.True(t, strings.HasPrefix(got, "logon of "+c.class), got)
+			assert.NotContains(t, got, "tok:card:")
+			got = r.message("x", "S-1-5-21-4111-1111-1111-1111 and S-1-5-21-1-2-3 4111111111111111")
+			assert.NotContains(t, got, "1111-1111")
+			assert.NotContains(t, got, "4111111111111111")
+		})
+	}
+}

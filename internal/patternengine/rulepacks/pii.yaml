@@ -40,3 +40,11 @@ suppressions:
     description: AWS account ID field of an ARN
     suppress_inside_patterns:
       - 'arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:(?P<zone>[0-9]{12}):'
+  # The sub-authorities of a Windows SID are 32-bit numbers joined by "-": the last one and the RID
+  # can look like a 14- or 15-digit card and pass its checksum. The card token would leave the start
+  # of the SID in clear. Sub-authorities of five digits or more, so that a card written 4-4-4-4 is
+  # never inside the zone.
+  - id: windows-sid
+    description: Sub-authorities and RID of a Windows account SID
+    suppress_inside_patterns:
+      - '\bS-1-5-21-(?P<zone>[0-9]{5,10}-[0-9]{5,10}-[0-9]{5,10}(?:-[0-9]{1,10})?)\b'
