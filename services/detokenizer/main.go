@@ -8,6 +8,7 @@
 //	detokenizer serve  -tenant-dir dir [-policy policy.yaml] (dir/kms.json: reveal keys in KMS; dir/policy.yaml)
 //	detokenizer kms-setup -tenant t -out dir/kms.json        (key administrator)
 //	detokenizer agent-keyset -tenant-dir dir -out agent.json (dev collector key file, from KMS)
+//	detokenizer user-login -user-cert F -user-key F ... -out dir (short-lived credential of a person)
 package main
 
 import (
@@ -29,15 +30,17 @@ import (
 	"time"
 
 	"github.com/vertix/identity-platform/identity/athenz"
+	"github.com/vertix/identity-platform/identity/principal"
 	"github.com/vertix/identity-platform/identity/registry"
 
 	"github.com/moolivkkr/opentelemetry-custom/internal/kmskeys"
 	"github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto"
+	"github.com/moolivkkr/opentelemetry-custom/services/detokenizer/internal/useridentity"
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: detokenizer keygen|kms-setup|agent-keyset|serve|reveal [flags]")
+		fmt.Fprintln(os.Stderr, "usage: detokenizer keygen|kms-setup|agent-keyset|serve|user-login|reveal [flags]")
 		os.Exit(2)
 	}
 	var err error
@@ -48,6 +51,8 @@ func main() {
 		err = serve(os.Args[2:])
 	case "reveal":
 		err = revealCmd(os.Args[2:])
+	case "user-login":
+		err = userLogin(os.Args[2:])
 	case "kms-setup":
 		err = kmsSetup(os.Args[2:])
 	case "agent-keyset":
@@ -97,6 +102,9 @@ func serve(args []string) error {
 	idRegistry := fs.String("identity-registry", "", "athenz: identity registry JSON (tenants, ZTS issuers, CA bundles)")
 	ztsCA := fs.String("zts-ca", "", "athenz: CA bundle trusted when fetching ZTS JWKS")
 	namespace := fs.String("namespace", "dev", "athenz: SPIFFE namespace of callers")
+	tlsKex := fs.String("tls-kex", kexPQRequired, "athenz: pq-required (SecP384r1MLKEM1024 only) | pq-preferred (classical P-384 for clients without it)")
+	delegation := fs.Bool("allow-delegation", false, "athenz: let services with role reveal-delegate act for the user in on_behalf_of (dev mode always does)")
+	analystServices := fs.String("analyst-services", "", "athenz: comma-separated services that may reveal and search besides users; any device of the tenant can be such a service")
 	kmsRegion := fs.String("kms-region", "", "AWS region of the KMS keys in tenants' kms.json (default: AWS_REGION / profile)")
 	kmsEndpoint := fs.String("kms-endpoint", "", "KMS endpoint override, local KMS only (default: AWS_ENDPOINT_URL_KMS, else AWS)")
 	// both
@@ -196,8 +204,19 @@ func serve(args []string) error {
 		}
 		// The handshake only requires a client certificate; athenz.Verifier verifies the chain
 		// against the caller's tenant bundle, together with the bound token, on every request.
-		tlsConfig = pqTLS(&tls.Config{Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAnyClientCert})
+		tlsConfig, err = serverTLS(&tls.Config{Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAnyClientCert}, *tlsKex)
+		if err != nil {
+			return err
+		}
 		srv = NewAthenzServer(tenants, auth, RoleAuthorizer{Roles: DefaultRoles}, audit, limiter)
+		if *delegation {
+			log.Print("WARNING: -allow-delegation: a service with role reveal-delegate can act for any user")
+			srv.AllowDelegation()
+		}
+		if *analystServices != "" {
+			log.Printf("WARNING: -analyst-services: %s may reveal without a user identity", *analystServices)
+			srv.AllowAnalystServices(strings.Split(*analystServices, ","))
+		}
 		banner = fmt.Sprintf("detokenizer (athenz mode, %d tenants)", len(tenants))
 	default:
 		return fmt.Errorf("unknown -mode %q", *mode)
@@ -283,7 +302,10 @@ func newAthenzAuth(registryPath, ztsCAPath, namespace string) (Authenticator, er
 		}
 		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}
 	}
-	v, err := athenz.NewVerifier(athenz.VerifierConfig{Registry: reg, HTTPClient: client, Namespace: namespace})
+	v, err := athenz.NewVerifier(athenz.VerifierConfig{Registry: reg, HTTPClient: client, Namespace: namespace,
+		// The library does not know the user provider yet and refuses unknown ones. This lists it as a
+		// device provider, so its users get the wrong kind there; isUser decides that here.
+		DeviceAttestedProviders: []string{principal.DeviceAttestationProvider, useridentity.Provider}})
 	if err != nil {
 		return nil, err
 	}

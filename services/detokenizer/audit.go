@@ -19,6 +19,7 @@ type AuditRecord struct {
 	Tenant      string    `json:"tenant,omitempty"`
 	Principal   string    `json:"principal"`
 	AuthMethod  string    `json:"auth_method,omitempty"`
+	TLSKex      string    `json:"tls_kex,omitempty"` // negotiated key exchange group
 	CaseID      string    `json:"case_id,omitempty"`
 	Class       string    `json:"class,omitempty"`
 	KeyVersion  int       `json:"key_version,omitempty"`

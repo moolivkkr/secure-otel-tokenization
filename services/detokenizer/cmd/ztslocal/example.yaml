@@ -1,0 +1,21 @@
+# Configuration of ztslocal: who exists and which Athenz roles they hold. Development only.
+# These are the test principals of lakehouse/CONTRACTS.md sections 2 and 6.
+# base_domain: vertix.internal
+# namespace: dev
+tenants:
+  endpoint:
+    users:                          # principal endpoint.user.<name>
+      alice: [cyber-analyst]
+      tina: [soc-tier1]
+      nora: []
+    services:                       # principal endpoint.<name>; any device below can run them
+      cyber-otel: [otel-producers]
+    devices: [agent-1]
+  payments:
+    users:
+      frank: [fraud-analyst]
+      pam: [payments-investigator]
+      nora: []
+    services:
+      cyber-otel: [otel-producers]
+    devices: [agent-1]

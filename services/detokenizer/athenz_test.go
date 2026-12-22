@@ -61,18 +61,24 @@ func newTestCA(t *testing.T, name string) *testCA {
 	return &testCA{cert: cert, key: key, pem: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
 }
 
-// workload issues an Athenz-style workload certificate (ADR-003 SANs).
+// workload issues an Athenz-style workload certificate (ADR-003 SANs) of a device-attested service.
 func (ca *testCA) workload(t *testing.T, tenant, service, instance string) tls.Certificate {
+	return ca.confirmedBy(t, principal.DeviceAttestationProvider, tenant, service, instance, time.Hour)
+}
+
+// confirmedBy is workload with a chosen instance provider and lifetime. This CA signs anything, also
+// what the real ZTS and providers would refuse.
+func (ca *testCA) confirmedBy(t *testing.T, provider, tenant, service, instance string, life time.Duration) tls.Certificate {
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	name := tenant + "." + service
 	uris := []*url.URL{{Scheme: "spiffe", Host: tenant + "." + testBase, Path: "/ns/dev/sa/" + name}}
 	if instance != "" {
 		uris = append(uris,
-			&url.URL{Scheme: "athenz", Host: "instanceid", Path: "/sys.auth.vertix-device/" + instance},
+			&url.URL{Scheme: "athenz", Host: "instanceid", Path: "/" + provider + "/" + instance},
 			&url.URL{Scheme: "athenz", Host: "hostname", Path: "/m1." + tenant + "." + testBase})
 	}
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), URIs: uris,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(life), URIs: uris,
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
 	if err != nil {
@@ -132,7 +138,10 @@ func newAthenzEnv(t *testing.T) *athenzEnv { return newAthenzEnvWith(t, false, n
 // Not parallel-safe: it sets process environment variables.
 //
 // policies maps a tenant to its policy.yaml; a tenant not in it has none.
-func newAthenzEnvWith(t *testing.T, withKMS bool, policies map[string]string) *athenzEnv {
+//
+// The analysts and the delegate of the older tests are device-attested services, so delegation and
+// analyst services are on unless opts say otherwise.
+func newAthenzEnvWith(t *testing.T, withKMS bool, policies map[string]string, opts ...func(*Server)) *athenzEnv {
 	zkey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	e := &athenzEnv{zts: &fakeZTS{key: zkey}, ca: map[string]*testCA{}, audit: &bytes.Buffer{}}
 	dir := t.TempDir()
@@ -209,6 +218,11 @@ func newAthenzEnvWith(t *testing.T, withKMS bool, policies map[string]string) *a
 		t.Fatal(err)
 	}
 	s := NewAthenzServer(tenants, auth, RoleAuthorizer{Roles: DefaultRoles}, NewAuditor(e.audit), NewRateLimiter(1000))
+	s.AllowDelegation()
+	s.AllowAnalystServices([]string{"analyst", "tier1", "both"})
+	for _, o := range opts {
+		o(s)
+	}
 	e.srv = httptest.NewUnstartedServer(s.Handler())
 	e.srv.TLS = pqTLS(&tls.Config{ClientAuth: tls.RequireAnyClientCert})
 	e.srv.StartTLS()

@@ -64,7 +64,7 @@ start_detokenizer() {
 serve_detokenizer() { # (re)start the service on the keys and registry in $D; sets DETOK_PID
   "$b/detokenizer" serve -mode athenz -listen 127.0.0.1:8443 -tenants-dir "$D/tenants" -tls-cert "$D/server.pem" \
     -tls-key "$D/server.key" -identity-registry "$D/identity-registry.json" -zts-ca "$ZTS_CA" -namespace "$NAMESPACE" \
-    -audit "$D/audit.jsonl" -rate "${DETOK_RATE:-30}" >>"$D/detokenizer.log" 2>&1 &
+    -analyst-services analyst -audit "$D/audit.jsonl" -rate "${DETOK_RATE:-30}" >>"$D/detokenizer.log" 2>&1 &
   DETOK_PID=$!; pids+=($DETOK_PID)
 }
 

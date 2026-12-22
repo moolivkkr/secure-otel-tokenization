@@ -8,11 +8,13 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto"
+	"github.com/moolivkkr/opentelemetry-custom/services/detokenizer/internal/useridentity"
 )
 
 // Limits of the batch and index requests.
@@ -144,6 +146,8 @@ func (s *Server) resolve(c *Caller, onBehalfOf *string) (subj subject, status in
 	}
 	delegate := s.isDelegate(c)
 	switch {
+	case onBehalfOf != nil && !s.delegation:
+		return subj, http.StatusForbidden, "delegation is not enabled"
 	case onBehalfOf == nil && delegate:
 		return subj, http.StatusForbidden, "delegate without on_behalf_of"
 	case onBehalfOf == nil:
@@ -175,8 +179,11 @@ func (s *Server) limitKey(subj subject) string {
 	return subj.caller.Tenant + "\x00" + subj.caller.Principal + "\x00" + user
 }
 
-// volumeKey is per user whatever the path, so direct and delegated reveals share one allowance.
-func volumeKey(tenant, user string) string { return tenant + "\x00" + user }
+// volumeKey is per user whatever the path, so direct and delegated reveals share one allowance: a
+// delegate says "alice", her own certificate "<tenant>.user.alice".
+func volumeKey(tenant, user string) string {
+	return tenant + "\x00" + strings.TrimPrefix(user, useridentity.Domain(tenant)+".")
+}
 
 func (subj subject) record(rec AuditRecord) AuditRecord {
 	rec.Principal = subj.user

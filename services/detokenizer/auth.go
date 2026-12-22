@@ -2,19 +2,24 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/vertix/identity-platform/identity/adapter"
 	"github.com/vertix/identity-platform/identity/principal"
+
+	"github.com/moolivkkr/opentelemetry-custom/services/detokenizer/internal/useridentity"
 )
 
 // Caller is the authenticated identity behind a request.
 type Caller struct {
 	Tenant    string
-	Principal string // dev: header value; athenz: service principal, e.g. "acme.cyber-otel"
-	Instance  string // athenz instance id from the client certificate (agents)
+	Principal string // dev: header value; athenz: "acme.cyber-otel", or "acme.user.alice" for a user
+	Instance  string // athenz instance id from the client certificate
+	User      bool   // athenz: a person, confirmed by the user provider; false: a service
 	Roles     []string
 	Method    string // dev-header | bound-token
 }
@@ -72,7 +77,34 @@ func (a athenzAuth) Authenticate(r *http.Request) (*Caller, error) {
 	if p.AuthMethod != principal.AuthBoundToken {
 		return nil, errors.New("certificate-bound token required")
 	}
-	return &Caller{Tenant: p.Tenant, Principal: p.Name, Instance: p.InstanceID, Roles: p.Roles, Method: "bound-token"}, nil
+	// Roles count only in the tenant's own domain: a subdomain may have other administrators.
+	if p.Attr("athenz.domain") != p.Tenant {
+		return nil, errors.New("token is not for the tenant's domain")
+	}
+	user, err := isUser(r.TLS.PeerCertificates[0], p)
+	if err != nil {
+		return nil, err
+	}
+	return &Caller{Tenant: p.Tenant, Principal: p.Name, Instance: p.InstanceID, User: user, Roles: p.Roles, Method: "bound-token"}, nil
+}
+
+// isUser tells a person from a service by two facts that must agree: the instance provider that
+// confirmed the certificate and the principal's domain. The device provider of the identity platform
+// signs for any service name in the tenant (docs/proposals/user-workload-identity.md), so a user's
+// name alone proves nothing, and neither does a certificate from the user provider for another name.
+func isUser(leaf *x509.Certificate, p *principal.Principal) (bool, error) {
+	if leaf.Subject.CommonName != p.Name {
+		return false, errors.New("certificate and token name different principals")
+	}
+	name, inUserDomain := strings.CutPrefix(p.Name, useridentity.Domain(p.Tenant)+".")
+	byUserProvider := principal.InstanceProvider(leaf) == useridentity.Provider
+	switch {
+	case inUserDomain != byUserProvider:
+		return false, fmt.Errorf("principal %q was confirmed by the wrong instance provider", p.Name)
+	case inUserDomain && !useridentity.ValidName(name):
+		return false, fmt.Errorf("invalid user principal %q", p.Name)
+	}
+	return inUserDomain, nil
 }
 
 // Authorizer decides whether a caller may perform action on a data class.

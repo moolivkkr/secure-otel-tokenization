@@ -4,7 +4,7 @@ BUILD         := $(CURDIR)/_build
 REDACT        := components/processor/patternredactprocessor
 ENGINE        := internal/patternengine
 
-.PHONY: perf-matrix bench-matrix live-keyoutage test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation loadgen load-e2e idperf perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev kmslocal kms-e2e build-lakehouse-dev lakehouse-e2e lakehouse-test
+.PHONY: perf-matrix bench-matrix live-keyoutage test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation loadgen load-e2e idperf perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev kmslocal ztslocal kms-e2e build-lakehouse-dev lakehouse-e2e lakehouse-test
 
 test:
 	cd $(ENGINE) && go test -race -cover ./...
@@ -37,6 +37,11 @@ smoke-tokenize-dev: build-redact-dev telemetrygen detokenizer
 # Local AWS KMS (wire-compatible) for development and kms-e2e. Never for production.
 kmslocal:
 	cd internal/kmskeys && go build -o $(BUILD)/kmslocal ./cmd/kmslocal
+
+# Local Athenz ZTS with its instance providers and CAs, for user-login, identity-agent and the detokenizer
+# in athenz mode. Never for production. Configuration: services/detokenizer/cmd/ztslocal/example.yaml.
+ztslocal:
+	cd services/detokenizer && go build -o $(BUILD)/ztslocal ./cmd/ztslocal
 
 # End to end with reveal keys in KMS: KMS_MODE=local (default, kmslocal) or KMS_MODE=aws (profiles).
 kms-e2e: kmslocal detokenizer build-redact-dev telemetrygen
@@ -121,7 +126,7 @@ build-lakehouse-dev:
 	cd distributions/lakehouse-dev && go run go.opentelemetry.io/collector/cmd/builder@$(OCB_VERSION) --config manifest.yaml
 
 # Both datasets end to end with reveal keys in kmslocal; needs Docker. ROWS=3000 SEED=42 KEEP=1 to vary.
-lakehouse-e2e: build-lakehouse-dev detokenizer kmslocal
+lakehouse-e2e: build-lakehouse-dev detokenizer kmslocal ztslocal identity-agent
 	lakehouse/test/e2e.sh
 
 # Datasets against their samples, and the generated Databricks SQL against detok.py. No Docker.

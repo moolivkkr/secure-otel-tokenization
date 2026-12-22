@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto"
@@ -34,13 +35,16 @@ type Server struct {
 	indexLimiter *RateLimiter // index requests, per caller and user, at the single-reveal rate
 	volume       *VolumeCap   // revealed values, per user
 
-	athenz bool // athenz mode: authenticate every endpoint and bind producers to callers
+	athenz     bool     // athenz mode: authenticate every endpoint and bind producers to callers
+	delegation bool     // on_behalf_of and the delegate grant count
+	analysts   []string // athenz: services that may reveal and search as if they were users
 }
 
 // NewDevServer builds the dev-mode server around one tenant.
 func NewDevServer(t *Tenant, policy Authorizer, audit *Auditor, limiter *RateLimiter) *Server {
 	t.Name = devTenant
-	return newServer(&Server{tenants: map[string]*Tenant{devTenant: t}, auth: devAuth{}, authz: policy, audit: audit, limiter: limiter})
+	return newServer(&Server{tenants: map[string]*Tenant{devTenant: t}, auth: devAuth{}, authz: policy, audit: audit, limiter: limiter,
+		delegation: true}) // the header already lets a caller name anyone, so refusing would add nothing
 }
 
 // NewAthenzServer builds the Athenz-mode server.
@@ -64,6 +68,33 @@ func newServer(s *Server) *Server {
 // per user in a rolling hour. Call it before serving.
 func (s *Server) SetBatchLimits(perMinute, valuesPerHour int) {
 	s.batchLimiter, s.volume = NewRateLimiter(perMinute), NewVolumeCap(valuesPerHour)
+}
+
+// AllowDelegation lets services with the delegate role act for the user they name. Off by default in
+// athenz mode: users come with their own identity. Call it before serving.
+func (s *Server) AllowDelegation() { s.delegation = true }
+
+// AllowAnalystServices names device-attested services (without the tenant) that may reveal and search
+// besides users. Call it before serving.
+func (s *Server) AllowAnalystServices(names []string) { s.analysts = names }
+
+// mayAct is what a caller may do because of what it is, whatever roles its token carries: agents
+// fetch and register keys, people reveal and search, services delegate.
+func (s *Server) mayAct(c *Caller, action string) bool {
+	if action == ActionDelegate {
+		return s.delegation && !c.User
+	}
+	if !s.athenz {
+		return true
+	}
+	person := c.User || slices.ContainsFunc(s.analysts, func(svc string) bool { return c.Principal == c.Tenant+"."+svc })
+	switch action {
+	case ActionReveal, ActionSearch:
+		return person
+	case ActionKeys, ActionRegister:
+		return !person
+	}
+	return false
 }
 
 func (s *Server) Handler() http.Handler {
@@ -98,7 +129,7 @@ func (s *Server) agentCaller(w http.ResponseWriter, r *http.Request, action stri
 		errorJSON(w, http.StatusUnauthorized, "authentication failed")
 		return nil, nil, false
 	}
-	if !s.authz.Allowed(c, action, "") {
+	if !s.mayAct(c, action) || !s.authz.Allowed(c, action, "") {
 		errorJSON(w, http.StatusForbidden, "not authorized")
 		return nil, nil, false
 	}
@@ -180,6 +211,9 @@ type revealResponse struct {
 
 // authenticate identifies the caller of an analyst-facing request, or answers 401.
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, rec *AuditRecord) (*Caller, bool) {
+	if r.TLS != nil {
+		rec.TLSKex = r.TLS.CurveID.String()
+	}
 	c, err := s.auth.Authenticate(r)
 	if err != nil {
 		rec.Principal = r.Header.Get(PrincipalHeader) // dev only; empty otherwise
@@ -198,6 +232,9 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, rec *Audit
 // needs a per-class grant to one of the caller's roles; without one, the role alone decides for
 // every class.
 func (s *Server) callerAllowed(c *Caller, t *Tenant, action, class string) bool {
+	if !s.mayAct(c, action) {
+		return false
+	}
 	if s.athenz && t != nil && t.Policy != nil && (action == ActionReveal || action == ActionSearch) {
 		return t.Policy.RolesAllowed(c.Roles, action, class)
 	}
@@ -218,7 +255,7 @@ func (s *Server) isDelegate(c *Caller) bool { return s.delegateAllowed(c, anyCla
 // delegateAllowed reports whether c may act for end users on class. The athenz role covers every
 // class; in dev the delegate grant lists them.
 func (s *Server) delegateAllowed(c *Caller, class string) bool {
-	return s.authz.Allowed(c, ActionDelegate, class)
+	return s.mayAct(c, ActionDelegate) && s.authz.Allowed(c, ActionDelegate, class)
 }
 
 // reveal serves both forms of POST /v1/reveal: {"token","case_id"} and the batch form, which has
