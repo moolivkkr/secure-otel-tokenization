@@ -84,7 +84,7 @@ func (o *Opener) unwrap(w WrappedDEK) (cipher.AEAD, error) {
 	if priv.KEM().ID() != w.KEM {
 		return nil, fmt.Errorf("data key uses KEM %#x, reveal key is %#x", w.KEM, priv.KEM().ID())
 	}
-	key, err := hpke.Open(priv, kdf, aead, dekInfo(w.Class, w.Version, w.ID), w.Wrapped)
+	key, err := hpke.Open(priv, kdfFor(w.KEM), aead, dekInfo(w.Class, w.Version, w.ID), w.Wrapped)
 	if err != nil {
 		return nil, fmt.Errorf("unwrap data key: %w", err)
 	}

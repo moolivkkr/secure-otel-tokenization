@@ -13,16 +13,32 @@ import (
 	"time"
 )
 
-// Suite: DHKEM(X25519)+HKDF-SHA256+AES-256-GCM (RFC 9180). The KEM id is recorded with every
-// wrapped DEK so a post-quantum KEM (e.g. MLKEM768X25519) can be introduced without breaking
-// existing tokens.
-var (
-	kdf  = hpke.HKDFSHA256()
-	aead = hpke.AES256GCM()
+// Suite for new keys: HPKE (RFC 9180) with the hybrid post-quantum KEM ML-KEM-1024 + P-384
+// (draft-ietf-hpke-pq, KEM 0x0051), HKDF-SHA384 and AES-256-GCM. The KEM id is recorded with every
+// wrapped DEK and fixes the KDF, so keys wrapped under the earlier DHKEM(X25519) + HKDF-SHA256
+// suite still open.
+var aead = hpke.AES256GCM()
+
+// KEM ids.
+const (
+	KEMX25519        uint16 = 0x0020 // DHKEM(X25519, HKDF-SHA256): the original suite, open-only
+	KEMMLKEM1024P384 uint16 = 0x0051 // MLKEM1024-P384 hybrid: default for new key pairs
 )
 
 // DefaultKEM is the KEM for new key pairs.
-func DefaultKEM() hpke.KEM { return hpke.DHKEM(ecdh.X25519()) }
+func DefaultKEM() hpke.KEM { return hpke.MLKEM1024P384() }
+
+// kdfFor returns the KDF paired with a KEM: HKDF-SHA256 for the original X25519 suite, HKDF-SHA384
+// for every post-quantum suite.
+func kdfFor(kem uint16) hpke.KDF {
+	if kem == KEMX25519 {
+		return hpke.HKDFSHA256()
+	}
+	return hpke.HKDFSHA384()
+}
+
+// LegacyKEM is the original suite, kept so tests can prove old registry entries still open.
+func LegacyKEM() hpke.KEM { return hpke.DHKEM(ecdh.X25519()) }
 
 // ClassKeys is what an agent holds for one data class: the reveal public key and, optionally,
 // the index key. Neither lets the agent reveal a token.
@@ -89,7 +105,11 @@ type ServiceClassKey struct {
 
 // GenerateKeysets creates one reveal key pair and one index key per class.
 func GenerateKeysets(classes []string, version int) (*AgentKeyset, *ServiceKeyset, error) {
-	kem := DefaultKEM()
+	return GenerateKeysetsWith(DefaultKEM(), classes, version)
+}
+
+// GenerateKeysetsWith is GenerateKeysets for a given KEM.
+func GenerateKeysetsWith(kem hpke.KEM, classes []string, version int) (*AgentKeyset, *ServiceKeyset, error) {
 	a, s := &AgentKeyset{}, &ServiceKeyset{}
 	for _, c := range classes {
 		priv, err := kem.GenerateKey()

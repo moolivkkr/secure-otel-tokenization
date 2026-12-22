@@ -235,7 +235,7 @@ func TestAthenzModeEndToEnd(t *testing.T) {
 	e := newAthenzEnv(t)
 	agentCert := e.ca["acme"].workload(t, "acme", "cyber-otel", "m1-abc")
 	agent := caller{&agentCert, e.zts.token(t, "acme", "acme.cyber-otel", []string{"otel-producers"}, agentCert.Leaf, time.Hour)}
-	analystCert := e.ca["acme"].workload(t, "acme", "analyst", "")
+	analystCert := e.ca["acme"].workload(t, "acme", "analyst", "ws-analyst-1")
 	analyst := caller{&analystCert, e.zts.token(t, "acme", "acme.analyst", []string{"cyber-analyst"}, analystCert.Leaf, time.Hour)}
 
 	// Agent: fetch keys, tokenize, register its DEK (producer = principal/instance).
@@ -270,13 +270,13 @@ func TestAthenzModeRejections(t *testing.T) {
 	acme, beta := e.ca["acme"], e.ca["beta"]
 	agentCert := acme.workload(t, "acme", "cyber-otel", "m1-abc")
 	agentTok := e.zts.token(t, "acme", "acme.cyber-otel", []string{"otel-producers"}, agentCert.Leaf, time.Hour)
-	analystCert := acme.workload(t, "acme", "analyst", "")
+	analystCert := acme.workload(t, "acme", "analyst", "ws-analyst-1")
 	analystTok := e.zts.token(t, "acme", "acme.analyst", []string{"cyber-analyst"}, analystCert.Leaf, time.Hour)
 	otherCert := acme.workload(t, "acme", "cyber-otel", "m2-def")
-	analystCert2 := acme.workload(t, "acme", "analyst", "") // same identity, different key
-	betaAnalystCert := beta.workload(t, "beta", "analyst", "")
+	analystCert2 := acme.workload(t, "acme", "analyst", "ws-analyst-1") // same identity, different key
+	betaAnalystCert := beta.workload(t, "beta", "analyst", "ws-analyst-1")
 	betaAnalystTok := e.zts.token(t, "beta", "beta.analyst", []string{"cyber-analyst"}, betaAnalystCert.Leaf, time.Hour)
-	foreignCert := newTestCA(t, "rogue").workload(t, "acme", "analyst", "")
+	foreignCert := newTestCA(t, "rogue").workload(t, "acme", "analyst", "ws-analyst-1")
 
 	// A real acme card token to try to reveal.
 	keys := &athenzKeys{e: e, t: t, c: caller{&agentCert, agentTok}}

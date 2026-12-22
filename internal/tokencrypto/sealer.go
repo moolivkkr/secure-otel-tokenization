@@ -221,7 +221,7 @@ func newDEK(keys *ClassKeys, producer string, now time.Time) (*dek, WrappedDEK, 
 	if err != nil {
 		return nil, WrappedDEK{}, err
 	}
-	wrapped, err := hpke.Seal(keys.RevealPublic, kdf, aead, dekInfo(keys.Class, keys.Version, id), key)
+	wrapped, err := hpke.Seal(keys.RevealPublic, kdfFor(keys.RevealPublic.KEM().ID()), aead, dekInfo(keys.Class, keys.Version, id), key)
 	clear(key) // the AEAD holds its own expanded key schedule
 	if err != nil {
 		return nil, WrappedDEK{}, fmt.Errorf("wrap data key: %w", err)
