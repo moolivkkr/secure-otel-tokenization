@@ -72,10 +72,16 @@ func (t *tokenizer) start(ctx context.Context, host component.Host) error {
 	if ps, ok := kp.(tokencrypto.ProducerSource); ok {
 		producer = ps.Producer() // the verified identity wins over the configured label
 	}
-	t.sealer = tokencrypto.NewSealer(kp, producer, t.cfg.RotationInterval)
+	t.sealer = tokencrypto.NewSealer(withoutIndex(kp, t.cfg.NoIndexClasses), producer, t.cfg.RotationInterval)
 	t.sealer.MaxAge = t.cfg.MaxKeyAge
 	t.sealer.Warn = func(msg, class string, err error) {
 		t.logger.Warn(msg, zap.String("class", class), zap.Error(err))
+	}
+	// A name that no rule uses is a typo, and would leave its class with an index.
+	for _, c := range t.cfg.NoIndexClasses {
+		if !slices.Contains(classes, c) {
+			return fmt.Errorf("no_index_classes: no rule tokenizes class %q", c)
+		}
 	}
 	// Fail at startup, not by masking at runtime, when a class has no keys; and register every
 	// class's first data key now, so no token is ever made with an unregistered key.
@@ -198,4 +204,27 @@ func (t *tokenizer) processLogs(ctx context.Context, ld plog.Logs) (plog.Logs, e
 		}
 	}
 	return ld, nil
+}
+
+// noIndexKeys withholds the index key of some classes from the sealer, so their tokens have none.
+type noIndexKeys struct {
+	tokencrypto.KeyProvider
+	classes []string
+}
+
+func withoutIndex(kp tokencrypto.KeyProvider, classes []string) tokencrypto.KeyProvider {
+	if len(classes) == 0 {
+		return kp
+	}
+	return noIndexKeys{kp, classes}
+}
+
+func (n noIndexKeys) ClassKeys(ctx context.Context, class string) (*tokencrypto.ClassKeys, error) {
+	k, err := n.KeyProvider.ClassKeys(ctx, class)
+	if err != nil || !slices.Contains(n.classes, class) {
+		return k, err
+	}
+	c := *k // the provider may share its copy
+	c.IndexKey = nil
+	return &c, nil
 }

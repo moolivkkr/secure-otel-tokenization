@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -136,6 +137,18 @@ func Normalize(class, v string) string {
 		return strings.ToUpper(v)
 	case "person_name":
 		return strings.ToLower(strings.Join(strings.Fields(v), " "))
+	case "hostname":
+		if h := strings.TrimRight(v, "."); h != "" {
+			v = h
+		}
+		return strings.ToLower(v)
+	case "ip": // one form per address: 2001:DB8::1 and 2001:db8:0:0::1, 10.0.0.1 and ::ffff:10.0.0.1
+		if a, err := netip.ParseAddr(v); err == nil {
+			return a.Unmap().String()
+		}
+		return strings.ToLower(v)
+	case "device_id":
+		return strings.ToUpper(v)
 	}
 	return v
 }

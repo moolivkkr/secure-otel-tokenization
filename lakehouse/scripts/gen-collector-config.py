@@ -53,6 +53,7 @@ def build(entries, a):
             "include_pii_pack": True,
             "include_credentials_pack": True,
             "field_rules": literal(ds.field_rules),
+            "no_index_classes": list(ds.no_index_classes),
         }
         exporters[f"awss3/{ds.name}"] = {
             "marshaler": "otlp_json",

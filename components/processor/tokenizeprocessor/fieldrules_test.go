@@ -497,6 +497,34 @@ func TestFieldRuleClassNeedsKeys(t *testing.T) {
 	assert.ErrorContains(t, p.Start(context.Background(), host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: newKeyExt(t, allClasses...)}}), "class nokeys")
 }
 
+func TestNoIndexClasses(t *testing.T) {
+	ke := newKeyExt(t, append([]string{"username", "sid"}, allClasses...)...)
+	start := func(noIndex ...string) (*tokenizer, error) {
+		cfg := cfgWith(keysID)
+		cfg.FieldRules = []FieldRule{{ID: "u", Keys: []string{"user"}, Class: "username"}, {ID: "s", Keys: []string{"sid"}, Class: "sid"}}
+		cfg.NoIndexClasses = noIndex
+		tk, err := newTokenizer(metadatatest.NewSettings(componenttest.NewTelemetry()), cfg)
+		require.NoError(t, err)
+		err = tk.start(context.Background(), host{componenttest.NewNopHost(), map[component.ID]component.Component{keysID: ke}})
+		t.Cleanup(func() { _ = tk.shutdown(context.Background()) })
+		return tk, err
+	}
+	seal := func(tk *tokenizer, class string) *tokencrypto.Parsed {
+		tok, err := tk.sealer.Tokenize("", class, "alice")
+		require.NoError(t, err)
+		return parse(t, tok)
+	}
+	tk, err := start("username")
+	require.NoError(t, err)
+	assert.Empty(t, seal(tk, "username").Index)
+	assert.NotEmpty(t, seal(tk, "sid").Index)
+	tk, err = start() // the provider's own key is untouched
+	require.NoError(t, err)
+	assert.NotEmpty(t, seal(tk, "username").Index)
+	_, err = start("usernme")
+	assert.ErrorContains(t, err, `no rule tokenizes class "usernme"`)
+}
+
 // BenchmarkFieldRules processes one Windows 4624 record of about 1 KiB. "no match" has field rules
 // but no field they apply to: the cost of looking.
 func BenchmarkFieldRules(b *testing.B) {

@@ -242,7 +242,33 @@ class Rows(unittest.TestCase):
         self.assertNotEqual(base, uid(token(idx="z" * 22)))
         self.assertNotEqual(base, uid(token(), offset=10))                             # same text, another line
         self.assertNotEqual(base, uid(token(), source="ghost"))
-        self.assertNotEqual(uid(token(idx="")), uid(token(idx="", ct="F" * 44)))       # no index: value unknown, keep both
+        # No index: the position in the file decides; without one the value is unknown, keep both.
+        a, b = token(idx=""), token(idx="", dek="E" * 16, ct="F" * 44)
+        self.assertEqual(uid(a), uid(b))
+        self.assertNotEqual(uid(a), uid(b, offset=10))
+        self.assertNotEqual(uid(a, offset=None), uid(b, offset=None))
+        self.assertEqual(uid(token(), offset=None), uid(token(ct="F" * 44), offset=None))
+
+    def test_no_index_class(self):
+        spec = raw_spec()
+        spec["no_index_classes"] = ["username"]
+        with self.assertRaisesRegex(n.DatasetError, "cannot be a partition or sort column"):   # the fixture sorts by it
+            n.Dataset(spec)
+        for t in spec["tables"].values():
+            t["sort"] = [c for c in t.get("sort", []) if "user_name" not in c]
+            t["partition"] = [c for c in t.get("partition", []) if "user_name" not in c]
+        ds = n.Dataset(spec)
+        t = ds.tables["logons"]
+        self.assertEqual(t.index_columns, ["user_sid_idx", "email_idx"])
+        self.assertIn("user_name_tok", [c for c, _, _ in t.schema])
+        self.assertNotIn("user_name_idx", [c for c, _, _ in t.schema])
+        for tok in (token(idx=""), token()):                          # an index that arrives anyway is not stored
+            rows = list(n.Normalizer(ds).payload(otlp(rec({"event_id": 4624, "data": {"TargetUserName": tok}}))))
+            self.assertEqual(rows[0][1]["user_name_tok"], tok)
+            self.assertNotIn("user_name_idx", rows[0][1])
+        spec["no_index_classes"] = ["nope"]
+        with self.assertRaisesRegex(n.DatasetError, "not in `classes`"):
+            n.Dataset(spec)
 
     def test_row_json(self):
         got = json.loads(n.row_json({"t": dt.datetime(2026, 1, 2, tzinfo=dt.timezone.utc), "d": dt.date(2026, 1, 2),

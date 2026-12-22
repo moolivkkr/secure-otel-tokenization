@@ -18,6 +18,14 @@ func TestNormalizeIdentity(t *testing.T) {
 		{"address", "1 Main St", "1 Main St"},
 		{"card_expiry", "12/29", "12/29"},
 		{"email", "A@Example.com", "a@example.com"},
+		{"hostname", "WEB01.Corp.Example.com.", "web01.corp.example.com"},
+		{"hostname", ".", "."},
+		{"ip", "10.0.0.1", "10.0.0.1"},
+		{"ip", "::ffff:10.0.0.1", "10.0.0.1"},
+		{"ip", "2001:DB8:0:0::1", "2001:db8::1"},
+		{"ip", "FE80::1%Eth0", "fe80::1%Eth0"},
+		{"ip", "Not-An-IP", "not-an-ip"},
+		{"device_id", "0aae-3474", "0AAE-3474"},
 	} {
 		if got := Normalize(c.class, c.in); got != c.want {
 			t.Errorf("%s %q: got %q, want %q", c.class, c.in, got, c.want)

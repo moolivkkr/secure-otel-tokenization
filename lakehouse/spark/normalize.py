@@ -335,7 +335,7 @@ def match_text(v):
 
 
 class Column:
-    def __init__(self, spec, where, classes):
+    def __init__(self, spec, where, classes, no_index=()):
         _keys(spec, where, ["name", "type"], ["doc", "class"])
         self.name, self.type = spec["name"], norm_type(spec["type"])
         self.doc, self.cls = str(spec.get("doc") or ""), spec.get("class")
@@ -343,13 +343,17 @@ class Column:
         if self.cls is not None:
             _need(self.cls in classes, where, f"class {self.cls!r} is not in `classes`")
             _need(self.type == "string", where, "a column with a class must be a string")
+        self.indexed = self.cls is not None and self.cls not in no_index
 
     def physical(self):
         if self.cls is None:
             return [(self.name, self.type, self.doc)]
         doc = self.doc.rstrip(". ")
+        tok = (self.name + "_tok", "string", f"{doc}. Token of class {self.cls} (reveal with detok); clear if the value was exempt".lstrip(". "))
+        if not self.indexed:
+            return [tok]
         return [
-            (self.name + "_tok", "string", f"{doc}. Token of class {self.cls} (reveal with detok); clear if the value was exempt".lstrip(". ")),
+            tok,
             (self.name + "_idx", "string", f"{doc}. Index of the token: equal values have equal indexes, for joins and filters".lstrip(". ")),
         ]
 
@@ -443,18 +447,18 @@ class Route:
 
 
 class Table:
-    def __init__(self, name, spec, where, sources, classes):
+    def __init__(self, name, spec, where, sources, classes, no_index=()):
         _need(isinstance(name, str) and _NAME.match(name) and name != UNMAPPED_TABLE, where, "bad table name")
         _keys(spec, where, ["columns", "routes"], ["doc", "partition", "sort"])
         self.name, self.doc = name, str(spec.get("doc") or "")
         _need(isinstance(spec["columns"], list) and spec["columns"], where, "columns must be a list")
-        cols = [Column(c, f"{where}.columns[{i}]", classes) for i, c in enumerate(spec["columns"])]
+        cols = [Column(c, f"{where}.columns[{i}]", classes, no_index) for i, c in enumerate(spec["columns"])]
         self.columns = {c.name: c for c in cols}
         self.schema = ENGINE_HEAD + [p for c in cols for p in c.physical()] + ENGINE_TAIL
         names = [n for n, _, _ in self.schema]
         dup = {n for n in names if names.count(n) > 1}
         _need(not dup, where, f"duplicate or reserved columns {sorted(dup)}")
-        self.index_columns = [c.name + "_idx" for c in cols if c.cls]
+        self.index_columns = [c.name + "_idx" for c in cols if c.indexed]
         self.partition = [self._transform(p, where) for p in self._list(spec, "partition", where)]
         self.sort = [self._sort(s, where) for s in self._list(spec, "sort", where)]
         _need(isinstance(spec["routes"], list) and spec["routes"], where, "routes must be a list")
@@ -470,6 +474,7 @@ class Table:
         """A classed column is partitioned and sorted by its index: tokens are random."""
         c = self.columns.get(name)
         if c is not None and c.cls:
+            _need(c.indexed, where, f"column {name!r} cannot be a partition or sort column: class {c.cls!r} has no index")
             return name + "_idx"
         _need(name in {n for n, _, _ in self.schema}, where, f"unknown column {name!r}")
         return name
@@ -493,13 +498,17 @@ class Table:
 
 class Dataset:
     def __init__(self, spec, name="dataset"):
-        _keys(spec, name, ["dataset", "tenant", "namespace", "bucket", "classes", "sources", "tables"], ["field_rules", "doc"])
+        _keys(spec, name, ["dataset", "tenant", "namespace", "bucket", "classes", "sources", "tables"], ["field_rules", "no_index_classes", "doc"])
         for k in ("dataset", "tenant", "namespace"):
             _need(isinstance(spec[k], str) and _NAME.match(spec[k]), name, f"bad {k} {spec[k]!r}")
         _need(isinstance(spec["bucket"], str) and _BUCKET.match(spec["bucket"]), name, "bad bucket name")
         _need(isinstance(spec["classes"], list), name, "classes must be a list")
         self.name, self.tenant, self.namespace, self.bucket = (spec[k] for k in ("dataset", "tenant", "namespace", "bucket"))
         self.classes, self.field_rules = spec["classes"], spec.get("field_rules") or []
+        self.no_index_classes = spec.get("no_index_classes") or []
+        _need(isinstance(self.no_index_classes, list), name, "no_index_classes must be a list")
+        unknown = [c for c in self.no_index_classes if c not in self.classes]
+        _need(not unknown, name, f"no_index_classes: {unknown} not in `classes`")
         self.sources = spec["sources"]
         _need(isinstance(self.sources, dict) and self.sources, name, "sources must be a mapping")
         for s, v in self.sources.items():
@@ -507,7 +516,7 @@ class Dataset:
             _keys(v, f"{name}.sources.{s}", ["file"], ["operators", "doc"])
         _need(isinstance(self.field_rules, list), name, "field_rules must be a list")
         _need(isinstance(spec["tables"], dict) and spec["tables"], name, "tables must be a mapping")
-        self.tables = {t: Table(t, v, f"{name}.tables.{t}", self.sources, self.classes) for t, v in spec["tables"].items()}
+        self.tables = {t: Table(t, v, f"{name}.tables.{t}", self.sources, self.classes, self.no_index_classes) for t, v in spec["tables"].items()}
 
     @property
     def landing_prefix(self):
@@ -616,12 +625,14 @@ def record_json(rec):
 def event_uid(source, rec):
     """Identity of the source record. Encryption is randomized, so the same line collected twice
     (collector restart, retry) has different ciphertext; only class and index take part. A token
-    without an index keeps its ciphertext, or different values would look equal. The time the
-    collector read the line is left out for the same reason."""
+    without an index says nothing about its value: the line's position in its file then tells
+    records apart, and only a record without a position keeps the ciphertext. The time the
+    collector read the line is left out for the same reason as the ciphertext."""
     d = json.loads(record_json(rec))
     d.pop("observed_time", None)
+    placed = rec["attributes"].get("log.file.record_offset") is not None
     text = json.dumps([source, d], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return _sha(TOKEN.sub(lambda m: f"tok:{m[1]}:{m[2]}" if m[2] else m[0], text))
+    return _sha(TOKEN.sub(lambda m: f"tok:{m[1]}:{m[2] or ''}" if m[2] or placed else m[0], text))
 
 
 def split_token(v):
@@ -659,7 +670,9 @@ class Normalizer:
             for col in table.columns.values():
                 v = values.get(col)
                 if col.cls:
-                    row[col.name + "_tok"], row[col.name + "_idx"] = split_token(v)
+                    row[col.name + "_tok"], idx = split_token(v)
+                    if col.indexed:
+                        row[col.name + "_idx"] = idx
                 else:
                     row[col.name] = v
             placed = True

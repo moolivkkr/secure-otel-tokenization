@@ -30,6 +30,10 @@ type Config struct {
 	// FieldRules tokenize or mask values found by field name or by a pattern's capture group, for
 	// data a rule pack cannot recognize by shape (user names, SIDs, person names).
 	FieldRules []FieldRule `mapstructure:"field_rules"`
+	// NoIndexClasses are data classes whose tokens carry no index. For partial or low-variety values
+	// (last four digits, expiry, city) equal indexes would link records and give the value away by
+	// frequency.
+	NoIndexClasses []string `mapstructure:"no_index_classes"`
 	// ResourceAttributes also scans resource attribute values. Default true.
 	ResourceAttributes bool `mapstructure:"resource_attributes"`
 	// RotationInterval is the data key lifetime; a new key is also created on every restart.
