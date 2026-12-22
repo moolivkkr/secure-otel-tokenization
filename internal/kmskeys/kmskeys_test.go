@@ -31,10 +31,10 @@ func (a *agent) lookup(id string) (tokencrypto.WrappedDEK, bool) { w, ok := a.re
 func roundTrip(t *testing.T, api interface {
 	API
 	ProvisionAPI
-}, standIn string) (*agent, *tokencrypto.Opener, []string) {
+}) (*agent, *tokencrypto.Opener, []string) {
 	t.Helper()
 	ctx := context.Background()
-	cfg, err := Provision(ctx, api, "acme", []string{"card", "email"}, 1, standIn)
+	cfg, err := Provision(ctx, api, "acme", []string{"card", "email"}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func roundTrip(t *testing.T, api interface {
 // then the opened key is cached.
 func TestRevealThroughKMS(t *testing.T) {
 	f := kmsfake.New()
-	roundTrip(t, f, "")
+	roundTrip(t, f)
 	if f.Calls("Decapsulate") != 2 || f.Calls("DeriveSharedSecret") != 2 {
 		t.Fatalf("KMS calls %v: want one of each per data key (2 classes)", map[string]int{"Decapsulate": f.Calls("Decapsulate"), "DeriveSharedSecret": f.Calls("DeriveSharedSecret")})
 	}
@@ -91,7 +91,7 @@ func TestRevealThroughKMS(t *testing.T) {
 func TestIndexKeyBoundToClass(t *testing.T) {
 	f := kmsfake.New()
 	ctx := context.Background()
-	cfg, err := Provision(ctx, f, "acme", []string{"card", "email"}, 1, "")
+	cfg, err := Provision(ctx, f, "acme", []string{"card", "email"}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestIndexKeyBoundToClass(t *testing.T) {
 func TestWrongKeyRefused(t *testing.T) {
 	f := kmsfake.New()
 	ctx := context.Background()
-	cfg, err := Provision(ctx, f, "acme", []string{"card"}, 1, "")
+	cfg, err := Provision(ctx, f, "acme", []string{"card"}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,8 +118,8 @@ func TestWrongKeyRefused(t *testing.T) {
 // Another tenant's keys cannot open this tenant's data keys.
 func TestOtherTenantCannotOpen(t *testing.T) {
 	f := kmsfake.New()
-	ag, _, toks := roundTrip(t, f, "")
-	cfg, err := Provision(context.Background(), f, "beta", []string{"card", "email"}, 1, "")
+	ag, _, toks := roundTrip(t, f)
+	cfg, err := Provision(context.Background(), f, "beta", []string{"card", "email"}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

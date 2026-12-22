@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
 	"os"
 	"path/filepath"
 
@@ -78,7 +77,7 @@ func (t *Tenant) Close() error { return t.Registry.Close() }
 
 func loadKMSTenant(name, dir string, api kmskeys.API) (*Tenant, error) {
 	if api == nil {
-		return nil, fmt.Errorf("tenant %s uses kms.json but no KMS client is configured (-kms-region)", name)
+		return nil, fmt.Errorf("tenant %s uses kms.json but no KMS client is configured (set AWS_REGION or -kms-region)", name)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "kms.json"))
 	if err != nil {
@@ -98,9 +97,6 @@ func loadKMSTenant(name, dir string, api kmskeys.API) (*Tenant, error) {
 	}
 	t := &Tenant{Name: name, Opener: tokencrypto.NewOpener(), Registry: reg, Agent: map[string]tokencrypto.AgentClassKey{}}
 	for _, l := range loaded {
-		if l.StandIn {
-			log.Printf("WARNING tenant %s class %s: ML-KEM half is a software stand-in on disk (dev only)", name, l.Class)
-		}
 		t.Opener.AddKey(l.Class, l.Version, l.Private)
 		if cur, ok := t.Agent[l.Class]; !ok || l.Version > cur.Version {
 			t.Agent[l.Class] = tokencrypto.AgentClassKey{Class: l.Class, Version: l.Version, KEM: l.KEM, Public: l.Public, Index: l.Index}

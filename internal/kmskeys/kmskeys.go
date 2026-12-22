@@ -20,7 +20,7 @@ import (
 	"encoding/asn1"
 	"errors"
 	"fmt"
-	"os"
+
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -155,16 +155,6 @@ func NewMLKEM(ctx context.Context, api API, keyID string) (crypto.Decapsulator, 
 	return &mlkemKey{api: api, keyID: keyID, ek: ek}, nil
 }
 
-// NewMLKEMStandIn loads a software ML-KEM-1024 key from a 64-byte seed file. DEV ONLY: it exists
-// because the local KMS emulator has no ML-KEM; the private key is then on disk.
-func NewMLKEMStandIn(seedFile string) (crypto.Decapsulator, error) {
-	seed, err := os.ReadFile(seedFile)
-	if err != nil {
-		return nil, err
-	}
-	return mlkem.NewDecapsulationKey1024(seed)
-}
-
 // --- Class keys ---------------------------------------------------------------------------
 
 // Class is one data class's KMS key references.
@@ -172,9 +162,7 @@ type Class struct {
 	Class   string `json:"class"`
 	Version int    `json:"version"`
 	// MLKEMKey is the ML_KEM_1024 KMS key id or ARN.
-	MLKEMKey string `json:"mlkem_key,omitempty"`
-	// MLKEMStandInSeed: DEV ONLY, a seed file used instead of MLKEMKey.
-	MLKEMStandInSeed string `json:"mlkem_standin_seed,omitempty"`
+	MLKEMKey string `json:"mlkem_key"`
 	// ECDHKey is the ECC_NIST_P384 KEY_AGREEMENT KMS key id or ARN.
 	ECDHKey string `json:"ecdh_key"`
 	// IndexKeyCiphertext is the index key encrypted under IndexKEK.
@@ -197,25 +185,16 @@ type Loaded struct {
 	Public         []byte
 	KEM            uint16
 	Index          []byte
-	StandIn        bool
 }
 
 // Load resolves every class of cfg against KMS.
 func Load(ctx context.Context, api API, cfg *Config) ([]Loaded, error) {
 	var out []Loaded
 	for _, c := range cfg.Classes {
-		var (
-			pq  crypto.Decapsulator
-			err error
-		)
-		switch {
-		case c.MLKEMKey != "":
-			pq, err = NewMLKEM(ctx, api, c.MLKEMKey)
-		case c.MLKEMStandInSeed != "":
-			pq, err = NewMLKEMStandIn(c.MLKEMStandInSeed)
-		default:
-			err = errors.New("no ML-KEM key")
+		if c.MLKEMKey == "" || c.ECDHKey == "" {
+			return nil, fmt.Errorf("class %s: mlkem_key and ecdh_key are required", c.Class)
 		}
+		pq, err := NewMLKEM(ctx, api, c.MLKEMKey)
 		if err != nil {
 			return nil, fmt.Errorf("class %s: %w", c.Class, err)
 		}
@@ -236,7 +215,7 @@ func Load(ctx context.Context, api API, cfg *Config) ([]Loaded, error) {
 			return nil, fmt.Errorf("class %s: index key shorter than 32 bytes", c.Class)
 		}
 		out = append(out, Loaded{Class: c.Class, Version: c.Version, Private: priv, Public: priv.PublicKey().Bytes(),
-			KEM: priv.KEM().ID(), Index: dec.Plaintext, StandIn: c.MLKEMKey == "", KEMName: "MLKEM1024-P384"})
+			KEM: priv.KEM().ID(), Index: dec.Plaintext, KEMName: "MLKEM1024-P384"})
 	}
 	if len(out) == 0 {
 		return nil, errors.New("kms config has no classes")

@@ -30,7 +30,7 @@ import (
 	"github.com/vertix/identity-platform/identity/registry"
 
 	"github.com/moolivkkr/opentelemetry-custom/internal/kmskeys"
-	"github.com/moolivkkr/opentelemetry-custom/internal/kmskeys/kmsfake"
+	"github.com/moolivkkr/opentelemetry-custom/internal/kmskeys/kmslocal"
 	"github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto"
 )
 
@@ -119,19 +119,40 @@ type athenzEnv struct {
 	ca    map[string]*testCA
 	audit *bytes.Buffer
 	agent map[string]map[string]*tokencrypto.ClassKeys // tenant -> class -> keys (as served)
-	kms   *kmsfake.KMS
+	kms   *kmslocal.Server
 }
 
 func newAthenzEnv(t *testing.T) *athenzEnv { return newAthenzEnvWith(t, false) }
 
-// newAthenzEnvWith builds the environment; withKMS puts tenant acme's reveal keys in (fake) KMS
-// (kms.json) instead of service.json.
+// newAthenzEnvWith builds the environment; withKMS puts tenant acme's reveal keys in the local KMS
+// (kms.json) instead of service.json. The KMS client is configured only through the standard AWS
+// environment (region, endpoint, credentials), exactly as it would be for AWS KMS: an admin
+// identity creates the keys, and the service identity, which cannot create keys, loads them.
+//
+// Not parallel-safe: it sets process environment variables.
 func newAthenzEnvWith(t *testing.T, withKMS bool) *athenzEnv {
 	zkey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	e := &athenzEnv{zts: &fakeZTS{key: zkey}, ca: map[string]*testCA{}, audit: &bytes.Buffer{}}
 	dir := t.TempDir()
-	fake := kmsfake.New()
-	e.kms = fake
+	var api kmskeys.API
+	if withKMS {
+		srv, err := kmslocal.New("", "us-east-1", "000000000000", kmslocal.Policy{
+			"AKIDKEYADMIN": {"kms:CreateKey", "kms:GenerateDataKeyWithoutPlaintext"},
+			"AKIDDETOK":    {"kms:GetPublicKey", "kms:Decapsulate", "kms:DeriveSharedSecret", "kms:Decrypt"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(srv)
+		t.Cleanup(ts.Close)
+		e.kms = srv
+		t.Setenv("AWS_REGION", "us-east-1")
+		t.Setenv("AWS_ENDPOINT_URL_KMS", ts.URL)
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "local")
+		t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "none"))
+		t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "none"))
+		t.Setenv("AWS_PROFILE", "")
+	}
 	var cfg registry.Config
 	for _, tenant := range []string{"acme", "beta"} {
 		ca := newTestCA(t, tenant+" ca")
@@ -146,11 +167,10 @@ func newAthenzEnvWith(t *testing.T, withKMS bool) *athenzEnv {
 			t.Fatal(err)
 		}
 		if withKMS && tenant == "acme" {
-			kc, err := kmskeys.Provision(context.Background(), fake, tenant, []string{"card", "email"}, 1, "")
-			if err != nil {
+			t.Setenv("AWS_ACCESS_KEY_ID", "AKIDKEYADMIN")
+			if err := kmsSetup([]string{"-tenant", tenant, "-out", filepath.Join(td, "kms.json"), "-classes", "card,email"}); err != nil {
 				t.Fatal(err)
 			}
-			_ = tokencrypto.WriteJSON(filepath.Join(td, "kms.json"), kc)
 			continue
 		}
 		a, s, err := tokencrypto.GenerateKeysets([]string{"card", "email"}, 1)
@@ -165,7 +185,15 @@ func newAthenzEnvWith(t *testing.T, withKMS bool) *athenzEnv {
 	if err := os.WriteFile(regPath, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	tenants, err := LoadTenants(filepath.Join(dir, "tenants"), fake)
+	if withKMS {
+		t.Setenv("AWS_ACCESS_KEY_ID", "AKIDDETOK")
+		c, err := newKMS("", "")
+		if err != nil || c == nil {
+			t.Fatalf("KMS client from environment: %v", err)
+		}
+		api = c
+	}
+	tenants, err := LoadTenants(filepath.Join(dir, "tenants"), api)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,8 +286,8 @@ func TestAthenzModeEndToEnd(t *testing.T) { athenzEndToEnd(t, newAthenzEnv(t)) }
 func TestAthenzModeEndToEndKMS(t *testing.T) {
 	e := newAthenzEnvWith(t, true)
 	athenzEndToEnd(t, e)
-	if e.kms.Calls("Decapsulate") == 0 || e.kms.Calls("DeriveSharedSecret") == 0 {
-		t.Fatalf("reveal did not go through KMS: Decapsulate %d, DeriveSharedSecret %d", e.kms.Calls("Decapsulate"), e.kms.Calls("DeriveSharedSecret"))
+	if c := e.kms.Calls(); c["Decapsulate"] == 0 || c["DeriveSharedSecret"] == 0 {
+		t.Fatalf("reveal did not go through KMS: %v", c)
 	}
 }
 

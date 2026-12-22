@@ -90,8 +90,8 @@ func serve(args []string) error {
 	idRegistry := fs.String("identity-registry", "", "athenz: identity registry JSON (tenants, ZTS issuers, CA bundles)")
 	ztsCA := fs.String("zts-ca", "", "athenz: CA bundle trusted when fetching ZTS JWKS")
 	namespace := fs.String("namespace", "dev", "athenz: SPIFFE namespace of callers")
-	kmsRegion := fs.String("kms-region", "", "athenz: AWS region of the KMS keys named in tenants' kms.json")
-	kmsEndpoint := fs.String("kms-endpoint", "", "athenz: KMS endpoint override (emulator only)")
+	kmsRegion := fs.String("kms-region", "", "athenz: AWS region of the KMS keys in tenants' kms.json (default: AWS_REGION / profile)")
+	kmsEndpoint := fs.String("kms-endpoint", "", "athenz: KMS endpoint override, local KMS only (default: AWS_ENDPOINT_URL_KMS, else AWS)")
 	// both
 	auditPath := fs.String("audit", "", "audit log (JSONL); empty = stdout")
 	rate := fs.Int("rate", 30, "reveals per minute per principal")
@@ -141,11 +141,9 @@ func serve(args []string) error {
 		banner = "DEV detokenizer (static keys, header identity: not for production)"
 	case "athenz":
 		var api kmskeys.API
-		if *kmsRegion != "" {
-			c, err := newKMS(*kmsRegion, *kmsEndpoint)
-			if err != nil {
-				return err
-			}
+		if c, err := newKMS(*kmsRegion, *kmsEndpoint); err != nil {
+			return err
+		} else if c != nil {
 			api = c
 		}
 		tenants, err := LoadTenants(*tenantsDir, api)
