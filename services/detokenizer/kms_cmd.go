@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -75,4 +77,43 @@ func kmsSetup(args []string) error {
 		return err
 	}
 	return tokencrypto.WriteJSON(*out, cfg)
+}
+
+// loadTenantDir loads one tenant directory, with a KMS client from the standard AWS settings.
+func loadTenantDir(dir, region, endpoint string) (*Tenant, error) {
+	var api kmskeys.API
+	c, err := newKMS(region, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	if c != nil {
+		api = c
+	}
+	return LoadTenant(filepath.Base(filepath.Clean(dir)), dir, api)
+}
+
+// agentKeyset writes, for the dev collector (devtokenkeys), what agents are otherwise served by
+// GET /v1/keys over mTLS: per class the public key to seal data keys to and the index key. DEV
+// ONLY: the file holds index keys (secret), so it is written 0600.
+func agentKeyset(args []string) error {
+	fs := flag.NewFlagSet("agent-keyset", flag.ExitOnError)
+	dir := fs.String("tenant-dir", "", "tenant directory (kms.json)")
+	out := fs.String("out", "", "agent keyset to write")
+	region := fs.String("region", "", "AWS region (default: AWS_REGION / profile)")
+	endpoint := fs.String("endpoint", "", "KMS endpoint override, local KMS only (default: AWS_ENDPOINT_URL_KMS, else AWS)")
+	_ = fs.Parse(args)
+	if *dir == "" || *out == "" {
+		return errors.New("agent-keyset: -tenant-dir and -out are required")
+	}
+	t, err := loadTenantDir(*dir, *region, *endpoint)
+	if err != nil {
+		return err
+	}
+	defer t.Close()
+	var ks tokencrypto.AgentKeyset
+	for _, k := range t.Agent {
+		ks.Classes = append(ks.Classes, k)
+	}
+	sort.Slice(ks.Classes, func(i, j int) bool { return ks.Classes[i].Class < ks.Classes[j].Class })
+	return tokencrypto.WriteJSON(*out, ks)
 }

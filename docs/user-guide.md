@@ -341,6 +341,7 @@ The detokenizer exposes `/healthz` and writes one JSONL audit record per reveal 
 | `make compare-onepass` | One `tokenize` pass vs a `tokenize` → `patternredact` chain |
 | `make bench-processors` | Processor benchmarks on 100-record batches |
 | `make smoke-redact-dev` / `make smoke-tokenize-dev` | Localhost end-to-end checks |
+| `make kms-e2e` | End to end with the reveal keys in KMS (local KMS by default; see [KMS: local and AWS](#kms-local-and-aws)) |
 | `make load-e2e`, `make live-rotation`, `make live-keyoutage`, `make idperf` | Load matrix and live resilience runs. These need the identity services. |
 
 Results from 16 October 2026 are in [results/2026-10-16](results/2026-10-16). They were measured in the development environment. Repeating the load matrix on target AWS EC2 instance types is part of the wider test plan.
@@ -349,13 +350,30 @@ Results from 16 October 2026 are in [results/2026-10-16](results/2026-10-16). Th
 
 - **Use production builds.** Write a production manifest that drops `devtokenkeys` and the `debug` exporter. The dev builds must never ship.
 - **Identity and certificates come from the platforms.** Agents, the gateway and the detokenizer authenticate with **workload identity** (identity-platform). Their certificates are issued and rotated by **certificate lifecycle management** (pki-platform). The agent uses `athenzkeys` as its `key_provider`, and the detokenizer runs with `serve -mode athenz`. In the tests, certificate rotation lost no records.
-- **Put the reveal keys in AWS KMS.** A key administrator runs `detokenizer kms-setup -tenant <t> -region <r> -out <tenants-dir>/<t>/kms.json` once per tenant. It creates, per class, an ML-KEM-1024 key and a P-384 key-agreement key, plus a key that encrypts the index keys. The detokenizer then runs with `serve -mode athenz -kms-region <r>`; a tenant directory holding `kms.json` is served from KMS, with no key material on disk.
+- **Put the reveal keys in AWS KMS.** A key administrator runs `detokenizer kms-setup -tenant <t> -out <tenants-dir>/<t>/kms.json` once per tenant. It creates, per class, an ML-KEM-1024 key and a P-384 key-agreement key, plus a key that encrypts the index keys, and records them by ARN. A tenant directory holding `kms.json` is served from KMS, with no key material on disk. Region, endpoint and credentials are the standard AWS settings: see [KMS: local and AWS](#kms-local-and-aws).
 - **Lock the KMS key policy.** Only the detokenizer's role may call `kms:Decapsulate`, `kms:DeriveSharedSecret` and `kms:Decrypt` on these keys, and nobody else may. Alert on changes to that policy. The administrator role needs `kms:CreateKey` and `kms:GenerateDataKeyWithoutPlaintext`; the service role must not have them.
 - **Agents never talk to KMS.** They need no AWS credentials, so laptops and workstations work exactly like EC2 instances. They get public and index keys from the detokenizer.
 - **Transport.** The detokenizer and the agent's key client accept only TLS 1.3 with the `SecP384r1MLKEM1024` key exchange. For OTLP from agents to the gateway, set `min_version: "1.3"` and `curve_preferences: [X25519MLKEM768]`: the upstream collector's TLS settings do not yet offer the P-384 hybrid, and that link carries only tokens and masks.
 - **Size for the 5% CPU budget.** Measured at 1,000 logs/s on a 2-vCPU limit with 1 KiB records and 2 PII values (December 2026 matrix, after the post-quantum switch): 5.5% of total CPU with advanced tokenization, of which 3.4% is forwarding alone (receive, batch, export). Larger records or more PII values per record cost more: 8 KiB records come to about 8–10% (estimate from per-record cost). Peak memory was 38–236 MiB, driven by rate (batch size) rather than configuration. See [the results](results/2026-12-22/report.html).
 - **Plan for outages.** If the detokenizer is unreachable at rotation time, agents keep their current data key for up to `max_key_age` (24 h by default), then mask. Nothing is lost or leaked; a 130 s outage lost 0 of 12,002 records.
 - **Expect log growth.** Each tokenized value grows by about 93–100 bytes, roughly +19% on a 1 KiB record with two PII values.
+
+### KMS: local and AWS
+
+The code has one KMS path. Whether it reaches AWS KMS or the local KMS (`kmslocal`, which speaks the AWS KMS protocol and performs real ML-KEM-1024, P-384 and AES-256-GCM operations) is decided only by the standard AWS settings the SDK reads:
+
+| Setting | Local (development, `make kms-e2e`) | AWS |
+| --- | --- | --- |
+| Endpoint | `AWS_ENDPOINT_URL_KMS=http://127.0.0.1:18566` | not set |
+| Region | `AWS_REGION=us-east-1` (used in the local key ARNs) | `AWS_REGION=<region of the keys>` |
+| Key administrator (`kms-setup`) | `AWS_ACCESS_KEY_ID=AKIDKEYADMIN` (any secret) | admin role or profile: `kms:CreateKey`, `kms:GenerateDataKeyWithoutPlaintext` |
+| Detokenizer (`serve`) | `AWS_ACCESS_KEY_ID=AKIDDETOK` | instance role: `kms:GetPublicKey`, `kms:Decapsulate`, `kms:DeriveSharedSecret`, `kms:Decrypt` on the tenant's keys |
+| Permissions | `kmslocal -policy policy.json` (access key ID → allowed `kms:*` actions) | IAM and key policies |
+| `kms.json` | written by `kms-setup`, key ARNs in `arn:aws:kms:<region>:000000000000:…` | the same file, real ARNs |
+
+`-kms-region`/`-kms-endpoint` (serve) and `-region`/`-endpoint` (kms-setup) override the environment. The detokenizer logs which KMS it uses at startup. `make kms-e2e` runs the whole flow (key setup, tokenize, register, reveal, restart, refused identities) against the local KMS; `KMS_MODE=aws KMS_ADMIN_PROFILE=… KMS_SERVICE_PROFILE=… scripts/kms-e2e-local.sh` runs the same checks against AWS KMS in a test account (it creates keys).
+
+`kmslocal` is for development only. It reads the access key ID from the request signature but does not verify the signature, and it keeps key material in its state file (0600, loopback only).
 
 ## 12. Troubleshooting
 

@@ -4,7 +4,7 @@ BUILD         := $(CURDIR)/_build
 REDACT        := components/processor/patternredactprocessor
 ENGINE        := internal/patternengine
 
-.PHONY: perf-matrix bench-matrix live-keyoutage test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation loadgen load-e2e idperf perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev
+.PHONY: perf-matrix bench-matrix live-keyoutage test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation loadgen load-e2e idperf perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev kmslocal kms-e2e
 
 test:
 	cd $(ENGINE) && go test -race -cover ./...
@@ -33,6 +33,14 @@ detokenizer:
 
 smoke-tokenize-dev: build-redact-dev telemetrygen detokenizer
 	scripts/smoke-tokenize-dev.sh
+
+# Local AWS KMS (wire-compatible) for development and kms-e2e. Never for production.
+kmslocal:
+	cd internal/kmskeys && go build -o $(BUILD)/kmslocal ./cmd/kmslocal
+
+# End to end with reveal keys in KMS: KMS_MODE=local (default, kmslocal) or KMS_MODE=aws (profiles).
+kms-e2e: kmslocal detokenizer build-redact-dev telemetrygen
+	scripts/kms-e2e-local.sh
 
 # patternredact vs tokenize vs both, on identical 100-record batches of ~1 KiB logs.
 bench-processors:

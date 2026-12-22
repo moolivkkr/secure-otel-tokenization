@@ -605,7 +605,7 @@ The rotation test failed twice before the dual-token window existed: 9,000 of 15
 
 - Gateway rejection paths (foreign CA, wrong role, replayed token) run in unit tests only, not live.
 - No run in the target test namespace (identity-agent plus cyber-otel in one EC2-like container) or as a Fargate sidecar under LocalStack.
-- The unwrap against real AWS KMS. It is tested against an in-memory KMS that performs the real ML-KEM-1024 and P-384 operations, and LocalStack covers key creation, public-key parsing and index keys. LocalStack has no ML-KEM, and its `DeriveSharedSecret` runs HKDF over the secret where AWS returns it raw, so neither half of the unwrap can be confirmed there.
+- The unwrap against real AWS KMS. It is tested end to end through the unmodified AWS SDK client against `kmslocal` (`make kms-e2e`), a local KMS that speaks the AWS KMS protocol and performs the real ML-KEM-1024, raw P-384 ECDH and AES-256-GCM operations, with a per-identity policy for the admin/service split. That confirms our side of the wire and the cryptography, not AWS's implementation, IAM evaluation or latency. LocalStack cannot stand in: current images need an account token, and the free 2025 image has no ML-KEM and runs HKDF over the `DeriveSharedSecret` result, where AWS returns it raw.
 - No soak test longer than 5 minutes, and none across a data-key rotation at the default 4 hours.
 
 ## 14. Limitations and open decisions

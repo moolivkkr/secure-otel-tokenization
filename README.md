@@ -41,7 +41,9 @@ These were measured in the development environment on 16 October 2026 (45-run lo
 | [components/processor/patternredactprocessor](components/processor/patternredactprocessor) | `patternredact` processor for logs, traces and metrics: masks only |
 | [components/extension](components/extension) | Key providers: `devtokenkeys` (static dev keys) and `athenzkeys` (workload identity) |
 | [internal/patternengine](internal/patternengine) | The one-pass engine and the built-in rule packs (`rulepacks/`) |
-| [services/detokenizer](services/detokenizer) | Key registry and reveal service, plus a CLI (`keygen`, `serve`, `reveal`) |
+| [services/detokenizer](services/detokenizer) | Key registry and reveal service, plus a CLI (`keygen`, `kms-setup`, `agent-keyset`, `serve`, `reveal`) |
+| [internal/tokencrypto](internal/tokencrypto) | Token format and HPKE data-key wrapping (ML-KEM-1024 + P-384) |
+| [internal/kmskeys](internal/kmskeys) | Reveal keys held in AWS KMS, and `kmslocal`, a local KMS speaking the AWS KMS protocol (development only) |
 | [distributions](distributions) | Collector builds: `redact-dev` (localhost), `cyber-otel-dev` (agent), `gateway-dev` |
 | [test](test) | Integration, comparison, performance and load tests |
 | [docs](docs) | User guide, design documents, presentation and raw results |
@@ -62,6 +64,14 @@ This builds the localhost collector, the detokenizer and `telemetrygen`. It then
 - the audit log records every attempt and never holds cleartext
 
 It runs entirely on loopback with static dev keys, so you don't need any identity services.
+
+To run the same flow with the reveal keys in KMS (ML-KEM-1024 + P-384, unwrapped only inside KMS):
+
+```sh
+make kms-e2e
+```
+
+This uses `kmslocal`, a local KMS that speaks the AWS KMS protocol, and checks the key-admin/service split. Switching to AWS KMS is configuration only (standard AWS region, endpoint and credential settings); see [KMS: local and AWS](docs/user-guide.md#kms-local-and-aws).
 
 For the manual steps, configuration, rule packs, revealing tokens, metrics and production deployment, see the **[user guide](docs/user-guide.md)**.
 

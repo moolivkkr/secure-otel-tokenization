@@ -5,6 +5,9 @@
 //
 //	detokenizer keygen -agent agent-keys.json -service service-keys.json [-classes card,ssn,...]
 //	detokenizer serve  -keys service-keys.json -policy policy.yaml [-listen 127.0.0.1:8480]
+//	detokenizer serve  -tenant-dir dir -policy policy.yaml   (dir/kms.json: reveal keys in KMS)
+//	detokenizer kms-setup -tenant t -out dir/kms.json        (key administrator)
+//	detokenizer agent-keyset -tenant-dir dir -out agent.json (dev collector key file, from KMS)
 package main
 
 import (
@@ -33,7 +36,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: detokenizer keygen|kms-setup|serve|reveal [flags]")
+		fmt.Fprintln(os.Stderr, "usage: detokenizer keygen|kms-setup|agent-keyset|serve|reveal [flags]")
 		os.Exit(2)
 	}
 	var err error
@@ -46,6 +49,8 @@ func main() {
 		err = revealCmd(os.Args[2:])
 	case "kms-setup":
 		err = kmsSetup(os.Args[2:])
+	case "agent-keyset":
+		err = agentKeyset(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -83,6 +88,7 @@ func serve(args []string) error {
 	agentKeys := fs.String("agent-keys", "", "dev: optional agent keyset, served by GET /v1/keys")
 	policyPath := fs.String("policy", "", "dev: authorization policy (groups + grants)")
 	registryPath := fs.String("registry", "", "dev: append-only wrapped data key registry (JSONL); empty = memory only")
+	tenantDir := fs.String("tenant-dir", "", "dev: one tenant directory (kms.json or service.json, registry.jsonl), instead of -keys/-registry")
 	// athenz
 	tenantsDir := fs.String("tenants-dir", "", "athenz: one directory per tenant with service.json, agent.json, registry.jsonl")
 	tlsCert := fs.String("tls-cert", "", "athenz: server certificate chain (PEM)")
@@ -90,8 +96,8 @@ func serve(args []string) error {
 	idRegistry := fs.String("identity-registry", "", "athenz: identity registry JSON (tenants, ZTS issuers, CA bundles)")
 	ztsCA := fs.String("zts-ca", "", "athenz: CA bundle trusted when fetching ZTS JWKS")
 	namespace := fs.String("namespace", "dev", "athenz: SPIFFE namespace of callers")
-	kmsRegion := fs.String("kms-region", "", "athenz: AWS region of the KMS keys in tenants' kms.json (default: AWS_REGION / profile)")
-	kmsEndpoint := fs.String("kms-endpoint", "", "athenz: KMS endpoint override, local KMS only (default: AWS_ENDPOINT_URL_KMS, else AWS)")
+	kmsRegion := fs.String("kms-region", "", "AWS region of the KMS keys in tenants' kms.json (default: AWS_REGION / profile)")
+	kmsEndpoint := fs.String("kms-endpoint", "", "KMS endpoint override, local KMS only (default: AWS_ENDPOINT_URL_KMS, else AWS)")
 	// both
 	auditPath := fs.String("audit", "", "audit log (JSONL); empty = stdout")
 	rate := fs.Int("rate", 30, "reveals per minute per principal")
@@ -118,27 +124,34 @@ func serve(args []string) error {
 		if err := requireLoopback(*listen); err != nil {
 			return err
 		}
-		opener, err := tokencrypto.LoadServiceKeys(*keys)
-		if err != nil {
-			return err
-		}
 		policy, err := LoadPolicy(*policyPath)
 		if err != nil {
 			return err
 		}
-		reg, err := OpenRegistry(*registryPath)
-		if err != nil {
-			return err
+		var t *Tenant
+		if *tenantDir != "" {
+			if t, err = loadTenantDir(*tenantDir, *kmsRegion, *kmsEndpoint); err != nil {
+				return err
+			}
+		} else {
+			opener, err := tokencrypto.LoadServiceKeys(*keys)
+			if err != nil {
+				return err
+			}
+			reg, err := OpenRegistry(*registryPath)
+			if err != nil {
+				return err
+			}
+			t = &Tenant{Opener: opener, Registry: reg, Agent: map[string]tokencrypto.AgentClassKey{}}
 		}
-		defer reg.Close()
-		t := &Tenant{Opener: opener, Registry: reg, Agent: map[string]tokencrypto.AgentClassKey{}}
+		defer t.Close()
 		if *agentKeys != "" {
 			if err := loadAgentInto(t, *agentKeys); err != nil {
 				return err
 			}
 		}
 		srv = NewDevServer(t, policy, audit, limiter)
-		banner = "DEV detokenizer (static keys, header identity: not for production)"
+		banner = "DEV detokenizer (header identity: not for production)"
 	case "athenz":
 		var api kmskeys.API
 		if c, err := newKMS(*kmsRegion, *kmsEndpoint); err != nil {

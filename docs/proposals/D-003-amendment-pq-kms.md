@@ -45,7 +45,7 @@ D-003 is cited in the technical specification as a draft decision, but it has no
 - **KMS calls:** two per data key, made on its first reveal and when its registration is checked. The opened key is cached after that.
 - **Master-key rotation:** manual, because KMS does not rotate asymmetric keys automatically. A new version is a new pair of KMS keys. Old versions are kept until their tokens' retention ends; deleting them crypto-shreds those tokens.
 - **Not yet confirmed against AWS:**
-  - The KMS unwrap. LocalStack has no ML-KEM, and its `DeriveSharedSecret` applies HKDF where AWS returns the raw secret.
+  - The KMS unwrap against AWS itself. Locally it runs end to end through the AWS SDK against `kmslocal` (`make kms-e2e`); LocalStack cannot stand in (no ML-KEM; HKDF applied to `DeriveSharedSecret`).
   - The IAM split between the administrator role and the service role.
 - **Draft standard:** the hybrid KEM comes from an IETF draft, so its wire format may change before the RFC. Every entry records its KEM ID, so a change is handled as a version rotation.
 
