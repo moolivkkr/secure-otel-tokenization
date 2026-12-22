@@ -244,6 +244,47 @@ Never put a secret under a `tokenize` rule. A revealable token would hand live c
 
 The built-in packs are in [internal/patternengine/rulepacks](../internal/patternengine/rulepacks) and make good examples.
 
+### Cutting false positives
+
+After a rule's regex and validator match, each candidate goes through a false-positive stage. A check that fails drops the candidate, and the engine then retries inside it, so a real value can't hide behind a longer rejected one. Field names follow the DLP composer schema, so composer content maps across field for field. The checks only run on candidate matches, so values without one pay nothing.
+
+On a rule:
+
+| Field | Drops the match when… |
+| --- | --- |
+| `ignore_expressions`, `exclude_expressions` | Any of these regexes finds a match in the matched text |
+| `match_starts_with`, `match_ends_with`, `match_contains` | The text matches none of the list (case-sensitive; lists are ANDed) |
+| `match_not_contains` | The text contains any of the list |
+| `whole_word_only` | A neighbouring byte is a word byte, so `123456789` inside `123456789012` is not a match |
+| `proximity` | `context_required` is set and none of `context_keywords` is within `distance_chars` bytes (default 300) in `search_direction` (`both`, `before` or `after`); or one of `negative_keywords` is within `negative_distance` bytes (default 100) |
+| `suppression_refs` | A named suppression below applies |
+
+Suppressions are listed at pack level and apply to the rules that name them in `suppression_refs`, plus every rule whose id or class is in `applies_to_entity_types`:
+
+```yaml
+suppressions:
+  - id: phone-business-ids
+    applies_to_entity_types: [phone]        # rule ids or classes
+    prefix_patterns: ['(?i)(order|invoice|fax)[\s#:]*$']   # searched in the bytes before the match
+    prefix_distance: 30
+    suffix_patterns: ['^(?i)\s*\(fax\)']    # searched in the bytes after the match
+    suffix_distance: 20
+    suppress_keywords: [tracking, routing number]
+    keyword_distance: 60
+    keyword_match: whole_word               # or substring
+    known_fp_values: ['5550100000']
+    suppress_in_url: true                   # after a scheme://
+    suppress_in_file_path: true
+    suppress_inside_patterns:               # inside a match, or its "zone" group
+      - '\barn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:(?P<zone>[0-9]{12}):'
+```
+
+The rules for suppressions:
+
+- **Secrets are protected.** A suppression with no `applies_to_entity_types` covers every tokenize and hash rule, but never a mask rule. Suppressing a secret pattern by its context would let a credential through, so a mask rule is only suppressed when it is named explicitly.
+- **Prefer narrow zones.** `suppress_in_url` stops a value being tokenized anywhere in a URL after the scheme, including an email address in a query string. Use `suppress_inside_patterns` with a `zone` group to exempt just one field. The built-in PII pack does this for the 12-digit account field of an ARN, so a session email in the same ARN is still tokenized.
+- **Composer fields with no meaning here are rejected, not ignored.** That covers scoring (`score_penalty`, `confidence_delta`, `penalize`) and email, HTML or code-block structure. A rule pack that sets them fails to load.
+
 ## 8. Reveal a token
 
 Each request reveals one token. A case ID is required, every attempt is audited without the value, and each principal is rate-limited (30 reveals a minute by default; set it with `serve -rate`).
