@@ -1,0 +1,14 @@
+key_provider: testkeys
+field_rules:
+  - id: username-fields
+    keys: [TargetUserName, body.user.name]
+    class: username
+    action: tokenize
+    replace_elsewhere: true
+    only: '^[a-z]'
+    except: [SYSTEM, root]
+    except_pattern: '\$$'
+  - id: username-in-path
+    pattern: '(?i)[\\/](?:Users|home)[\\/]([^\\/:"*?<>|\s]+)'
+    class: username
+    except: [Public, Default]

@@ -3,10 +3,14 @@
 //
 // Visited: string leaves (recursing into maps and slices) of resource (optional), scope, log
 // record, span, span event, link and datapoint attributes; log bodies; span names; span status
-// messages; span event names. Attribute keys and non-string scalars are left as is.
+// messages; span event names. Integers and integral doubles are visited as decimal strings when
+// Walker.MinNumberLen is set. Attribute keys, booleans, bytes and other doubles are left as is.
 package pdatawalk // import "github.com/moolivkkr/opentelemetry-custom/internal/pdatawalk"
 
 import (
+	"math"
+	"strconv"
+
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -22,6 +26,11 @@ type Func func(s string, scope engine.Scope) (out string, changed bool)
 type Walker struct {
 	Fn                 Func
 	ResourceAttributes bool
+	// MinNumberLen turns on numbers: integers, and doubles that are integral and within the range
+	// where every integer is exact (2^53), whose decimal form has at least this many characters
+	// (sign included) go through Fn. They become strings only if Fn changes them. Shorter numbers
+	// cost one comparison. 0 leaves all numbers alone. See the MinNumberLen function.
+	MinNumberLen int
 }
 
 func (w Walker) str(s string, scope engine.Scope, set func(string)) {
@@ -34,6 +43,16 @@ func (w Walker) value(v pcommon.Value, scope engine.Scope) {
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
 		w.str(v.Str(), scope, v.SetStr)
+	case pcommon.ValueTypeInt:
+		if w.MinNumberLen > 0 {
+			w.number(v.Int(), v, scope)
+		}
+	case pcommon.ValueTypeDouble:
+		if w.MinNumberLen > 0 {
+			if f := v.Double(); math.Abs(f) <= 1<<53 && f == math.Trunc(f) {
+				w.number(int64(f), v, scope)
+			}
+		}
 	case pcommon.ValueTypeMap:
 		w.attrs(v.Map(), scope)
 	case pcommon.ValueTypeSlice:
@@ -42,6 +61,35 @@ func (w Walker) value(v pcommon.Value, scope engine.Scope) {
 			w.value(sl.At(i), scope)
 		}
 	}
+}
+
+func (w Walker) number(n int64, v pcommon.Value, scope engine.Scope) {
+	abs, digits := uint64(n), w.MinNumberLen
+	if n < 0 {
+		abs, digits = -abs, digits-1
+	}
+	if digits > len(pow10) || digits > 1 && abs < pow10[digits-1] {
+		return
+	}
+	w.str(strconv.FormatInt(n, 10), scope, v.SetStr)
+}
+
+// pow10[i] is 10^i, the smallest number with i+1 digits.
+var pow10 = func() (p [20]uint64) {
+	p[0] = 1
+	for i := 1; i < len(p); i++ {
+		p[i] = 10 * p[i-1]
+	}
+	return p
+}()
+
+// Attributes applies Fn to one attribute map, with the attributes scope.
+func (w Walker) Attributes(m pcommon.Map) { w.attrs(m, engine.ScopeAttributes) }
+
+// LogRecord applies Fn to one record's attributes and body.
+func (w Walker) LogRecord(lr plog.LogRecord) {
+	w.attrs(lr.Attributes(), engine.ScopeAttributes)
+	w.value(lr.Body(), engine.ScopeLogBody)
 }
 
 func (w Walker) attrs(m pcommon.Map, scope engine.Scope) {
@@ -62,8 +110,7 @@ func (w Walker) Logs(ld plog.Logs) {
 		for _, sl := range rl.ScopeLogs().All() {
 			w.attrs(sl.Scope().Attributes(), engine.ScopeAttributes)
 			for _, lr := range sl.LogRecords().All() {
-				w.attrs(lr.Attributes(), engine.ScopeAttributes)
-				w.value(lr.Body(), engine.ScopeLogBody)
+				w.LogRecord(lr)
 			}
 		}
 	}

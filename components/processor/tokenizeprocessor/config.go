@@ -27,6 +27,9 @@ type Config struct {
 	// passwords, private keys, credentials in URLs; mask). Default true, so secrets in logs are
 	// masked in the same pass even when only PII tokenization was intended.
 	IncludeCredentialsPack bool `mapstructure:"include_credentials_pack"`
+	// FieldRules tokenize or mask values found by field name or by a pattern's capture group, for
+	// data a rule pack cannot recognize by shape (user names, SIDs, person names).
+	FieldRules []FieldRule `mapstructure:"field_rules"`
 	// ResourceAttributes also scans resource attribute values. Default true.
 	ResourceAttributes bool `mapstructure:"resource_attributes"`
 	// RotationInterval is the data key lifetime; a new key is also created on every restart.
@@ -40,6 +43,29 @@ type Config struct {
 	Producer         string `mapstructure:"producer"`
 	MaxRules         int    `mapstructure:"max_rules"`
 	MaxPatternLength int    `mapstructure:"max_pattern_length"`
+}
+
+// FieldRule applies to each log record. Exactly one of Keys and Pattern is set.
+type FieldRule struct {
+	// ID names the rule in [REDACTED:<id>] and in metrics.
+	ID string `mapstructure:"id"`
+	// Keys match a leaf by key name or dotted path suffix (roots: body, attributes, resource),
+	// case-insensitive, at any depth; the whole value is replaced. The first matching rule wins.
+	Keys []string `mapstructure:"keys"`
+	// Pattern is a regular expression with exactly one capture group, which is replaced.
+	Pattern string `mapstructure:"pattern"`
+	// Class selects the keys. Default: ID. Not used by action mask.
+	Class string `mapstructure:"class"`
+	// Action is tokenize (default) or mask (one-way).
+	Action string `mapstructure:"action"`
+	// ReplaceElsewhere also replaces every other whole-word occurrence of the value in the record.
+	ReplaceElsewhere bool `mapstructure:"replace_elsewhere"`
+	// Only limits the rule to values this expression matches. It is a search: anchor it as needed.
+	Only string `mapstructure:"only"`
+	// Except lists values left alone (whole value, case-insensitive).
+	Except []string `mapstructure:"except"`
+	// ExceptPattern leaves alone values this expression matches (a search, like Only).
+	ExceptPattern string `mapstructure:"except_pattern"`
 }
 
 const minRotation = time.Minute
@@ -56,6 +82,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxKeyAge < c.RotationInterval {
 		return fmt.Errorf("max_key_age (%v) must be at least rotation_interval (%v)", c.MaxKeyAge, c.RotationInterval)
+	}
+	if _, err := compileFieldRules(c); err != nil {
+		return err
 	}
 	_, _, err := c.loadPacks()
 	return err

@@ -3,6 +3,7 @@ package tokenizeprocessor // import "github.com/moolivkkr/opentelemetry-custom/c
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
@@ -29,6 +30,11 @@ type tokenizer struct {
 	ruleClass  []int                      // rule index -> index into classAttrs; -1 for mask rules
 	classAttrs []metric.MeasurementOption // class attribute sets
 	ruleAttrs  []metric.MeasurementOption // rule index -> rule_id attribute set (mask rules)
+	minNumber  int                        // shortest number a pack rule could match; 0 = none
+
+	fields     *fieldRules // nil without field_rules
+	fieldClass []int       // field rule index -> index into classAttrs; -1 for mask rules
+	fieldAttrs []metric.MeasurementOption
 }
 
 func newTokenizer(set processor.Settings, cfg *Config) (*tokenizer, error) {
@@ -51,6 +57,16 @@ func (t *tokenizer) start(ctx context.Context, host component.Host) error {
 	packs, classes, err := t.cfg.loadPacks()
 	if err != nil {
 		return err
+	}
+	if t.fields, err = compileFieldRules(t.cfg); err != nil {
+		return err
+	}
+	if t.fields != nil {
+		for _, r := range t.fields.rules {
+			if !r.mask && !slices.Contains(classes, r.class) {
+				classes = append(classes, r.class)
+			}
+		}
 	}
 	producer := t.cfg.Producer
 	if ps, ok := kp.(tokencrypto.ProducerSource); ok {
@@ -75,21 +91,46 @@ func (t *tokenizer) start(ctx context.Context, host component.Host) error {
 	if err != nil {
 		return err
 	}
-	idx := map[string]int{}
-	actions, ids := t.eng.RuleActions(), t.eng.RuleIDs()
-	for r, c := range t.eng.RuleClasses() {
-		t.ruleAttrs = append(t.ruleAttrs, metric.WithAttributeSet(attribute.NewSet(attribute.String("rule_id", ids[r]))))
-		if actions[r] != engine.ActionTokenize {
-			t.ruleClass = append(t.ruleClass, -1)
-			continue
+	var patterns []string
+	for _, p := range packs {
+		for _, r := range p.Rules {
+			patterns = append(patterns, r.Regex)
 		}
+	}
+	t.minNumber = pdatawalk.MinNumberLen(patterns...)
+
+	idx := map[string]int{}
+	classIndex := func(c string) int {
 		i, ok := idx[c]
 		if !ok {
 			i = len(t.classAttrs)
 			idx[c] = i
 			t.classAttrs = append(t.classAttrs, metric.WithAttributeSet(attribute.NewSet(attribute.String("class", c))))
 		}
-		t.ruleClass = append(t.ruleClass, i)
+		return i
+	}
+	ruleAttr := func(id string) metric.MeasurementOption {
+		return metric.WithAttributeSet(attribute.NewSet(attribute.String("rule_id", id)))
+	}
+	actions, ids := t.eng.RuleActions(), t.eng.RuleIDs()
+	for r, c := range t.eng.RuleClasses() {
+		t.ruleAttrs = append(t.ruleAttrs, ruleAttr(ids[r]))
+		if actions[r] != engine.ActionTokenize {
+			t.ruleClass = append(t.ruleClass, -1)
+			continue
+		}
+		t.ruleClass = append(t.ruleClass, classIndex(c))
+	}
+	if t.fields != nil {
+		t.fields.link(t.sealer, ids)
+		for _, r := range t.fields.rules {
+			t.fieldAttrs = append(t.fieldAttrs, ruleAttr(r.id))
+			c := -1
+			if !r.mask {
+				c = classIndex(r.class)
+			}
+			t.fieldClass = append(t.fieldClass, c)
+		}
 	}
 	t.sealer.Start()
 	return nil
@@ -105,19 +146,26 @@ func (t *tokenizer) shutdown(ctx context.Context) error {
 	return nil
 }
 
-// run walks one batch with its own Stats and records metrics: counts and classes only.
-func (t *tokenizer) run(ctx context.Context, walk func(pdatawalk.Walker)) {
+// processLogs handles one batch with its own Stats and records metrics: counts and classes only.
+func (t *tokenizer) processLogs(ctx context.Context, ld plog.Logs) (plog.Logs, error) {
 	start := time.Now()
 	st := t.eng.NewStats()
-	walk(pdatawalk.Walker{
+	packs := pdatawalk.Walker{
 		ResourceAttributes: t.cfg.ResourceAttributes,
+		MinNumberLen:       t.minNumber,
 		Fn:                 func(s string, scope engine.Scope) (string, bool) { return t.eng.Redact(s, scope, st) },
-	})
+	}
+	var fst fieldStats
+	if t.fields == nil {
+		packs.Logs(ld)
+	} else {
+		fst = t.fields.logs(ld, packs)
+	}
 	tb := t.telemetry
 	tb.ProcessorTokenizeDuration.Record(ctx, float64(time.Since(start))/float64(time.Millisecond))
 	tb.ProcessorTokenizeBytesScanned.Add(ctx, int64(st.BytesScanned))
-	if st.TokenizeErrors > 0 {
-		tb.ProcessorTokenizeFailures.Add(ctx, int64(st.TokenizeErrors))
+	if n := int64(st.TokenizeErrors) + fst.failures; n > 0 {
+		tb.ProcessorTokenizeFailures.Add(ctx, n)
 	}
 	perClass := make([]int64, len(t.classAttrs))
 	for i, n := range st.Matches {
@@ -127,6 +175,16 @@ func (t *tokenizer) run(ctx context.Context, walk func(pdatawalk.Walker)) {
 			perClass[t.ruleClass[i]] += int64(n)
 		default:
 			tb.ProcessorTokenizeMasked.Add(ctx, int64(n), t.ruleAttrs[i])
+		}
+	}
+	for i, n := range fst.tokens {
+		if n > 0 {
+			perClass[t.fieldClass[i]] += n
+		}
+	}
+	for i, n := range fst.masked {
+		if n > 0 {
+			tb.ProcessorTokenizeMasked.Add(ctx, n, t.fieldAttrs[i])
 		}
 	}
 	for c, n := range perClass {
@@ -139,9 +197,5 @@ func (t *tokenizer) run(ctx context.Context, walk func(pdatawalk.Walker)) {
 			tb.ProcessorTokenizeSuppressed.Add(ctx, int64(n), t.ruleAttrs[i])
 		}
 	}
-}
-
-func (t *tokenizer) processLogs(ctx context.Context, ld plog.Logs) (plog.Logs, error) {
-	t.run(ctx, func(w pdatawalk.Walker) { w.Logs(ld) })
 	return ld, nil
 }

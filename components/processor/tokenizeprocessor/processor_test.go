@@ -36,7 +36,7 @@ type keyExt struct {
 	refuse bool // registry refuses every data key
 }
 
-func newKeyExt(t *testing.T, classes ...string) *keyExt {
+func newKeyExt(t testing.TB, classes ...string) *keyExt {
 	a, s, err := tokencrypto.GenerateKeysets(classes, 1)
 	require.NoError(t, err)
 	dir := t.TempDir()
@@ -66,7 +66,7 @@ func (k *keyExt) RegisterDEK(_ context.Context, w tokencrypto.WrappedDEK) error 
 	return nil
 }
 
-func (k *keyExt) reveal(t *testing.T, tok string) string {
+func (k *keyExt) reveal(t testing.TB, tok string) string {
 	v, _, err := k.opener.Reveal(tok, func(id string) (tokencrypto.WrappedDEK, bool) {
 		k.mu.Lock()
 		defer k.mu.Unlock()

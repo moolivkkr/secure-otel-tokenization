@@ -125,6 +125,17 @@ func Normalize(class, v string) string {
 		}, v)
 	case "email":
 		return strings.ToLower(v)
+	case "username": // CORP\alice, alice@corp.example.com and Alice are one person
+		u := v[strings.LastIndexByte(v, '\\')+1:]
+		u, _, _ = strings.Cut(u, "@")
+		if u == "" { // "CORP\" or "@x": keep such values apart rather than share one index
+			u = v
+		}
+		return strings.ToLower(u)
+	case "sid":
+		return strings.ToUpper(v)
+	case "person_name":
+		return strings.ToLower(strings.Join(strings.Fields(v), " "))
 	}
 	return v
 }
