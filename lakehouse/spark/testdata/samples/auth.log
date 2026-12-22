@@ -1,0 +1,4 @@
+2026-12-01T10:00:01.123456Z WEB01 sshd[811]: Accepted publickey for bob.miller from 192.0.2.7 port 50122
+2026-12-01T10:00:02Z WEB01 sshd[812]: Failed password for root from 198.51.100.9 port 4022
+2026-12-01T10:00:02Z WEB01 sshd[812]: Failed password for root from 198.51.100.9 port 4022
+this line does not parse

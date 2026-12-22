@@ -1,0 +1,86 @@
+# Tiny dataset for testing the ingest engine: two sources, two tables, every fn at least once.
+dataset: fixture
+tenant: endpoint
+namespace: fixture
+bucket: endpoint-lake
+classes: [username, sid, email]
+sources:
+  app_json:
+    file: app.jsonl
+    operators:
+      - type: json_parser
+        parse_from: body
+        parse_to: body
+        timestamp:
+          parse_from: body.ts
+          layout_type: gotime
+          layout: '2006-01-02T15:04:05.000Z'
+  auth_syslog:
+    file: auth.log
+    operators:
+      - type: regex_parser
+        regex: '^(?P<ts>\S+) (?P<host>\S+) sshd\[(?P<pid>\d+)\]: (?P<msg>.*)$'
+        parse_to: body
+field_rules:
+  - {id: username-fields, keys: [TargetUserName, user.name], class: username, replace_elsewhere: true, except: [SYSTEM, root]}
+  - {id: sid-fields, keys: [TargetUserSid], class: sid}
+  - {id: username-in-ssh, pattern: 'for (\S+) from', class: username, except: [root]}
+tables:
+  logons:
+    doc: Logon events
+    partition: [days(event_time)]
+    sort: [event_time, user_name]
+    columns:
+      - {name: event_time, type: timestamp, doc: Event time}
+      - {name: event_id, type: int, doc: Windows event ID}
+      - {name: activity_id, type: int, doc: "OCSF activity: 1 logon, 99 other"}
+      - {name: class_uid, type: int, doc: OCSF class}
+      - {name: user_name, type: string, class: username, doc: Account that logged on}
+      - {name: user_sid, type: string, class: sid, doc: SID of the account}
+      - {name: email, type: string, class: email, doc: Mail address}
+      - {name: process_id, type: bigint, doc: Process ID}
+      - {name: process_name, type: string, doc: File name of the process}
+      - {name: elevated, type: boolean, doc: Elevated token}
+      - {name: privileges, type: 'array<string>', doc: Privileges}
+      - {name: sha256, type: string, doc: SHA-256 of the image}
+      - {name: message, type: string, doc: First line of the message}
+      - {name: details, type: string, doc: Raw details as JSON}
+      - {name: labels, type: 'map<string,string>', doc: Labels}
+      - {name: score, type: double, doc: Risk score}
+      - {name: amount, type: 'decimal(12,2)', doc: Amount}
+      - {name: hired, type: date, doc: Date}
+    routes:
+      - source: app_json
+        when: {body.event_id: [4624, 4625]}
+        map:
+          event_time: [body.ts, time]
+          event_id: body.event_id
+          user_name: body.data.TargetUserName
+          user_sid: body.data.TargetUserSid
+          email: body.mail
+          process_id: {path: body.data.ProcessId, fn: hex_int}
+          process_name: {path: body.data.ProcessName, fn: basename}
+          elevated: {path: body.data.ElevatedToken, fn: bool_yes}
+          privileges: {path: body.data.PrivilegeList, fn: split_lines}
+          sha256: {path: body.data.Hashes, fn: hash_sha256}
+          message: {path: body.message, fn: windows_msg}
+          details: {path: body.details, fn: json}
+          labels: body.labels
+          score: body.score
+          amount: body.amount
+          hired: body.hired
+        const: {class_uid: 3002}
+        lookup:
+          activity_id: {path: body.event_id, values: {"4624": 1}, default: 99}
+  ssh:
+    doc: SSH daemon messages
+    partition: [days(event_time)]
+    sort: [event_time]
+    columns:
+      - {name: event_time, type: timestamp, doc: Event time}
+      - {name: hostname, type: string, doc: Host}
+      - {name: pid, type: int, doc: Process ID}
+      - {name: message, type: string, doc: "Free text, may hold tokens"}
+    routes:
+      - source: auth_syslog
+        map: {event_time: body.ts, hostname: {path: body.host, fn: lower}, pid: body.pid, message: body.msg}

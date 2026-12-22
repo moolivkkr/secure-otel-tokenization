@@ -1,0 +1,5 @@
+{"ts":"2026-12-01T10:00:00.000Z","event_id":4624,"mail":"alice.johnson@example.com","message":"Account alice.johnson was logged on.\r\n\r\nSubject:\r\n\tName: alice.johnson","data":{"TargetUserName":"CORP\\alice.johnson","TargetUserSid":"S-1-5-21-1-2-3-1104","ProcessId":"0x1f4","ProcessName":"C:\\Windows\\System32\\lsass.exe","ElevatedToken":"%%1842","PrivilegeList":"SeDebugPrivilege\r\n\t\t\tSeBackupPrivilege","Hashes":"SHA1=0123456789abcdef0123456789abcdef01234567,SHA256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"details":{"a":[1,2]},"labels":{"env":"dev"},"score":0.75,"amount":"1234.50","hired":"2020-02-29","extra":{"nested":"kept"}}
+{"ts":"2026-12-01T10:05:00.000Z","event_id":4625,"data":{"TargetUserName":"ALICE.JOHNSON","ProcessId":"0x0","ElevatedToken":"%%1843"},"score":2}
+{"ts":"2026-12-02T09:00:00.000Z","event_id":4624,"data":{"TargetUserName":"SYSTEM","TargetUserSid":"-","ProcessId":"0x4"}}
+{"ts":"2026-12-02T09:01:00.000Z","event_id":1102,"data":{"TargetUserName":"bob.miller"}}
+{"ts":"2026-12-02T09:02:00.000Z","event_id":4624,"data":{"TargetUserName":"bob.miller","ProcessId":"zz-not-hex"}}

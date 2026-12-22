@@ -1,0 +1,65 @@
+# Local lakehouse: an S3 gateway and one Spark job service per tenant. Started by scripts/stack.sh,
+# which creates the credential files in ../_build/lakehouse. Each Spark service gets only its own
+# tenant's S3 keys, so a job for one tenant cannot read the other's bucket.
+name: otel-lakehouse
+
+x-spark: &spark
+  image: otel-lakehouse/spark:dev
+  build: {context: ., dockerfile: Dockerfile}
+  profiles: [jobs]           # `docker compose run --rm spark-<tenant> ingest.py ...`; no idle container
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:uid=185,gid=185,mode=0700,size=6g,exec"]  # exec: zstd-jni unpacks its library here
+  mem_limit: 8g
+  networks: [lake]
+  depends_on: {s3: {condition: service_healthy}}
+  volumes:
+    - ./spark:/app:ro
+    - ./datasets:/datasets:ro
+
+services:
+  s3:
+    image: versity/versitygw@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158
+    entrypoint: [sh, -c, 'mkdir -p /data/iam /data/buckets && exec versitygw "$$@"', --]
+    command: [--port, ":7070", --iam-dir, /data/iam, posix, /data/buckets]
+    env_file: [../_build/lakehouse/root.env]
+    # Root inside the container owns the volume; it has no capabilities and a read-only filesystem.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    mem_limit: 1g
+    networks: [lake]
+    ports: ["127.0.0.1:${LAKE_S3_PORT:-18600}:7070"]
+    volumes: ["s3:/data"]
+    healthcheck:
+      test: [CMD-SHELL, "wget -S -q -O /dev/null http://127.0.0.1:7070/ 2>&1 | grep -q HTTP/"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  spark-endpoint:
+    <<: *spark
+    env_file: [../_build/lakehouse/endpoint.env]
+    environment:
+      LAKE_TENANTS: endpoint
+      S3_ENDPOINT: http://s3:7070
+      DETOK_URL: ${DETOK_URL_ENDPOINT:-http://host.docker.internal:18610}
+      DETOK_ALLOW_INSECURE_DEV: "1"
+
+  spark-payments:
+    <<: *spark
+    env_file: [../_build/lakehouse/payments.env]
+    environment:
+      LAKE_TENANTS: payments
+      S3_ENDPOINT: http://s3:7070
+      DETOK_URL: ${DETOK_URL_PAYMENTS:-http://host.docker.internal:18620}
+      DETOK_ALLOW_INSECURE_DEV: "1"
+
+networks:
+  lake: {}
+
+volumes:
+  s3: {}
