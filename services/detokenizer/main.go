@@ -27,12 +27,13 @@ import (
 	"github.com/vertix/identity-platform/identity/athenz"
 	"github.com/vertix/identity-platform/identity/registry"
 
+	"github.com/moolivkkr/opentelemetry-custom/internal/kmskeys"
 	"github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto"
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: detokenizer keygen|serve|reveal [flags]")
+		fmt.Fprintln(os.Stderr, "usage: detokenizer keygen|kms-setup|serve|reveal [flags]")
 		os.Exit(2)
 	}
 	var err error
@@ -43,6 +44,8 @@ func main() {
 		err = serve(os.Args[2:])
 	case "reveal":
 		err = revealCmd(os.Args[2:])
+	case "kms-setup":
+		err = kmsSetup(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -87,6 +90,8 @@ func serve(args []string) error {
 	idRegistry := fs.String("identity-registry", "", "athenz: identity registry JSON (tenants, ZTS issuers, CA bundles)")
 	ztsCA := fs.String("zts-ca", "", "athenz: CA bundle trusted when fetching ZTS JWKS")
 	namespace := fs.String("namespace", "dev", "athenz: SPIFFE namespace of callers")
+	kmsRegion := fs.String("kms-region", "", "athenz: AWS region of the KMS keys named in tenants' kms.json")
+	kmsEndpoint := fs.String("kms-endpoint", "", "athenz: KMS endpoint override (emulator only)")
 	// both
 	auditPath := fs.String("audit", "", "audit log (JSONL); empty = stdout")
 	rate := fs.Int("rate", 30, "reveals per minute per principal")
@@ -135,7 +140,15 @@ func serve(args []string) error {
 		srv = NewDevServer(t, policy, audit, limiter)
 		banner = "DEV detokenizer (static keys, header identity: not for production)"
 	case "athenz":
-		tenants, err := LoadTenants(*tenantsDir)
+		var api kmskeys.API
+		if *kmsRegion != "" {
+			c, err := newKMS(*kmsRegion, *kmsEndpoint)
+			if err != nil {
+				return err
+			}
+			api = c
+		}
+		tenants, err := LoadTenants(*tenantsDir, api)
 		if err != nil {
 			return err
 		}
@@ -154,7 +167,7 @@ func serve(args []string) error {
 		}
 		// The handshake only requires a client certificate; athenz.Verifier verifies the chain
 		// against the caller's tenant bundle, together with the bound token, on every request.
-		tlsConfig = &tls.Config{Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAnyClientCert, MinVersion: tls.VersionTLS12}
+		tlsConfig = pqTLS(&tls.Config{Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAnyClientCert})
 		srv = NewAthenzServer(tenants, auth, RoleAuthorizer{Roles: DefaultRoles}, audit, limiter)
 		banner = fmt.Sprintf("detokenizer (athenz mode, %d tenants)", len(tenants))
 	default:

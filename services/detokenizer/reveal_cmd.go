@@ -78,8 +78,8 @@ func revealCmd(args []string) error {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(*endpoint, "/")+"/v1/reveal", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+at.Value)
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12,
-		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return cert() }}}}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: pqTLS(&tls.Config{RootCAs: roots,
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return cert() }})}}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

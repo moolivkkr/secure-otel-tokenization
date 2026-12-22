@@ -268,4 +268,6 @@ func TestValidate(t *testing.T) {
 	}
 }
 
-func tlsRequireClientCert() *tls.Config { return &tls.Config{ClientAuth: tls.RequireAnyClientCert} }
+func tlsRequireClientCert() *tls.Config {
+	return &tls.Config{ClientAuth: tls.RequireAnyClientCert, MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024}}
+}

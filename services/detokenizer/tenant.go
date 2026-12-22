@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 
+	"github.com/moolivkkr/opentelemetry-custom/internal/kmskeys"
 	"github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto"
 )
 
@@ -19,9 +23,14 @@ type Tenant struct {
 	Agent    map[string]tokencrypto.AgentClassKey // per class (latest version): served by GET /v1/keys
 }
 
-// LoadTenant reads <dir>/service.json (required), <dir>/agent.json (optional; needed for
-// GET /v1/keys) and opens <dir>/registry.jsonl.
-func LoadTenant(name, dir string) (*Tenant, error) {
+// LoadTenant opens <dir>/registry.jsonl and loads the tenant's keys from one of:
+//   - <dir>/kms.json: reveal private keys held in AWS KMS (production); public and index keys are
+//     served from KMS too, so no key material is on disk;
+//   - <dir>/service.json (+ optional agent.json): static key files, dev only.
+func LoadTenant(name, dir string, api kmskeys.API) (*Tenant, error) {
+	if _, err := os.Stat(filepath.Join(dir, "kms.json")); err == nil {
+		return loadKMSTenant(name, dir, api)
+	}
 	op, err := tokencrypto.LoadServiceKeys(filepath.Join(dir, "service.json"))
 	if err != nil {
 		return nil, fmt.Errorf("tenant %s: %w", name, err)
@@ -43,7 +52,7 @@ func LoadTenant(name, dir string) (*Tenant, error) {
 }
 
 // LoadTenants loads every subdirectory of dir as a tenant named after it.
-func LoadTenants(dir string) (map[string]*Tenant, error) {
+func LoadTenants(dir string, api kmskeys.API) (map[string]*Tenant, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -53,7 +62,7 @@ func LoadTenants(dir string) (map[string]*Tenant, error) {
 		if !e.IsDir() {
 			continue
 		}
-		t, err := LoadTenant(e.Name(), filepath.Join(dir, e.Name()))
+		t, err := LoadTenant(e.Name(), filepath.Join(dir, e.Name()), api)
 		if err != nil {
 			return nil, err
 		}
@@ -66,3 +75,36 @@ func LoadTenants(dir string) (map[string]*Tenant, error) {
 }
 
 func (t *Tenant) Close() error { return t.Registry.Close() }
+
+func loadKMSTenant(name, dir string, api kmskeys.API) (*Tenant, error) {
+	if api == nil {
+		return nil, fmt.Errorf("tenant %s uses kms.json but no KMS client is configured (-kms-region)", name)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "kms.json"))
+	if err != nil {
+		return nil, err
+	}
+	var cfg kmskeys.Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("tenant %s kms.json: %w", name, err)
+	}
+	loaded, err := kmskeys.Load(context.Background(), api, &cfg)
+	if err != nil {
+		return nil, fmt.Errorf("tenant %s: %w", name, err)
+	}
+	reg, err := OpenRegistry(filepath.Join(dir, "registry.jsonl"))
+	if err != nil {
+		return nil, fmt.Errorf("tenant %s: %w", name, err)
+	}
+	t := &Tenant{Name: name, Opener: tokencrypto.NewOpener(), Registry: reg, Agent: map[string]tokencrypto.AgentClassKey{}}
+	for _, l := range loaded {
+		if l.StandIn {
+			log.Printf("WARNING tenant %s class %s: ML-KEM half is a software stand-in on disk (dev only)", name, l.Class)
+		}
+		t.Opener.AddKey(l.Class, l.Version, l.Private)
+		if cur, ok := t.Agent[l.Class]; !ok || l.Version > cur.Version {
+			t.Agent[l.Class] = tokencrypto.AgentClassKey{Class: l.Class, Version: l.Version, KEM: l.KEM, Public: l.Public, Index: l.Index}
+		}
+	}
+	return t, nil
+}

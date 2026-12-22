@@ -29,6 +29,8 @@ import (
 	"github.com/vertix/identity-platform/identity/principal"
 	"github.com/vertix/identity-platform/identity/registry"
 
+	"github.com/moolivkkr/opentelemetry-custom/internal/kmskeys"
+	"github.com/moolivkkr/opentelemetry-custom/internal/kmskeys/kmsfake"
 	"github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto"
 )
 
@@ -117,12 +119,19 @@ type athenzEnv struct {
 	ca    map[string]*testCA
 	audit *bytes.Buffer
 	agent map[string]map[string]*tokencrypto.ClassKeys // tenant -> class -> keys (as served)
+	kms   *kmsfake.KMS
 }
 
-func newAthenzEnv(t *testing.T) *athenzEnv {
+func newAthenzEnv(t *testing.T) *athenzEnv { return newAthenzEnvWith(t, false) }
+
+// newAthenzEnvWith builds the environment; withKMS puts tenant acme's reveal keys in (fake) KMS
+// (kms.json) instead of service.json.
+func newAthenzEnvWith(t *testing.T, withKMS bool) *athenzEnv {
 	zkey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	e := &athenzEnv{zts: &fakeZTS{key: zkey}, ca: map[string]*testCA{}, audit: &bytes.Buffer{}}
 	dir := t.TempDir()
+	fake := kmsfake.New()
+	e.kms = fake
 	var cfg registry.Config
 	for _, tenant := range []string{"acme", "beta"} {
 		ca := newTestCA(t, tenant+" ca")
@@ -136,6 +145,14 @@ func newAthenzEnv(t *testing.T) *athenzEnv {
 		if err := os.MkdirAll(td, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		if withKMS && tenant == "acme" {
+			kc, err := kmskeys.Provision(context.Background(), fake, tenant, []string{"card", "email"}, 1, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = tokencrypto.WriteJSON(filepath.Join(td, "kms.json"), kc)
+			continue
+		}
 		a, s, err := tokencrypto.GenerateKeysets([]string{"card", "email"}, 1)
 		if err != nil {
 			t.Fatal(err)
@@ -148,7 +165,7 @@ func newAthenzEnv(t *testing.T) *athenzEnv {
 	if err := os.WriteFile(regPath, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	tenants, err := LoadTenants(filepath.Join(dir, "tenants"))
+	tenants, err := LoadTenants(filepath.Join(dir, "tenants"), fake)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +175,7 @@ func newAthenzEnv(t *testing.T) *athenzEnv {
 	}
 	s := NewAthenzServer(tenants, auth, RoleAuthorizer{Roles: DefaultRoles}, NewAuditor(e.audit), NewRateLimiter(1000))
 	e.srv = httptest.NewUnstartedServer(s.Handler())
-	e.srv.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
+	e.srv.TLS = pqTLS(&tls.Config{ClientAuth: tls.RequireAnyClientCert})
 	e.srv.StartTLS()
 	t.Cleanup(e.srv.Close)
 	return e
@@ -170,7 +187,7 @@ type caller struct {
 }
 
 func (e *athenzEnv) do(t *testing.T, c caller, method, path string, body any) (int, []byte) {
-	tlsCfg := &tls.Config{RootCAs: e.srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs}
+	tlsCfg := pqTLS(&tls.Config{RootCAs: e.srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs})
 	if c.cert != nil {
 		tlsCfg.Certificates = []tls.Certificate{*c.cert}
 	}
@@ -191,6 +208,9 @@ func (e *athenzEnv) do(t *testing.T, c caller, method, path string, body any) (i
 		return 0, []byte(err.Error())
 	}
 	defer resp.Body.Close()
+	if resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 || resp.TLS.CurveID != tls.SecP384r1MLKEM1024 {
+		t.Errorf("connection not TLS 1.3 with SecP384r1MLKEM1024: %+v", resp.TLS)
+	}
 	var buf bytes.Buffer
 	_, _ = buf.ReadFrom(resp.Body)
 	return resp.StatusCode, buf.Bytes()
@@ -231,8 +251,19 @@ func (k *athenzKeys) RegisterDEK(_ context.Context, w tokencrypto.WrappedDEK) er
 	return nil
 }
 
-func TestAthenzModeEndToEnd(t *testing.T) {
-	e := newAthenzEnv(t)
+func TestAthenzModeEndToEnd(t *testing.T) { athenzEndToEnd(t, newAthenzEnv(t)) }
+
+// The same flow with tenant acme's reveal keys in KMS: unwrapping calls KMS Decapsulate and
+// DeriveSharedSecret once per data key.
+func TestAthenzModeEndToEndKMS(t *testing.T) {
+	e := newAthenzEnvWith(t, true)
+	athenzEndToEnd(t, e)
+	if e.kms.Calls("Decapsulate") == 0 || e.kms.Calls("DeriveSharedSecret") == 0 {
+		t.Fatalf("reveal did not go through KMS: Decapsulate %d, DeriveSharedSecret %d", e.kms.Calls("Decapsulate"), e.kms.Calls("DeriveSharedSecret"))
+	}
+}
+
+func athenzEndToEnd(t *testing.T, e *athenzEnv) {
 	agentCert := e.ca["acme"].workload(t, "acme", "cyber-otel", "m1-abc")
 	agent := caller{&agentCert, e.zts.token(t, "acme", "acme.cyber-otel", []string{"otel-producers"}, agentCert.Leaf, time.Hour)}
 	analystCert := e.ca["acme"].workload(t, "acme", "analyst", "ws-analyst-1")
@@ -315,6 +346,25 @@ func TestAthenzModeRejections(t *testing.T) {
 		}
 		if c.want != 200 && strings.Contains(string(body), "4111") {
 			t.Errorf("%s: response leaks the value", c.name)
+		}
+	}
+}
+
+// A peer that cannot negotiate TLS 1.3 with SecP384r1MLKEM1024 is refused, not downgraded.
+func TestTLSRefusesClassicalOrOldPeers(t *testing.T) {
+	e := newAthenzEnv(t)
+	roots := e.srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	for name, cfg := range map[string]*tls.Config{
+		"TLS 1.2 only":          {RootCAs: roots, MaxVersion: tls.VersionTLS12},
+		"classical X25519 only": {RootCAs: roots, CurvePreferences: []tls.CurveID{tls.X25519}},
+		"X25519MLKEM768 only":   {RootCAs: roots, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768}},
+		"P-384 without ML-KEM":  {RootCAs: roots, CurvePreferences: []tls.CurveID{tls.CurveP384}},
+	} {
+		c := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}}
+		resp, err := c.Get(e.srv.URL + "/healthz")
+		if err == nil {
+			resp.Body.Close()
+			t.Errorf("%s: connection accepted", name)
 		}
 	}
 }

@@ -4,141 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
-	"crypto/ecdsa"
-	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/x509"
-	"encoding/asn1"
-	"errors"
-	"fmt"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/kms"
-	"github.com/aws/aws-sdk-go-v2/service/kms/types"
-
+	"github.com/moolivkkr/opentelemetry-custom/internal/kmskeys/kmsfake"
 	"github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto"
 )
-
-// fakeKMS performs the real ML-KEM-1024, P-384 ECDH and (toy) symmetric operations in memory, so
-// the code path the real KMS takes is exercised end to end. Private keys never leave it.
-type fakeKMS struct {
-	mu    sync.Mutex
-	n     int
-	mlkem map[string]*mlkem.DecapsulationKey1024
-	ec    map[string]*ecdh.PrivateKey
-	sym   map[string][]byte
-	calls map[string]int
-}
-
-func newFake() *fakeKMS {
-	return &fakeKMS{mlkem: map[string]*mlkem.DecapsulationKey1024{}, ec: map[string]*ecdh.PrivateKey{}, sym: map[string][]byte{}, calls: map[string]int{}}
-}
-
-func (f *fakeKMS) count(op string) { f.mu.Lock(); f.calls[op]++; f.mu.Unlock() }
-
-func (f *fakeKMS) CreateKey(_ context.Context, in *kms.CreateKeyInput, _ ...func(*kms.Options)) (*kms.CreateKeyOutput, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.n++
-	id := fmt.Sprintf("key-%d", f.n)
-	switch in.KeySpec {
-	case types.KeySpecMlKem1024:
-		dk, err := mlkem.GenerateKey1024()
-		if err != nil {
-			return nil, err
-		}
-		f.mlkem[id] = dk
-	case types.KeySpecEccNistP384:
-		k, err := ecdh.P384().GenerateKey(rand.Reader)
-		if err != nil {
-			return nil, err
-		}
-		f.ec[id] = k
-	case types.KeySpecSymmetricDefault:
-		k := make([]byte, 32)
-		rand.Read(k)
-		f.sym[id] = k
-	default:
-		return nil, fmt.Errorf("unsupported %s", in.KeySpec)
-	}
-	return &kms.CreateKeyOutput{KeyMetadata: &types.KeyMetadata{KeyId: aws.String(id)}}, nil
-}
-
-func ctxString(m map[string]string) string { return fmt.Sprint(m) }
-
-func (f *fakeKMS) GenerateDataKeyWithoutPlaintext(_ context.Context, in *kms.GenerateDataKeyWithoutPlaintextInput, _ ...func(*kms.Options)) (*kms.GenerateDataKeyWithoutPlaintextOutput, error) {
-	pt := make([]byte, *in.NumberOfBytes)
-	rand.Read(pt)
-	// Toy "ciphertext": key id | context | plaintext. Good enough to check the context binding.
-	return &kms.GenerateDataKeyWithoutPlaintextOutput{CiphertextBlob: []byte(*in.KeyId + "|" + ctxString(in.EncryptionContext) + "|" + string(pt))}, nil
-}
-
-func (f *fakeKMS) Decrypt(_ context.Context, in *kms.DecryptInput, _ ...func(*kms.Options)) (*kms.DecryptOutput, error) {
-	f.count("Decrypt")
-	parts := strings.SplitN(string(in.CiphertextBlob), "|", 3)
-	if len(parts) != 3 || parts[0] != *in.KeyId || parts[1] != ctxString(in.EncryptionContext) {
-		return nil, errors.New("InvalidCiphertextException")
-	}
-	return &kms.DecryptOutput{Plaintext: []byte(parts[2])}, nil
-}
-
-func (f *fakeKMS) GetPublicKey(_ context.Context, in *kms.GetPublicKeyInput, _ ...func(*kms.Options)) (*kms.GetPublicKeyOutput, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if dk, ok := f.mlkem[*in.KeyId]; ok {
-		var s spki
-		s.Algorithm.Algorithm = oidMLKEM1024
-		b := dk.EncapsulationKey().Bytes()
-		s.PublicKey = asn1.BitString{Bytes: b, BitLength: 8 * len(b)}
-		der, err := asn1.Marshal(s)
-		if err != nil {
-			return nil, err
-		}
-		return &kms.GetPublicKeyOutput{KeySpec: types.KeySpecMlKem1024, KeyUsage: types.KeyUsageTypeEncapsulateDecapsulate, PublicKey: der}, nil
-	}
-	if k, ok := f.ec[*in.KeyId]; ok {
-		der, err := x509.MarshalPKIXPublicKey(k.PublicKey())
-		if err != nil {
-			return nil, err
-		}
-		return &kms.GetPublicKeyOutput{KeySpec: types.KeySpecEccNistP384, KeyUsage: types.KeyUsageTypeKeyAgreement, PublicKey: der}, nil
-	}
-	return nil, errors.New("NotFoundException")
-}
-
-func (f *fakeKMS) DeriveSharedSecret(_ context.Context, in *kms.DeriveSharedSecretInput, _ ...func(*kms.Options)) (*kms.DeriveSharedSecretOutput, error) {
-	f.count("DeriveSharedSecret")
-	f.mu.Lock()
-	k := f.ec[*in.KeyId]
-	f.mu.Unlock()
-	pk, err := x509.ParsePKIXPublicKey(in.PublicKey)
-	if err != nil {
-		return nil, err
-	}
-	ec, ok := pk.(*ecdsa.PublicKey)
-	if !ok {
-		return nil, fmt.Errorf("peer key %T", pk)
-	}
-	pub, err := ec.ECDH()
-	if err != nil {
-		return nil, err
-	}
-	ss, err := k.ECDH(pub)
-	return &kms.DeriveSharedSecretOutput{SharedSecret: ss}, err
-}
-
-func (f *fakeKMS) Decapsulate(_ context.Context, in *kms.DecapsulateInput, _ ...func(*kms.Options)) (*kms.DecapsulateOutput, error) {
-	f.count("Decapsulate")
-	f.mu.Lock()
-	dk := f.mlkem[*in.KeyId]
-	f.mu.Unlock()
-	ss, err := dk.Decapsulate(in.SharedSecretCiphertextBlob)
-	return &kms.DecapsulateOutput{SharedSecret: ss}, err
-}
 
 // agent is the agent side: it only ever sees public keys and the index key.
 type agent struct {
@@ -146,9 +19,14 @@ type agent struct {
 	reg  map[string]tokencrypto.WrappedDEK
 }
 
-func (a *agent) ClassKeys(_ context.Context, c string) (*tokencrypto.ClassKeys, error) { return a.keys[c], nil }
-func (a *agent) RegisterDEK(_ context.Context, w tokencrypto.WrappedDEK) error         { a.reg[w.ID] = w; return nil }
-func (a *agent) lookup(id string) (tokencrypto.WrappedDEK, bool)                     { w, ok := a.reg[id]; return w, ok }
+func (a *agent) ClassKeys(_ context.Context, c string) (*tokencrypto.ClassKeys, error) {
+	return a.keys[c], nil
+}
+func (a *agent) RegisterDEK(_ context.Context, w tokencrypto.WrappedDEK) error {
+	a.reg[w.ID] = w
+	return nil
+}
+func (a *agent) lookup(id string) (tokencrypto.WrappedDEK, bool) { w, ok := a.reg[id]; return w, ok }
 
 func roundTrip(t *testing.T, api interface {
 	API
@@ -199,19 +77,19 @@ func roundTrip(t *testing.T, api interface {
 // Both private halves in (fake) KMS: one Decapsulate and one DeriveSharedSecret per data key,
 // then the opened key is cached.
 func TestRevealThroughKMS(t *testing.T) {
-	f := newFake()
+	f := kmsfake.New()
 	roundTrip(t, f, "")
-	if f.calls["Decapsulate"] != 2 || f.calls["DeriveSharedSecret"] != 2 {
-		t.Fatalf("KMS calls %v: want one of each per data key (2 classes)", f.calls)
+	if f.Calls("Decapsulate") != 2 || f.Calls("DeriveSharedSecret") != 2 {
+		t.Fatalf("KMS calls %v: want one of each per data key (2 classes)", map[string]int{"Decapsulate": f.Calls("Decapsulate"), "DeriveSharedSecret": f.Calls("DeriveSharedSecret")})
 	}
-	if f.calls["Decrypt"] != 2 {
-		t.Fatalf("index key decrypts %d, want one per class", f.calls["Decrypt"])
+	if f.Calls("Decrypt") != 2 {
+		t.Fatalf("index key decrypts %d, want one per class", f.Calls("Decrypt"))
 	}
 }
 
 // The index key ciphertext is bound to its class: swapping it between classes fails to load.
 func TestIndexKeyBoundToClass(t *testing.T) {
-	f := newFake()
+	f := kmsfake.New()
 	ctx := context.Background()
 	cfg, err := Provision(ctx, f, "acme", []string{"card", "email"}, 1, "")
 	if err != nil {
@@ -225,7 +103,7 @@ func TestIndexKeyBoundToClass(t *testing.T) {
 
 // A key of the wrong type or usage is refused at load.
 func TestWrongKeyRefused(t *testing.T) {
-	f := newFake()
+	f := kmsfake.New()
 	ctx := context.Background()
 	cfg, err := Provision(ctx, f, "acme", []string{"card"}, 1, "")
 	if err != nil {
@@ -239,7 +117,7 @@ func TestWrongKeyRefused(t *testing.T) {
 
 // Another tenant's keys cannot open this tenant's data keys.
 func TestOtherTenantCannotOpen(t *testing.T) {
-	f := newFake()
+	f := kmsfake.New()
 	ag, _, toks := roundTrip(t, f, "")
 	cfg, err := Provision(context.Background(), f, "beta", []string{"card", "email"}, 1, "")
 	if err != nil {

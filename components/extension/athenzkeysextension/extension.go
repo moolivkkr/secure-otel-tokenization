@@ -106,7 +106,8 @@ func (a *athenzKeys) Start(ctx context.Context, _ component.Host) error {
 		return fmt.Errorf("ca_file: %w", err)
 	}
 	a.client = &http.Client{Timeout: a.cfg.Timeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{
-		RootCAs: roots, MinVersion: tls.VersionTLS12,
+		// TLS 1.3 with the hybrid post-quantum key exchange P-384 + ML-KEM-1024, nothing weaker.
+		RootCAs: roots, MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return a.cert() },
 	}}}
 	// Fail at startup, not on the first log record, if identity or authorization is broken.
