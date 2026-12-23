@@ -70,7 +70,8 @@ All three are **dev builds**. They include the `debug` exporter, and the agent b
 - Go 1.26 or later.
 - Network access to the Go module proxy for the first build.
 - `curl` and `python3` for the smoke scripts.
-- For `cyber-otel-dev`, `gateway-dev` and the `live-*` targets: the workload identity components from **identity-platform** and certificates from **pki-platform**, checked out as sibling repositories. The localhost path in section 4 needs neither.
+- The source of **identity-platform**, checked out as a sibling repository: the detokenizer needs it to compile, so the localhost path in section 4 needs it too. The [README](../README.md#get-the-code) has the layout.
+- For the `live-*` targets: also certificates from **pki-platform**, checked out the same way.
 
 ## 4. Try it on localhost
 

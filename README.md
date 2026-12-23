@@ -58,8 +58,7 @@ You do not need AWS, Databricks or LocalStack. In the demo, S3 is a small server
 
 **Read this first: today a new machine cannot be set up from GitHub alone.**
 
-- The Spark part and the demo are on the branch `lakehouse-detok`, which is not on GitHub yet.
-- The build needs the source of `identity-platform`, which exists only as a local repository. Copy it from the machine that has it.
+The build needs the source of `identity-platform`, which exists only as a local repository. Copy it from the machine that has it.
 
 Put both here; one module finds the other by its relative position:
 
