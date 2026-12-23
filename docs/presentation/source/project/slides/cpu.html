@@ -1,45 +1,43 @@
-<section id="cpu" data-transition="fade" style="background:#F7F6F2;color:#14213D;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:32px">
+<section id="cpu" data-transition="fade" style="background:#F7F6F2;color:#14213D;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:22px">
 <p style="font-size:24px;font-weight:600;letter-spacing:3px;text-transform:uppercase;color:#A84A1C">Endpoint resources · CPU</p>
-<h2 style="font-size:64px;font-weight:600;line-height:1.15">Ours stays inside the 5% CPU budget</h2>
-<p style="font-size:24px;color:#3F4A5C">Agent CPU, % of one core at 1,000 logs/s, 2 PII values per record</p>
+<h2 style="font-size:64px;font-weight:600;line-height:1.15">Ours costs 2–8× less CPU per record than OpenTelemetry’s redaction</h2>
+<p style="font-size:24px;color:#3F4A5C">Agent CPU per record, µs, at 2,000 records/s, 2 PII values per record (October runs, PII rules only)</p>
 <div style="display:flex;gap:40px;align-items:center">
-<div style="display:flex;gap:10px;align-items:center"><div style="width:24px;height:24px;background:#8E7CC3;border-radius:4px"></div><p style="font-size:24px">No processing (floor)</p></div>
+<div style="display:flex;gap:10px;align-items:center"><div style="width:24px;height:24px;background:#00A07E;border-radius:4px"></div><p style="font-size:24px">No processing (floor)</p></div>
 <div style="display:flex;gap:10px;align-items:center"><div style="width:24px;height:24px;background:#D2652A;border-radius:4px"></div><p style="font-size:24px">OpenTelemetry redaction (baseline)</p></div>
 <div style="display:flex;gap:10px;align-items:center"><div style="width:24px;height:24px;background:#2A78B8;border-radius:4px"></div><p style="font-size:24px;font-weight:600">Ours: vector engine + tokenization</p></div>
 </div>
-<div style="display:flex;flex-direction:column;gap:24px">
+<div style="display:flex;flex-direction:column;gap:16px">
 <div style="display:flex;gap:24px;align-items:center">
 <p style="width:160px;font-size:32px;font-weight:600">256 B</p>
 <div style="display:flex;flex-direction:column;gap:4px">
-<div style="display:flex;gap:16px;align-items:center"><div style="width:20px;height:30px;background:#8E7CC3;border-radius:0 4px 4px 0"></div><p style="font-size:24px">1.3%</p></div>
-<div style="display:flex;gap:16px;align-items:center"><div style="width:75px;height:30px;background:#D2652A;border-radius:0 4px 4px 0"></div><p style="font-size:24px">5.1%</p></div>
-<div style="display:flex;gap:16px;align-items:center"><div style="width:41px;height:30px;background:#2A78B8;border-radius:0 4px 4px 0"></div><p style="font-size:24px;font-weight:600">2.8%</p></div>
+<div style="display:flex;gap:16px;align-items:center"><div style="width:20px;height:30px;background:#00A07E;border-radius:0 4px 4px 0"></div><p style="font-size:24px">13 µs</p></div>
+<div style="display:flex;gap:16px;align-items:center"><div style="width:75px;height:30px;background:#D2652A;border-radius:0 4px 4px 0"></div><p style="font-size:24px">51 µs</p></div>
+<div style="display:flex;gap:16px;align-items:center"><div style="width:41px;height:30px;background:#2A78B8;border-radius:0 4px 4px 0"></div><p style="font-size:24px;font-weight:600">28 µs</p></div>
 </div>
 </div>
 <div style="display:flex;gap:24px;align-items:center">
 <p style="width:160px;font-size:32px;font-weight:600">1 KiB</p>
 <div style="display:flex;flex-direction:column;gap:4px">
-<div style="display:flex;gap:16px;align-items:center"><div style="width:26px;height:30px;background:#8E7CC3;border-radius:0 4px 4px 0"></div><p style="font-size:24px">1.8%</p></div>
-<div style="display:flex;gap:16px;align-items:center"><div style="width:175px;height:30px;background:#D2652A;border-radius:0 4px 4px 0"></div><p style="font-size:24px">11.8%</p></div>
-<div style="display:flex;gap:16px;align-items:center"><div style="width:51px;height:30px;background:#2A78B8;border-radius:0 4px 4px 0"></div><p style="font-size:24px;font-weight:600">3.4%</p></div>
+<div style="display:flex;gap:16px;align-items:center"><div style="width:26px;height:30px;background:#00A07E;border-radius:0 4px 4px 0"></div><p style="font-size:24px">18 µs</p></div>
+<div style="display:flex;gap:16px;align-items:center"><div style="width:175px;height:30px;background:#D2652A;border-radius:0 4px 4px 0"></div><p style="font-size:24px">118 µs</p></div>
+<div style="display:flex;gap:16px;align-items:center"><div style="width:51px;height:30px;background:#2A78B8;border-radius:0 4px 4px 0"></div><p style="font-size:24px;font-weight:600">34 µs</p></div>
 </div>
 </div>
 <div style="display:flex;gap:24px;align-items:center">
 <p style="width:160px;font-size:32px;font-weight:600">8 KiB</p>
 <div style="display:flex;flex-direction:column;gap:4px">
-<div style="display:flex;gap:16px;align-items:center"><div style="width:47px;height:30px;background:#8E7CC3;border-radius:0 4px 4px 0"></div><p style="font-size:24px">3.2%</p></div>
-<div style="display:flex;gap:16px;align-items:center"><div style="width:1000px;height:30px;background:#D2652A;border-radius:0 4px 4px 0"></div><p style="font-size:24px">67.3%</p></div>
-<div style="display:flex;gap:16px;align-items:center"><div style="width:120px;height:30px;background:#2A78B8;border-radius:0 4px 4px 0"></div><p style="font-size:24px;font-weight:600">8.1%</p></div>
+<div style="display:flex;gap:16px;align-items:center"><div style="width:47px;height:30px;background:#00A07E;border-radius:0 4px 4px 0"></div><p style="font-size:24px">32 µs</p></div>
+<div style="display:flex;gap:16px;align-items:center"><div style="width:1000px;height:30px;background:#D2652A;border-radius:0 4px 4px 0"></div><p style="font-size:24px">673 µs</p></div>
+<div style="display:flex;gap:16px;align-items:center"><div style="width:120px;height:30px;background:#2A78B8;border-radius:0 4px 4px 0"></div><p style="font-size:24px;font-weight:600">81 µs</p></div>
 </div>
 </div>
 </div>
-<p style="font-size:24px;line-height:1.45;color:#14213D;background:#E3EBF4;padding:20px 28px;border-radius:12px;border-left:8px solid #2A78B8"><b>Budget: 5% of total CPU at peak.</b> On a 2-vCPU EC2 instance that is 10% of one core. Ours peaks at 8.1% here, inside it; the OpenTelemetry baseline reaches 67%.</p>
-<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 13 · make load-e2e, development environment, 1-minute runs at 2,000 records/s, scaled to 1,000 logs/s</p>
-<aside>KEY MESSAGE: Ours stays inside the 5% CPU budget at every record size. OpenTelemetry’s default redaction climbs to two-thirds of a core.
-• Purple is the floor: what any collector pays just to forward.
-• Orange is the baseline, OpenTelemetry’s redaction processor. It grows with record size because it runs every regex over every byte.
-• Blue is ours and barely moves: 2.8%, then 3.4%, then 8.1% of one core.
-• Translate to the budget: on a 2-vCPU instance, 5% of total CPU is 10% of one core. Our worst case here, 8 KiB records, is 8.1% of one core, or about 4% of the instance. A typical 1 KiB record is about 1.7%. Larger instances give even more headroom.
-• The money shot is 8 KiB: 67% vs 8% of a core, 8× less, and ours is reversible.
-IF ASKED about method: measured at 2,000 records/s from process CPU time in the development environment, scaled to 1,000 logs/s; about ±10% run-to-run noise. The test plan repeats it on target EC2 instances at peak rates.</aside>
+<p style="font-size:24px;line-height:1.45;color:#14213D;background:#E3EBF4;padding:20px 28px;border-radius:12px;border-left:8px solid #2A78B8"><b>Per record, ours is 2–8× cheaper,</b> and the gap grows with record size. What that means against the 5% budget is measured directly, at the target rate, on slide 28.</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 34 · make load-e2e, October 2026, 1-minute runs at 2,000 records/s</p>
+<aside>KEY MESSAGE: Per record, ours costs 2–8× less CPU than OpenTelemetry’s default redaction, and the gap grows with record size.
+- Green is the floor: what any collector pays just to forward. Orange is OpenTelemetry’s redaction processor; blue is ours.
+- The baseline grows with record size because it runs every regex over every byte; ours barely moves.
+- 8 KiB is the money shot: 673 µs against 81 µs per record, about 8× less, and ours is reversible.
+- These are per-record costs at 2,000 records/s. The earlier version of this slide halved them to estimate 1,000 logs/s; the December matrix showed that understates the cost, because part of the agent’s CPU is per request, not per record. Slide 28 has the direct measurement.</aside>
 </section>

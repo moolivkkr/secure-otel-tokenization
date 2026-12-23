@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Add the appendix "lakehouse demo" to the December deck: the data, the live run-through with links, and the metrics.
+"""Rebuild the appendix "lakehouse demo" of the deck: the data, the live run-through with links, and the metrics.
 
     scripts/build-deck-demo.py [deck project dir]     needs PyYAML (/usr/bin/python3 on the Mac has it)
 
-Runs after build-deck-v2.py, and again after each run of it. Numbers come from lakehouse/demo/results, the tables from
+Replaces the appendix slides in docs/presentation/source; the other slides are edited there by hand. Numbers come from lakehouse/demo/results, the tables from
 lakehouse/datasets. The links hold no access token: `demo.sh present` signs the browser in, and then they work.
 """
 import glob
@@ -18,7 +18,7 @@ import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEMO = os.path.join(ROOT, "lakehouse", "demo")
-OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "docs", "presentation", "v2", "source", "project")
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "docs", "presentation", "source", "project")
 DAY = "2026-12-23"
 PORT = {"endpoint": 18810, "payments": 18812}
 E = html.escape

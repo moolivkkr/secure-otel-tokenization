@@ -4,7 +4,7 @@
 <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:24px">
 <div style="display:flex;flex-direction:column;gap:12px;background:#FDFCFA;padding:32px;border:1px solid #DDD9CF;border-top:8px solid #2A78B8;border-radius:12px">
 <h3 style="font-size:32px;font-weight:600;line-height:1.2">1 · EC2 validation</h3>
-<p style="font-size:24px;line-height:1.45;color:#3F4A5C">Load matrix on target EC2 instance types at peak rates, reading files; identity-agent steady state</p>
+<p style="font-size:24px;line-height:1.45;color:#3F4A5C">Matrix on target EC2 instance types at peak rates, reading files; cut the per-request floor and the 8 KiB cost to fit 5%</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:12px;background:#FDFCFA;padding:32px;border:1px solid #DDD9CF;border-top:8px solid #2A78B8;border-radius:12px">
 <h3 style="font-size:32px;font-weight:600;line-height:1.2">2 · Production builds</h3>
@@ -27,9 +27,9 @@
 <p style="font-size:24px;line-height:1.45;color:#3F4A5C">Index for SSN and phone; signed key sets; production certificate lifetime</p>
 </div>
 </div>
-<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 18</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 39</p>
 <aside>KEY MESSAGE: Six steps to production, and three decisions we need from this room.
-• First priority: the load matrix on target EC2 instance types at peak rates, including identity-agent at steady state.
+• First priority: the matrix on target EC2 instance types at peak rates, reading files rather than OTLP requests, which tests the per-request floor directly. Then the 8 KiB scanning cost.
 • Then production builds, the key store, the two deployment targets, and a soak test across a real 4-hour key rotation.
 • THE ASK, card 6:
   1. Do analysts need to search by SSN or phone? If not, we turn that index off and remove the main residual risk.

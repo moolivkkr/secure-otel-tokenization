@@ -1,26 +1,25 @@
 <section id="endpoint" data-transition="fade" style="background:#1F5F94;color:#F7F6F2;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:48px">
 <p style="font-size:24px;font-weight:600;letter-spacing:3px;text-transform:uppercase;color:#F6C7A6">Endpoint resource utilization · cyber-agent</p>
-<h2 style="font-size:64px;font-weight:600;line-height:1.15;width:1500px">Tokenizing costs the endpoint less than OpenTelemetry’s default redaction</h2>
+<h2 style="font-size:64px;font-weight:600;line-height:1.15;width:1500px">Tokenizing adds 2.1 points to what forwarding already costs</h2>
 <div style="display:flex;gap:32px">
 <div style="flex:1;display:flex;flex-direction:column;gap:8px;border-top:2px solid #9CC7EC;padding:24px 0 0 0">
-<p style="font-size:96px;font-weight:600;line-height:1.05">3.4%</p>
-<p style="font-size:24px;line-height:1.45;color:#DCE7F2">of one core at 1,000 logs/s (1 KiB, 2 PII, full auth): 1.7% of a 2-vCPU instance, inside the 5% budget</p>
+<p style="font-size:96px;font-weight:600;line-height:1.05">5.5%</p>
+<p style="font-size:24px;line-height:1.45;color:#DCE7F2">of a 2-vCPU instance at 1,000 logs/s (1 KiB, 2 PII, ours), measured directly; forwarding alone is 3.4%</p>
 </div>
 <div style="flex:1;display:flex;flex-direction:column;gap:8px;border-top:2px solid #9CC7EC;padding:24px 0 0 0">
-<p style="font-size:96px;font-weight:600;line-height:1.05">63 MiB</p>
-<p style="font-size:24px;line-height:1.45;color:#DCE7F2">peak memory in that run; forwarding alone peaked at 67 MiB</p>
+<p style="font-size:96px;font-weight:600;line-height:1.05">49 MiB</p>
+<p style="font-size:24px;line-height:1.45;color:#DCE7F2">peak memory in that run; forwarding alone peaked at 46 MiB</p>
 </div>
 <div style="flex:1;display:flex;flex-direction:column;gap:8px;border-top:2px solid #9CC7EC;padding:24px 0 0 0">
-<p style="font-size:96px;font-weight:600;line-height:1.05">65 ms</p>
-<p style="font-size:24px;line-height:1.45;color:#DCE7F2">agent start to healthy, including key fetch and data-key registration</p>
+<p style="font-size:96px;font-weight:600;line-height:1.05">226 ms</p>
+<p style="font-size:24px;line-height:1.45;color:#DCE7F2">container start to ready, including key fetch and data-key registration (median)</p>
 </div>
 </div>
-<p style="font-size:32px;line-height:1.4;color:#F7F6F2">End-to-end latency did not change: p50 208–306 ms in every configuration, set by batching at two hops.</p>
-<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#C9D8E8">Secure telemetry tokenization · 12 · Development-environment measurements; confirmation on target EC2 instances is part of the test plan</p>
-<aside>KEY MESSAGE: Endpoint owners won’t notice it: well inside the 5% CPU budget, 63 MiB, no added latency.
-• Pause here. This is the answer to “what will it do to my machine?”
-• 3.4% of one core at 1,000 logs/s, with full mTLS and bound tokens switched on. On a 2-vCPU EC2 instance that’s 1.7% of total CPU, against a 5% peak budget.
-• 63 MiB peak memory, about the same as an agent that only forwards (67 MiB).
-• 65 ms to start, and end-to-end latency unchanged.
-• Where these come from: the development environment. Running the same matrix on the target EC2 instance types is the first item in the test plan.</aside>
+<p style="font-size:32px;line-height:1.4;color:#F7F6F2">Latency did not change: p99 201–572 ms in every configuration, set by the batch processor’s timeout.</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#C9D8E8">Secure telemetry tokenization · 33 · CPU-limited Linux container, December 2026 matrix; target EC2 instances are in the test plan</p>
+<aside>KEY MESSAGE: At 1,000 logs/s on 2 vCPU the agent uses 5.5% of total CPU; 3.4 points of that is forwarding, which any collector pays.
+- This replaces the October figure of 1.7%, which halved a 2,000 records/s measurement. Measured directly at 1,000 logs/s the forwarding floor is higher, because the agent pays per request as well as per record; the load generator sends 100 requests a second.
+- Tokenization itself adds 2.1 points. That is the part this project controls; the floor is the next thing to cut.
+- Memory 49 MiB peak, against 46 MiB forwarding only. Startup about 226 ms to ready, including key fetch.
+- Measured in a CPU-limited container; running the same matrix on target EC2 instance types is the first item in the test plan.</aside>
 </section>

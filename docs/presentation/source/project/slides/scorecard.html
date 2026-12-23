@@ -7,15 +7,15 @@
 <tr style="background:#ECEAE3"><td>Exact reveal</td><td>Original returned</td><td>3,000 of 3,000; 20.7M fuzz inputs</td><td style="color:#1F5F94"><b>Met</b></td></tr>
 <tr style="background:#FDFCFA"><td>Redaction latency, NFR-PERF-03</td><td>p99 ≤ 10 µs, 1 KiB, 200 rules</td><td>7.4 µs clean; 8.5 µs at 5% PII</td><td style="color:#1F5F94"><b>Met</b></td></tr>
 <tr style="background:#ECEAE3"><td>No loss on rotation, NFR-REL-01</td><td>0 lost</td><td>15,002 of 15,002</td><td style="color:#1F5F94"><b>Met</b></td></tr>
-<tr style="background:#FDFCFA"><td>Agent CPU</td><td>≤ 5% of total CPU at peak</td><td>1.7% of 2 vCPUs (3.4% of one core) at 1,000 logs/s</td><td style="color:#1F5F94"><b>Within budget</b> · EC2 run in test plan</td></tr>
+<tr style="background:#ECEAE3"><td>No false tokens on look-alikes</td><td>Look-alikes unchanged</td><td>9,534,220 of 9,534,220 in 99 matrix runs</td><td style="color:#1F5F94"><b>Met</b></td></tr>
+<tr style="background:#FDFCFA"><td>Agent CPU</td><td>≤ 5% of total CPU at peak</td><td>5.5% of 2 vCPUs at 1,000 logs/s; forwarding alone 3.4%</td><td style="color:#1F5F94"><b>At the line</b> · cut per-request cost; EC2 run in test plan</td></tr>
 <tr style="background:#ECEAE3"><td>Gateway throughput, NFR-PERF-02</td><td>50,000 records/s per replica</td><td>≈ 88,000/s per core, extrapolated</td><td style="color:#6B57A8"><b>Load test in test plan</b></td></tr>
-<tr style="background:#FDFCFA"><td>No keys on disk, NFR-SEC-01</td><td>None</td><td>By design outside dev builds</td><td style="color:#6B57A8"><b>Key store in test plan</b></td></tr>
+<tr style="background:#FDFCFA"><td>No keys on disk, NFR-SEC-01</td><td>None</td><td>Reveal keys in AWS KMS; agents memory only</td><td style="color:#6B57A8"><b>Built</b> · AWS check in test plan</td></tr>
 </table>
-<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 17 · 45 load runs, zero records lost; raw results in docs/results/2026-10-16</p>
-<aside>KEY MESSAGE: Every security and correctness requirement is met, CPU is within budget, and the rest is scheduled in the wider test plan.
-• Four met outright: no leaks, exact reveal, latency and zero loss on rotation. Each is backed by a test that would fail if it broke.
-• Agent CPU is within the 5% peak budget: 1.7% of a 2-vCPU instance for a typical record. The test plan confirms it on target EC2 instances.
-• Gateway throughput extrapolates to about 88,000 records/s per core, against a 50,000 target. The load test is in the plan.
-• No keys on disk is met by design for production builds; provisioning the key store is in the plan.
-• None of these questions the design. They’re confirmation and provisioning steps.</aside>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6475">Secure telemetry tokenization · 38 · 45 October load runs and 99 December matrix runs, zero records lost; raw results in docs/results</p>
+<aside>KEY MESSAGE: Every security and correctness requirement is met, look-alikes are left alone, and CPU sits at the 5% line for typical records.
+- Met outright: no leaks, exact reveal, latency, zero loss on rotation, and no false tokens on the seven look-alike kinds.
+- Agent CPU: 5.5% of a 2-vCPU instance at 1,000 logs/s, measured directly, against 5%. 3.4 points of it is forwarding; the work is to cut that per-request floor and confirm on target EC2 instances.
+- Gateway throughput extrapolates to about 88,000 records/s per core, against a 50,000 target. The load test is in the plan.
+- No keys on disk: the reveal private keys are now AWS KMS keys and index keys are stored only as KMS ciphertext; agents hold keys in memory only. The unwrap is tested against an in-memory KMS; confirming it in AWS is in the test plan. The October version of this row said ‘met by design’; that overstated it, because the service loaded private keys from files.</aside>
 </section>
