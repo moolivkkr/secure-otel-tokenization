@@ -37,6 +37,6 @@ require (
 
 replace github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto => ../../internal/tokencrypto
 
-replace github.com/vertix/identity-platform/identity => ../../../../identity-platform/identity
+replace github.com/vertix/identity-platform/identity => ../../third_party/identity-platform/identity
 
 replace github.com/moolivkkr/opentelemetry-custom/internal/kmskeys => ../../internal/kmskeys

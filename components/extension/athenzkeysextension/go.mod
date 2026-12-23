@@ -82,4 +82,4 @@ require (
 
 replace github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto => ../../../internal/tokencrypto
 
-replace github.com/vertix/identity-platform/identity => /Users/kishoremooli/development/identity-platform/identity
+replace github.com/vertix/identity-platform/identity => ../../../third_party/identity-platform/identity

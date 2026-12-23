@@ -20,7 +20,7 @@ This project keeps personal data and secrets out of logs, traces and metrics, an
 
 The collector can also send to a gateway and other destinations instead of S3: see the [user guide](docs/user-guide.md).
 
-**Contents:** [Results](#results-at-a-glance) · [What you need](#what-you-need) · [Get the code](#get-the-code) · [Compile](#compile) · [Test](#test) · [Run the demo](#run-the-demo) · [Reveal values in Spark](#reveal-values-in-spark) · [Your own logs](#use-it-for-your-own-logs) · [Databricks](#databricks) · [Troubleshooting](#troubleshooting) · [Not tested](#not-tested) · [Repository layout](#repository-layout) · [Further reading](#further-reading)
+**Contents:** [Results](#results-at-a-glance) · [What you need](#what-you-need) · [Install on a Mac](#install-on-a-mac) · [Compile](#compile) · [Test](#test) · [Run the demo](#run-the-demo) · [Reveal values in Spark](#reveal-values-in-spark) · [Your own logs](#use-it-for-your-own-logs) · [Databricks](#databricks) · [Troubleshooting](#troubleshooting) · [Not tested](#not-tested) · [Repository layout](#repository-layout) · [Further reading](#further-reading)
 
 ## Results at a glance
 
@@ -48,42 +48,40 @@ Sources: [October](docs/results/2026-10-16), [December load matrix](docs/results
 | Go 1.26 or later (used: 1.27.1) | Compiling. The first build downloads modules |
 | Docker Desktop with Compose, running | S3 and Spark. **Give it 16 GB of memory** for the demo: one load job may use 12 GB. The tests ran with 31 GB; less than 16 GB was not tried |
 | Xcode Command Line Tools | `make`, `git` and `/usr/bin/python3` |
-| PyYAML for `/usr/bin/python3` | The scripts call exactly this Python, and macOS does not include PyYAML: `/usr/bin/python3 -m pip install --user pyyaml` |
+| PyYAML for `/usr/bin/python3` | The scripts call exactly this Python, and macOS does not include PyYAML. `install.sh` adds it; by hand: `/usr/bin/python3 -m pip install --user pyyaml==6.0.3` |
 | Disk | About 4 GB for the images, plus the data: about 11 GB for the full demo (5.5 GB tables, 5.3 GB generated source files), far less with 50,000 rows |
-| The `identity-platform` source code | See the next section |
 
 You do not need AWS, Databricks or LocalStack. In the demo, S3 is a small server in Docker (VersityGW), and the KMS and the identity service are local programs built from this repository.
 
-## Get the code
-
-**Read this first: today a new machine cannot be set up from GitHub alone.**
-
-The build needs the source of `identity-platform`, which exists only as a local repository. Copy it from the machine that has it.
-
-Put both here; one module finds the other by its relative position:
-
-```
-~/development/opentelemetry/custom       this repository
-~/development/identity-platform          the identity code
-```
-
-Five files contain the full path of the original machine. On any other machine, change it (from the root of this repository):
+## Install on a Mac
 
 ```sh
-perl -pi -e "s#/Users/kishoremooli/development/identity-platform#$HOME/development/identity-platform#g" \
-  distributions/{lakehouse-dev,cyber-otel-dev,gateway-dev}/manifest.yaml \
-  components/extension/athenzkeysextension/go.mod test/idperf/go.mod
+git clone https://github.com/moolivkkr/secure-otel-tokenization.git
+cd secure-otel-tokenization
+./install.sh --check      # what is missing on this Mac; changes nothing
+./install.sh              # compile, load 50,000 rows per data set, check them, open the notebooks
 ```
+
+The repository is private, so `git clone` needs your GitHub sign-in. Start Docker Desktop first.
+
+| Option | |
+| --- | --- |
+| `--rows 1000000` | The full-size demo |
+| `--no-open` | Everything except opening the notebooks |
+
+If there is a demo already, the script starts it and does not replace its data. The only thing it adds outside this folder, apart from the download caches of Go and Docker, is PyYAML in your own Python folder.
+
+The rest of this page explains the single steps.
 
 ## Compile
 
 ```sh
-make build-lakehouse-dev detokenizer kmslocal ztslocal identity-agent
+make lakehouse-programs
 ```
 
-This puts five programs in `_build/`: the collector, the detokenizer, the local KMS, the local identity service and the identity agent. It took 28 seconds with empty caches. If `identity-platform` is somewhere else, add `IDENTITY_PLATFORM=/path/to/identity-platform/identity`; `services/detokenizer/go.mod` and the five files above then need the new path too.
+This puts five programs in `_build/`: the collector, the detokenizer, the local KMS, the local identity service and the identity agent. It took 28 seconds with empty caches. Compile again after every change to the Go code. The demo does not do it for you.
 
-Compile again after every change to the Go code. The demo does not do it for you.
+The code for workload identity comes from another repository, `identity-platform`. The part that is needed here is copied into [`third_party/identity-platform`](third_party/identity-platform/README.md), so you do not need that repository. `scripts/sync-identity-platform.sh` takes over a newer version.
 
 ## Test
 
@@ -101,7 +99,7 @@ On 23 December 2026 `make lakehouse-e2e` was run from a clean copy: 133 passed, 
 
 The demo has two data sets, endpoint security and payments. Each hides one incident, and prepared queries follow it. All data is synthetic.
 
-Start Docker Desktop, [compile](#compile), then:
+`./install.sh` does all of this. Step by step: start Docker Desktop, [compile](#compile), then:
 
 ```sh
 cd lakehouse/demo
@@ -209,8 +207,7 @@ Rules find values, they do not understand text. A city or person named only in f
 
 | What you see | What to do |
 | --- | --- |
-| `No module named 'yaml'` | `/usr/bin/python3 -m pip install --user pyyaml` |
-| The build cannot find `identity-platform` | Change the five paths in [Get the code](#get-the-code), and keep the folder layout shown there |
+| `No module named 'yaml'` | `/usr/bin/python3 -m pip install --user pyyaml==6.0.3`, or `./install.sh` |
 | `make` works but Docker commands fail | Start Docker Desktop and wait until it is ready |
 | `port … is in use` | Another program has that port. The demo uses 18800–18813. Stop that program; if it is an older demo, use its own `./demo.sh down` |
 | `not running: demo.sh up` | `./demo.sh up` |
@@ -248,6 +245,8 @@ This is a proof of concept. The builds here contain development keys and debug o
 | [lakehouse](lakehouse) | Telemetry in Iceberg on S3, with tokens revealed inside a Spark `SELECT` according to the signed-in user |
 | [lakehouse/demo](lakehouse/demo) | The demo: data, prepared queries, notebooks and measurements |
 | [scripts](scripts) | Smoke tests, load tests, report and presentation builders |
+| [install.sh](install.sh) | Sets up the demo on a Mac |
+| [third_party](third_party) | The part of `identity-platform` that is compiled here (a copy) |
 | [test](test) | Integration, comparison, performance and load tests |
 | [docs](docs) | User guide, design documents, presentation, proposals and results |
 

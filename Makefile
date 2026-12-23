@@ -4,7 +4,7 @@ BUILD         := $(CURDIR)/_build
 REDACT        := components/processor/patternredactprocessor
 ENGINE        := internal/patternengine
 
-.PHONY: perf-matrix bench-matrix live-keyoutage test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation loadgen load-e2e idperf perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev kmslocal ztslocal kms-e2e build-lakehouse-dev lakehouse-e2e lakehouse-test
+.PHONY: perf-matrix bench-matrix live-keyoutage test bench bench-processors test-integration compare compare-binary compare-onepass build-cyber-otel-dev build-gateway-dev identity-agent live-athenz live-rotation loadgen load-e2e idperf perf-gate build-redact-dev telemetrygen smoke-redact-dev detokenizer smoke-tokenize-dev kmslocal ztslocal kms-e2e build-lakehouse-dev lakehouse-e2e lakehouse-test lakehouse-programs
 
 test:
 	cd $(ENGINE) && go test -race -cover ./...
@@ -75,7 +75,8 @@ build-cyber-otel-dev:
 	mkdir -p $(BUILD)
 	cd distributions/cyber-otel-dev && go run go.opentelemetry.io/collector/cmd/builder@$(OCB_VERSION) --config manifest.yaml
 
-IDENTITY_PLATFORM ?= $(HOME)/development/identity-platform/identity
+# The copy in this repository (scripts/sync-identity-platform.sh), or another checkout.
+IDENTITY_PLATFORM ?= $(CURDIR)/third_party/identity-platform/identity
 identity-agent:
 	cd $(IDENTITY_PLATFORM) && go build -o $(BUILD)/identity-agent ./cmd/identity-agent
 
@@ -125,8 +126,11 @@ build-lakehouse-dev:
 	mkdir -p $(BUILD)
 	cd distributions/lakehouse-dev && go run go.opentelemetry.io/collector/cmd/builder@$(OCB_VERSION) --config manifest.yaml
 
+# The five programs that the demo and lakehouse-e2e run.
+lakehouse-programs: build-lakehouse-dev detokenizer kmslocal ztslocal identity-agent
+
 # Both datasets end to end with reveal keys in kmslocal; needs Docker. ROWS=3000 SEED=42 KEEP=1 to vary.
-lakehouse-e2e: build-lakehouse-dev detokenizer kmslocal ztslocal identity-agent
+lakehouse-e2e: lakehouse-programs
 	lakehouse/test/e2e.sh
 
 # Datasets against their samples, and the generated Databricks SQL against detok.py. No Docker.

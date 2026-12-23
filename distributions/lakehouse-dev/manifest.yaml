@@ -34,4 +34,4 @@ replaces:
   - github.com/moolivkkr/opentelemetry-custom/internal/patternengine => ../../internal/patternengine
   - github.com/moolivkkr/opentelemetry-custom/internal/pdatawalk => ../../internal/pdatawalk
   - github.com/moolivkkr/opentelemetry-custom/internal/tokencrypto => ../../internal/tokencrypto
-  - github.com/vertix/identity-platform/identity => /Users/kishoremooli/development/identity-platform/identity
+  - github.com/vertix/identity-platform/identity => ../../third_party/identity-platform/identity

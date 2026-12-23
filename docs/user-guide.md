@@ -70,8 +70,7 @@ All three are **dev builds**. They include the `debug` exporter, and the agent b
 - Go 1.26 or later.
 - Network access to the Go module proxy for the first build.
 - `curl` and `python3` for the smoke scripts.
-- The source of **identity-platform**, checked out as a sibling repository: the detokenizer needs it to compile, so the localhost path in section 4 needs it too. The [README](../README.md#get-the-code) has the layout.
-- For the `live-*` targets: also certificates from **pki-platform**, checked out the same way.
+- For the `live-*` targets: a reachable Athenz service and certificates from **pki-platform**. The code from **identity-platform** is included in `third_party/`.
 
 ## 4. Try it on localhost
 
