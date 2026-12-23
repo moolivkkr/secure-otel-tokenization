@@ -4,7 +4,7 @@
 name: otel-lakehouse
 
 x-spark: &spark
-  image: otel-lakehouse/spark:dev
+  image: "${LAKE_SPARK_IMAGE:-otel-lakehouse/spark:dev}"
   build: {context: ., dockerfile: Dockerfile}
   profiles: [jobs]           # `docker compose run --rm spark-<tenant> ingest.py ...`; no idle container
   init: true

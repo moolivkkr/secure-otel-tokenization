@@ -34,8 +34,8 @@ def load():
 
 
 class Shell:
-    def __init__(self):
-        self.spark, self.user, self.config, self.queries = session.build("demo"), None, None, load()
+    def __init__(self, conf=None):
+        self.spark, self.user, self.config, self.queries = session.build("demo", conf=conf), None, None, load()
 
     def sign_in(self, user):
         if not re.fullmatch(r"[a-z0-9_-]+", user) or not os.path.isdir(f"/creds/{user}"):

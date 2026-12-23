@@ -12,6 +12,14 @@ All data is synthetic. The people, companies, cards and accounts do not exist.
     demo.sh shell payments
     demo.sh down                 # keeps everything
 
+Or in the browser, as Spark notebooks with the same queries:
+
+    demo.sh notebook             # prints one address per tenant; JupyterLab, on this machine only
+
+Run cells with Shift+Enter; `%%sql alice` at the top of a cell says who asks. The first cell starts Spark. Its own UI, with
+the plan of each query, is on the next port (18811, 18813). The address contains the password: anyone who has it can act
+as the demo users. `demo.sh down` stops the notebooks; changes made in them are not kept.
+
 Or run a whole story without typing: `demo.sh run endpoint`, `demo.sh run payments 02,03`.
 
 - Credentials last 60 minutes, as they would in production. `demo.sh up` renews them, and so does `demo.sh login` in a

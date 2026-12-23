@@ -5,6 +5,7 @@
 #   demo.sh ingest [endpoint|payments ...]  load the tables again from what is on S3 already
 #   demo.sh up | down | status              start or stop it; the data stays
 #   demo.sh shell endpoint|payments         SQL shell with the prepared queries
+#   demo.sh notebook [endpoint|payments]    the same in the browser, as notebooks (default: both)
 #   demo.sh run endpoint|payments [NAME,..] run the prepared queries (default: all)
 #   demo.sh login                           renew the users' credentials (valid for 60 minutes)
 #   demo.sh verify                          compare the loaded data with what was generated
@@ -39,7 +40,22 @@ up() {
   is_up || { platform_stop; platform_start $all; }
   login >"$S/log/login.log" || { tail -3 "$S/log/login.log"; exit 1; }
 }
-down() { platform_stop; "$here/scripts/stack.sh" down >/dev/null 2>&1; }
+notebook_name() { echo "$COMPOSE_PROJECT_NAME-notebook-$1"; }
+notebook_stop() { docker rm -f "$(notebook_name "$1")" >/dev/null 2>&1 || true; rm -f "$S/$1/notebook.url"; }
+notebook() { # JupyterLab and the Spark UI on this machine only; the token in the URL is the password
+  local t="$1" port ui token url; port=$([ "$t" = endpoint ] && echo 18810 || echo 18812); ui=$((port+1))
+  notebook_stop "$t"; token="$(openssl rand -hex 24)"; url="http://localhost:$port/lab/tree/$t.ipynb"
+  JUPYTER_TOKEN="$token" LAKE_SPARK_IMAGE=otel-lakehouse/notebook:dev LAKE_SPARK_MASTER="local[4]" LAKE_SPARK_DRIVER_MEM=2g LAKE_SPARK_MEM=6g \
+    DETOK_URL_ENDPOINT="https://host.docker.internal:$ENDPOINT_PORT" DETOK_URL_PAYMENTS="https://host.docker.internal:$PAYMENTS_PORT" \
+    docker compose -f "$here/compose.yaml" run -d --rm --no-deps --name "$(notebook_name "$t")" -p "127.0.0.1:$port:8888" -p "127.0.0.1:$ui:4040" \
+    -e JUPYTER_TOKEN -e SPARK_UI_PORT="$ui" -v "$demo:/work:ro" -v "$S/creds/$t:/creds:ro" -v "$S/zts/platform-ca.pem:/run/detok-ca.pem:ro" \
+    "spark-$t" /work/notebook/start.py >/dev/null 2>>"$S/log/notebook-$t.log"
+  (umask 077; echo "$url?token=$token" >"$S/$t/notebook.url")
+  for _ in $(seq 60); do curl -sf -o /dev/null "http://localhost:$port/api" && break; sleep 0.5; done
+  curl -sf -o /dev/null "http://localhost:$port/api" || { docker logs "$(notebook_name "$t")" 2>&1 | tail -20; exit 1; }
+  echo "$t notebook:  $(cat "$S/$t/notebook.url")"; echo "$t Spark UI:  http://localhost:$ui/  (after the first cell has run)"
+}
+down() { local t; for t in $all; do notebook_stop "$t"; done; platform_stop; "$here/scripts/stack.sh" down >/dev/null 2>&1; }
 
 collect_one() {
   local t="$1" hp more t0 t1; hp=$([ "$t" = endpoint ] && echo 18805 || echo 18807)
@@ -88,6 +104,10 @@ case "${1:-}" in
   status) is_up && echo "running" || echo "stopped"; du -sh "$S" 2>/dev/null || true; cat "$S"/*/collect.json "$S"/*/ingest.json 2>/dev/null || true ;;
   login) need_up; login ;;
   shell) need_up; job "$2" /work/shell.py ;;
+  notebook)
+    shift; [ $# -gt 0 ] || set -- $all
+    need_up; docker build -q -t otel-lakehouse/notebook:dev "$demo/notebook" >/dev/null
+    for t in "$@"; do notebook "$t"; done ;;
   run) need_up; job "$2" /work/shell.py --run "${3:-all}" ;;
   verify)
     need_up; rc=0
@@ -130,5 +150,5 @@ case "${1:-}" in
     tar -C "$tmp" -xf "$f"; tar -C "$here" -xf "$tmp/state.tar"
     docker volume create --label com.docker.compose.project="$COMPOSE_PROJECT_NAME" --label com.docker.compose.volume=s3 "$volume" >/dev/null
     archive "$tmp" -xf /io/s3.tar -C /data; up; say "restored and running" ;;
-  *) sed -n '2,22p' "$0"; exit 2 ;;
+  *) sed -n '2,23p' "$0"; exit 2 ;;
 esac
