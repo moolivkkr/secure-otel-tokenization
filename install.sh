@@ -48,7 +48,7 @@ elif [ -d lakehouse/.demo ]; then note "an earlier load did not finish: it will 
 else
   busy=""; for p in 18800 18801 18802 18804 18805 18806 18807 18808 18809 18810 18811 18812 18813; do ! nc -z 127.0.0.1 "$p" 2>/dev/null || busy="$busy $p"; done
   [ -z "$busy" ] && ok "ports 18800-18813 are free" || bad "free ports; something is using:$busy"
-  ! docker volume inspect "$volume" >/dev/null 2>&1 || bad "a clean start: the Docker volume $volume holds the data of an earlier demo whose keys (lakehouse/.demo) are gone. Remove the volume if you do not need it"
+  ! docker volume inspect "$volume" >/dev/null 2>&1 || bad "a clean start: the Docker volume $volume has the data of another demo, whose keys are not in this folder. If that demo is in another folder on this Mac, use it there. Remove the volume only if you no longer need its data"
 fi
 if /usr/bin/python3 -c 'import yaml' 2>/dev/null; then ok "PyYAML"
 elif [ -n "$check" ]; then note "PyYAML is not there; ./install.sh adds it"; fi
