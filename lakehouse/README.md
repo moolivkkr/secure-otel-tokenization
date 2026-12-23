@@ -13,7 +13,7 @@ identity service (ZTS). **Not run on Databricks, AWS or a real Athenz.** For Dat
 
 ## Run it
 
-Needs Docker, Go and, on macOS, `/usr/bin/python3` (it has PyYAML).
+Needs Docker, Go and `/usr/bin/python3` with PyYAML; see [what you need](../README.md#what-you-need).
 
     make lakehouse-e2e                       # both datasets, about 2 minutes
     KEEP=1 make lakehouse-e2e                # leave S3 and the tables up afterwards

@@ -2,6 +2,7 @@
 
 A saved environment: two tenants with 1,000,000 source records each, 30 days, stored tokenized in Iceberg on a local S3.
 One incident is hidden in each. The prepared queries follow it, as different people with different rights.
+First time on this machine? The [main README](../../README.md#run-the-demo) has what you need and how to build it.
 
 All data is synthetic. The people, companies, cards and accounts do not exist.
 
@@ -21,7 +22,7 @@ the plan of each query, is on the next port (18811, 18813). The address contains
 as the demo users. `demo.sh down` stops the notebooks. A new start begins with the prepared queries again; what you had
 changed and saved (Cmd+S; there is no automatic saving) is kept as a copy in `lakehouse/.demo/<tenant>/notebooks`.
 
-To present with the slides (the appendix of the [December deck](../../docs/presentation/v2/source) links to every query):
+To present with the slides (the appendix of the [presentation](../../docs/Secure%20Telemetry%20Tokenization.pdf) links to every query):
 
     demo.sh present              # starts everything, and signs your browser in to both notebooks
 
@@ -169,7 +170,8 @@ its domain. Use it where values repeat. For nearly unique ones
 
 ## Build, save, move
 
-    demo.sh build                             # new data and tables; ROWS= PEOPLE= CUSTOMERS= DAYS= change the size
+    demo.sh build                             # new data; REPLACES the tables. ROWS= PEOPLE= CUSTOMERS= DAYS= change the size
+    demo.sh ingest                            # loads the tables again from S3, after an interrupted build
     demo.sh verify                            # compares the tables with what was generated
     demo.sh loadtest                          # writes results/<date>.jsonl
     demo.sh memtest 1g 2g                     # memory and time by number of rows
@@ -182,7 +184,10 @@ its domain. Use it where values repeat. For nearly unique ones
   data). **One is useless without the other**, so back them up together with `save`.
 - The archive holds the private keys that open this data. It is written readable by you only. Keep it as private as a
   password file.
-- A new checkout needs `make lakehouse-e2e` once first: it builds the programs and the Spark image.
+- A new checkout needs the programs first: `make build-lakehouse-dev detokenizer kmslocal ztslocal identity-agent`. The
+  first `build` or `up` makes the Spark image.
+- `ROWS=50000 demo.sh build` takes about two minutes and gives the prepared queries the same number of rows (tested
+  2026-12-23 from a clean copy).
 
 ## What differs from production
 

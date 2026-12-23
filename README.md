@@ -1,37 +1,238 @@
 # Secure telemetry tokenization for OpenTelemetry
 
-OpenTelemetry Collector components that keep PII and secrets out of telemetry by handling them on the endpoint, before anything leaves the machine:
+This project keeps personal data and secrets out of logs, traces and metrics, and lets authorized analysts get the original values back when they need them.
 
-- **PII is tokenized.** Card numbers, SSNs, email addresses, IBANs and phone numbers become encrypted tokens. Authorized analysts can reveal them one at a time, tied to a case.
-- **Secrets are masked.** Cloud keys, API tokens, passwords and private keys become `[REDACTED:<rule-id>]` and can never be revealed.
-- **Analysts can still pivot.** The same value always produces the same index, so you can correlate records without revealing anything.
-
-Both steps happen in one pass of a vector-based, multi-pattern regex engine. On the same rules and the same messages it uses 1.8–9.3× less CPU than OpenTelemetry's default `redactionprocessor`.
+- **Personal data in logs is tokenized.** Card numbers, email addresses, names, IP addresses and similar values become encrypted tokens on the machine that produced the log, before anything is sent. An authorized person can reveal them, tied to a case number.
+- **Secrets are masked.** Cloud keys, API tokens, passwords and private keys become `[REDACTED:<rule-id>]` and can never be revealed. Traces and metrics are masked only.
+- **Analysts can still search and join.** The same value always gives the same index, so records can be linked without revealing anything.
+- **Analysts can query it with Spark.** Logs are stored as typed Iceberg tables on S3, and `detok(...)` reveals values inside a `SELECT`, according to the rights of the person who asks.
 
 ```
- endpoint (EC2)                                  central
-┌──────────────────────────────┐        ┌───────────────────┐       ┌──────────────┐
-│ app logs ─► cyber-otel agent │ mTLS   │ gateway collector │ ────► │ destinations │
-│   tokenize (logs)            │ ─────► │ patternredact     │       └──────────────┘
-│   patternredact (traces,     │        └───────────────────┘
-│                  metrics)    │                                   ┌──────────────┐
-└──────────────────────────────┘   wrapped data keys ────────────► │ detokenizer  │ ◄── analyst
-                                                                   │ (reveal)     │     reveal
-                                                                   └──────────────┘
+ log files ──► OpenTelemetry collector ──► S3 ──► Iceberg tables ──► Spark SQL ◄── analyst
+               tokenize + mask                    (tokens only)      SELECT detok(...)
+                    │                                                     │ the analyst's own
+                    │ encrypted data keys                                 │ certificate and token
+                    └────────────────────────► detokenizer ◄──────────────┘
+                                               checks rights, writes the audit log
+                                                    │
+                                                   KMS (private keys never leave it)
 ```
+
+The collector can also send to a gateway and other destinations instead of S3: see the [user guide](docs/user-guide.md).
+
+**Contents:** [Results](#results-at-a-glance) · [What you need](#what-you-need) · [Get the code](#get-the-code) · [Compile](#compile) · [Test](#test) · [Run the demo](#run-the-demo) · [Reveal values in Spark](#reveal-values-in-spark) · [Your own logs](#use-it-for-your-own-logs) · [Databricks](#databricks) · [Troubleshooting](#troubleshooting) · [Not tested](#not-tested) · [Repository layout](#repository-layout) · [Further reading](#further-reading)
 
 ## Results at a glance
 
-These were measured in the development environment on 16 October 2026 (45-run load matrix). The same matrix on target AWS EC2 instance types is part of the wider test plan.
+Everything here was measured on a development Mac, not on the target AWS or Databricks environment.
 
-| | Result |
+| | Result | Measured |
+| --- | --- | --- |
+| Personal data leaked | 0 of 4,230 planted values; 0 in 36 load runs with tokenizing or masking | October 2026 |
+| Agent CPU, 1 KiB records at 1,000 logs/s | 5.5% of a 2-CPU limit, of which 3.4% is forwarding alone. 8 KiB records come to about 8–10% (estimate) | December 2026 |
+| Agent CPU against OpenTelemetry's `redactionprocessor`, same rules and messages | 1.8–9.3× less, except for 256-byte messages with 10 values each, where it uses about 1.2× more | October 2026 |
+| Agent memory | 38–236 MiB peak over 99 runs; the record rate drives it, not tokenizing | December 2026 |
+| Engine, 1 KiB value, 200 rules | 4.6 µs (2.12 ms when every rule runs its own regex) | October 2026 |
+| Records lost | 0, also across certificate rotation and a 130 s key-service outage | October 2026 |
+| One reveal, before the keys moved to KMS | 0.81 ms; 22 ms for the first call | October 2026 |
+| Reveal 100,000 values in one Spark task | 0.80 s | December 2026 |
+| Join four whole tables (155,935 rows in the result) and reveal 467,805 values | 1.13 s; 0.78 s without reveal | December 2026 |
+
+Sources: [October](docs/results/2026-10-16), [December load matrix](docs/results/2026-12-22/report.html), [Spark](lakehouse/demo/README.md#load-test).
+
+## What you need
+
+| | For what |
 | --- | --- |
-| PII leaked | 0 of 4,230 planted values; 0 in 36 redacting load runs |
-| Agent CPU, 1 KiB records at 1,000 logs/s | October: 1.7% of a 2-vCPU instance (halved from a 2,000/s run). Measured directly in December: 5.5% of total CPU, of which forwarding alone is 3.4%; tokenization adds about 2 points. 8 KiB records come to about 8–10% (estimate) |
-| Agent memory | 53–118 MiB peak RSS; tokenizing adds at most 6 MiB over no processing |
-| Engine latency, 1 KiB value, 200 rules | 4.6 µs (2.12 ms with per-rule regex) |
-| Records lost | 0 across certificate rotation and a 130 s key-service outage |
-| Reveal | 0.81 ms warm, 22 ms on the first call |
+| macOS | The only system this was run on. On Linux the demo probably needs changes: the scripts use `host.docker.internal`, `/usr/bin/python3` and `open` |
+| Go 1.26 or later (used: 1.27.1) | Compiling. The first build downloads modules |
+| Docker Desktop with Compose, running | S3 and Spark. **Give it 16 GB of memory** for the demo: one load job may use 12 GB. The tests ran with 31 GB; less than 16 GB was not tried |
+| Xcode Command Line Tools | `make`, `git` and `/usr/bin/python3` |
+| PyYAML for `/usr/bin/python3` | The scripts call exactly this Python, and macOS does not include PyYAML: `/usr/bin/python3 -m pip install --user pyyaml` |
+| Disk | About 4 GB for the images, plus the data: about 11 GB for the full demo (5.5 GB tables, 5.3 GB generated source files), far less with 50,000 rows |
+| The `identity-platform` source code | See the next section |
+
+You do not need AWS, Databricks or LocalStack. In the demo, S3 is a small server in Docker (VersityGW), and the KMS and the identity service are local programs built from this repository.
+
+## Get the code
+
+**Read this first: today a new machine cannot be set up from GitHub alone.**
+
+- The Spark part and the demo are on the branch `lakehouse-detok`, which is not on GitHub yet.
+- The build needs the source of `identity-platform`, which exists only as a local repository. Copy it from the machine that has it.
+
+Put both here; one module finds the other by its relative position:
+
+```
+~/development/opentelemetry/custom       this repository
+~/development/identity-platform          the identity code
+```
+
+Five files contain the full path of the original machine. On any other machine, change it (from the root of this repository):
+
+```sh
+perl -pi -e "s#/Users/kishoremooli/development/identity-platform#$HOME/development/identity-platform#g" \
+  distributions/{lakehouse-dev,cyber-otel-dev,gateway-dev}/manifest.yaml \
+  components/extension/athenzkeysextension/go.mod test/idperf/go.mod
+```
+
+## Compile
+
+```sh
+make build-lakehouse-dev detokenizer kmslocal ztslocal identity-agent
+```
+
+This puts five programs in `_build/`: the collector, the detokenizer, the local KMS, the local identity service and the identity agent. It took 28 seconds with empty caches. If `identity-platform` is somewhere else, add `IDENTITY_PLATFORM=/path/to/identity-platform/identity`; `services/detokenizer/go.mod` and the five files above then need the new path too.
+
+Compile again after every change to the Go code. The demo does not do it for you.
+
+## Test
+
+| Command | What it checks | Needs |
+| --- | --- | --- |
+| `make lakehouse-e2e` | **The whole flow:** generated logs, collector, S3, Iceberg, Spark, who may reveal what. Prints a `PASS` or `FAIL` line per check | Docker |
+| `make lakehouse-test` | The table definitions against the sample logs | – |
+| `make smoke-tokenize-dev` | One log with a card, an email address, an SSN and an AWS key: only tokens and masks come out, and only an analyst can reveal | Free ports 4317 and 8480 |
+| `make kms-e2e` | The same with the private keys in a local KMS | |
+| `make test`, `make test-integration` | The engine, masking, and difficult messages | – |
+
+On 23 December 2026 `make lakehouse-e2e` was run from a clean copy: 133 passed, 0 failed, in about 2 minutes, plus 46 seconds to build the images the first time. It uses its own ports and data, so it does not touch the demo. The other tests and benchmarks are in the [user guide](docs/user-guide.md#10-test-and-benchmark).
+
+## Run the demo
+
+The demo has two data sets, endpoint security and payments. Each hides one incident, and prepared queries follow it. All data is synthetic.
+
+Start Docker Desktop, [compile](#compile), then:
+
+```sh
+cd lakehouse/demo
+ROWS=50000 ./demo.sh build      # generate logs, send them through the collector, load the tables
+./demo.sh verify                # compare the tables with what was generated
+./demo.sh present               # open both notebooks in your browser, signed in
+```
+
+| Step | What you should see | Time |
+| --- | --- | --- |
+| `build` with 50,000 rows per data set | `built; the source files (…) are no longer needed` | 2¼ min, plus the Spark image the first time |
+| `build` with 1,000,000 rows (leave out `ROWS`) | the same | about 14 min, not counting the time to generate the logs |
+| `verify` | 33 lines with `PASS`, none with `FAIL` | ½ min |
+| `present` | two browser tabs with notebooks | under a minute |
+
+50,000 rows are enough to show everything: the prepared queries return the same number of rows as with 1,000,000. Use 1,000,000 to show speed.
+
+> **`build` starts with empty tables.** Running it again deletes the demo data you have and generates it anew. To start an existing demo, use `up` or `present`.
+
+### In the notebooks
+
+1. Run the first cell with Shift+Enter. It starts Spark, about 10 seconds.
+2. Run the cells in order. `%%sql alice` at the top of a cell says who asks.
+3. Compare queries 03 and 04 of the endpoint notebook. It is the same SQL: tina (tier 1) sees tokens, alice (analyst) sees names. In the payments notebook it is 02 and 03, with frank and pam.
+
+**With the slides:** the appendix of the [presentation](docs/Secure%20Telemetry%20Tokenization.pdf) links to every query. Run `./demo.sh present` first, and open the slides in the browser it used. The links contain no password, so without that sign-in they stop at a login page. The Spark UI links (ports 18811 and 18813) work after the first cell has run.
+
+Without a browser: `./demo.sh shell endpoint` is a SQL shell, and `./demo.sh run endpoint` runs the whole story.
+
+### Start, stop, keep
+
+| Command | |
+| --- | --- |
+| `./demo.sh status` | Running or stopped, and the size of what was loaded |
+| `./demo.sh login` | Renew the users' credentials; they are valid for 60 minutes |
+| `./demo.sh down` | Stop everything. Data and keys stay |
+| `./demo.sh up` | Start again, for example after a restart of the Mac; then `present` for the notebooks |
+| `./demo.sh save FILE.tar`, `restore FILE.tar` | Everything in one archive, to keep or to move |
+
+The keys, users and audit logs are in `lakehouse/.demo` (not in git), the tables in the Docker volume `otel-lakehouse-demo_s3`. **One is useless without the other.** The archive and `lakehouse/.demo` hold private keys: treat them like a password file.
+
+The [demo page](lakehouse/demo/README.md) has every query with what it shows, all commands and all measurements.
+
+## Reveal values in Spark
+
+A tokenized field has two columns: `user_name_tok` (the token) and `user_name_idx` (its index). Search and join on the index, and reveal last:
+
+```sql
+SELECT event_time, source, detok(user_name_tok, 'SEC-1001') AS user_name
+FROM endpoint.security.authentication
+WHERE user_name_idx = {{index:username:alice.johnson}};
+```
+
+- **`'SEC-1001'` is the case number**, the reason for looking. It is required and goes into the audit log with the user and the query. Only its form is checked, not whether the case exists.
+- **`{{index:<class>:<value>}}`** is replaced with the index of a value you already know. It works in the notebooks, the demo shell and `query.py`.
+- **`detok_text(text, 'SEC-1001')`** reveals every token inside free text.
+- **Where the same values repeat in many rows**, reveal each one once, in Python:
+
+  ```python
+  detok.reveal_columns(spark.table("payments.payments.payment_events"), ["customer_email"], "FRD-2002")
+  ```
+
+What happens without the right to see something:
+
+| Situation | Result |
+| --- | --- |
+| Your role may not reveal this kind of value | The query works and the token stays a token |
+| No case number, or a changed token | The query fails |
+| Over 10,000 values in an hour | The query fails; the user has to wait |
+| Your credential has expired | The query fails until you sign in again |
+
+Each person signs in with their own long-term certificate and gets a credential for 60 minutes (`detokenizer user-login`); `demo.sh` does this for the demo users. Rights are per role, in a policy file per tenant such as [policy-endpoint.yaml](lakehouse/test/policy-endpoint.yaml). See [who sees what](lakehouse/README.md#who-sees-what).
+
+## Use it for your own logs
+
+**In a collector you already have:** build in the `tokenize` processor and put it first in the logs pipeline. The built-in rules cover cards, SSNs, email addresses, IBANs and phone numbers, and mask secrets:
+
+```yaml
+processors:
+  tokenize:
+    key_provider: devtokenkeys        # development only; athenzkeys in production
+    field_rules:
+      - id: user-fields
+        keys: [TargetUserName, user.name]   # the whole value of these fields
+        class: username
+        replace_elsewhere: true             # also where the name is repeated in the message
+    rule_packs: [/etc/otel/rules/custom.yaml]   # optional: your own patterns
+
+service:
+  pipelines:
+    logs: { receivers: [otlp], processors: [tokenize, batch], exporters: [otlp] }
+```
+
+The detokenizer needs keys for every class you use, here `username`. All settings, custom rules and running it by hand are in the user guide: [tokenize](docs/user-guide.md#5-configure-the-tokenize-processor), [traces and metrics](docs/user-guide.md#6-configure-patternredact-for-traces-and-metrics), [rules](docs/user-guide.md#7-write-your-own-rule-pack), [production](docs/user-guide.md#11-moving-to-production).
+
+**To store a new source as Iceberg tables:** describe its parsing, fields and columns in a dataset file. Start from [payments.yaml](lakehouse/datasets/payments.yaml); the format is in [CONTRACTS.md](lakehouse/CONTRACTS.md). [gen-collector-config.py](lakehouse/scripts/gen-collector-config.py) makes the collector configuration from it.
+
+Rules find values, they do not understand text. A city or person named only in free text can stay readable: see the [known limits](lakehouse/README.md#limits), and check with your own samples before you rely on it.
+
+## Databricks
+
+**Designed, but not run in a Databricks workspace.** The same `detok.py` is tested on open-source Spark 4.0.1. The [Databricks guide](lakehouse/databricks/README.md) has the setup with one Unity Catalog secret per user, the grants, the functions for SQL warehouses, and the list of what to check first in a workspace.
+
+## Troubleshooting
+
+| What you see | What to do |
+| --- | --- |
+| `No module named 'yaml'` | `/usr/bin/python3 -m pip install --user pyyaml` |
+| The build cannot find `identity-platform` | Change the five paths in [Get the code](#get-the-code), and keep the folder layout shown there |
+| `make` works but Docker commands fail | Start Docker Desktop and wait until it is ready |
+| `port … is in use` | Another program has that port. The demo uses 18800–18813. Stop that program; if it is an older demo, use its own `./demo.sh down` |
+| `not running: demo.sh up` | `./demo.sh up` |
+| A slide link or notebook asks for a password | `./demo.sh present`, then use the browser it opened. Every start makes a new password, so old tabs and saved addresses stop working |
+| A slide link opens the notebook but not at the query | The notebook was started by an older version: `./demo.sh present` |
+| Queries fail after an hour | `./demo.sh login`; the notebooks can stay open |
+| `volume cap or rate limit reached` | The user revealed 10,000 values within an hour. Add a filter, or use `reveal_columns` |
+| Your changes in a notebook are gone | A start begins with the prepared queries. What you saved with Cmd+S is in `lakehouse/.demo/<tenant>/notebooks`; there is no automatic saving |
+| `build` was interrupted during the load into the tables | `./demo.sh ingest` loads again from S3 |
+| A step stops without a clear message | Look in `lakehouse/.demo/log` |
+
+More, for the collector and the detokenizer: [user guide](docs/user-guide.md#12-troubleshooting).
+
+## Not tested
+
+- Databricks, AWS (S3, KMS, EC2) and a real Athenz with the Spark part
+- Any other machine than the development Mac, and Linux. The clean copy was tested on that same Mac
+- Case numbers against a ticketing system: only their form is checked
+- The network distance between Spark and the detokenizer: in all measurements both were on one machine
+
+This is a proof of concept. The builds here contain development keys and debug output and must not be used in production: see [Moving to production](docs/user-guide.md#11-moving-to-production).
 
 ## Repository layout
 
@@ -41,57 +242,22 @@ These were measured in the development environment on 16 October 2026 (45-run lo
 | [components/processor/patternredactprocessor](components/processor/patternredactprocessor) | `patternredact` processor for logs, traces and metrics: masks only |
 | [components/extension](components/extension) | Key providers: `devtokenkeys` (static dev keys) and `athenzkeys` (workload identity) |
 | [internal/patternengine](internal/patternengine) | The one-pass engine and the built-in rule packs (`rulepacks/`) |
-| [services/detokenizer](services/detokenizer) | Key registry and reveal service, plus a CLI (`keygen`, `kms-setup`, `agent-keyset`, `serve`, `reveal`) |
+| [services/detokenizer](services/detokenizer) | Key registry and reveal service, plus a CLI (`keygen`, `kms-setup`, `agent-keyset`, `serve`, `reveal`, `user-login`), and `ztslocal`, a local identity service (development only) |
 | [internal/tokencrypto](internal/tokencrypto) | Token format and HPKE data-key wrapping (ML-KEM-1024 + P-384) |
 | [internal/kmskeys](internal/kmskeys) | Reveal keys held in AWS KMS, and `kmslocal`, a local KMS speaking the AWS KMS protocol (development only) |
-| [distributions](distributions) | Collector builds: `redact-dev` (localhost), `cyber-otel-dev` (agent), `gateway-dev`, `lakehouse-dev` (files to S3) |
+| [distributions](distributions) | Collector builds: `redact-dev` (localhost), `cyber-otel-dev` (agent), `gateway-dev`, `lakehouse-dev` (log files to S3) |
 | [lakehouse](lakehouse) | Telemetry in Iceberg on S3, with tokens revealed inside a Spark `SELECT` according to the signed-in user |
+| [lakehouse/demo](lakehouse/demo) | The demo: data, prepared queries, notebooks and measurements |
+| [scripts](scripts) | Smoke tests, load tests, report and presentation builders |
 | [test](test) | Integration, comparison, performance and load tests |
-| [docs](docs) | User guide, design documents, presentation and raw results |
-
-## Quick start
-
-You need Go 1.26 or later. The local build takes the OpenTelemetry Collector Builder (OCB) `v0.163.0` from the Go module proxy.
-
-```sh
-make smoke-tokenize-dev
-```
-
-This builds the localhost collector, the detokenizer and `telemetrygen`. It then sends logs containing a card number, an email address, an SSN and an AWS key, and checks that:
-
-- only tokens and masks leave the collector
-- an analyst can reveal each token
-- anyone else gets a 403
-- the audit log records every attempt and never holds cleartext
-
-It runs entirely on loopback with static dev keys, so you don't need any identity services.
-
-To run the same flow with the reveal keys in KMS (ML-KEM-1024 + P-384, unwrapped only inside KMS):
-
-```sh
-make kms-e2e
-```
-
-This uses `kmslocal`, a local KMS that speaks the AWS KMS protocol, and checks the key-admin/service split. Switching to AWS KMS is configuration only (standard AWS region, endpoint and credential settings); see [KMS: local and AWS](docs/user-guide.md#kms-local-and-aws).
-
-To store telemetry in Iceberg tables and reveal tokens from Spark SQL (endpoint security and payment logs, needs Docker):
-
-```sh
-make lakehouse-e2e
-```
-
-See [lakehouse/README.md](lakehouse/README.md). This runs on open-source Spark; the Databricks deployment is designed but has not been run.
-
-To demonstrate it with a larger saved data set, prepared investigation queries and a load test, see [lakehouse/demo/README.md](lakehouse/demo/README.md).
-
-For the manual steps, configuration, rule packs, revealing tokens, metrics and production deployment, see the **[user guide](docs/user-guide.md)**.
+| [docs](docs) | User guide, design documents, presentation, proposals and results |
 
 ## Further reading
 
-- [User guide](docs/user-guide.md): how to run, configure and operate the components
-- [Design documents](docs/design): technical specification (with the full configuration reference in Appendices C–E), proposal and white paper
-- [Presentation](docs/Secure%20Telemetry%20Tokenization.pdf): iterations, architecture and endpoint resource use ([PPTX](docs/Secure%20Telemetry%20Tokenization.pptx)) (October 2026)
-- [Presentation, December 2026 update](docs/presentation/v2/source): adds the tokenization flow, false-positive handling and the performance matrix, and corrects the CPU budget figures; with an appendix on the lakehouse demo: its data, a live run-through with links to each query, and its performance ([PDF](docs/presentation/v2/Secure%20Telemetry%20Tokenization%20-%20December%202026.pdf), [PPTX](docs/presentation/v2/Secure%20Telemetry%20Tokenization%20-%20December%202026.pptx)); built by `scripts/build-deck-v2.py`, then `scripts/build-deck-demo.py`, then `scripts/export-deck.js` and `scripts/export-deck.py`
-- [Raw results](docs/results/2026-10-16): load matrix, identity timings and live test summaries
-- [Performance matrix after the post-quantum switch, 2026-12-22](docs/results/2026-12-22/report.html): same 99 runs rerun after moving data-key wrapping to ML-KEM-1024 + P-384 with reveal keys in AWS KMS; cost per record within run-to-run noise, startup +8–11 ms ([DOCX](docs/results/2026-12-22/report.docx), [Markdown](docs/results/2026-12-22/report.md), [raw data](docs/results/2026-12-22/raw)); compare runs with `scripts/perf-compare.py`
-- [Performance matrix results, 2026-12-21](docs/results/2026-12-21/report.html): none vs basic vs advanced tokenization across cores, rates, record sizes, PII values and decoys ([DOCX](docs/results/2026-12-21/report.docx), [Markdown](docs/results/2026-12-21/report.md), [deck source](docs/results/2026-12-21/deck), [raw data](docs/results/2026-12-21/raw)); regenerate with `make perf-matrix`, `scripts/perf-report.py` and `scripts/perf-deck.py`
+- [User guide](docs/user-guide.md): run, configure and operate the components
+- [Spark and Iceberg](lakehouse/README.md): tables, rights and limits; [demo](lakehouse/demo/README.md); [Databricks](lakehouse/databricks/README.md)
+- [Presentation](docs/Secure%20Telemetry%20Tokenization.pdf) ([PPTX](docs/Secure%20Telemetry%20Tokenization.pptx), [source](docs/presentation/source)): the problem, how it works, performance, and an appendix with the demo
+- [Design documents](docs/design): technical specification with the full configuration reference (Appendices C–E), proposal and white paper
+- [Proposals](docs/proposals): signing in with a user's own identity; post-quantum keys in KMS
+- Results: [22 December 2026](docs/results/2026-12-22/report.html) after the change to post-quantum keys ([DOCX](docs/results/2026-12-22/report.docx), [Markdown](docs/results/2026-12-22/report.md), [raw data](docs/results/2026-12-22/raw)); [21 December 2026](docs/results/2026-12-21/report.html) before it ([DOCX](docs/results/2026-12-21/report.docx), [Markdown](docs/results/2026-12-21/report.md), [raw data](docs/results/2026-12-21/raw)); [16 October 2026](docs/results/2026-10-16)
+- Repeat the load matrix with `make perf-matrix`, make the report with `scripts/perf-report.py` and compare two runs with `scripts/perf-compare.py`
