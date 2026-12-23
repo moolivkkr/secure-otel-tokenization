@@ -216,6 +216,7 @@ Rules find values, they do not understand text. A city or person named only in f
 | Queries fail after an hour | `./demo.sh login`; the notebooks can stay open |
 | `volume cap or rate limit reached` | The user revealed 10,000 values within an hour. Add a filter, or use `reveal_columns` |
 | Your changes in a notebook are gone | A start begins with the prepared queries. What you saved with Cmd+S is in `lakehouse/.demo/<tenant>/notebooks`; there is no automatic saving |
+| Tests or demo fail with S3 `403` (`AccessDeniedException`) | Another clone on this Mac made the Docker volume, with other keys. For the test: `docker volume rm otel-lakehouse-e2e_s3` (it holds test data only). For the demo, use the clone that made it |
 | `build` was interrupted during the load into the tables | `./demo.sh ingest` loads again from S3 |
 | A step stops without a clear message | Look in `lakehouse/.demo/log` |
 
@@ -255,7 +256,7 @@ This is a proof of concept. The builds here contain development keys and debug o
 - [User guide](docs/user-guide.md): run, configure and operate the components
 - [Spark and Iceberg](lakehouse/README.md): tables, rights and limits; [demo](lakehouse/demo/README.md); [Databricks](lakehouse/databricks/README.md)
 - [Presentation](docs/Secure%20Telemetry%20Tokenization.pdf) ([PPTX](docs/Secure%20Telemetry%20Tokenization.pptx), [source](docs/presentation/source)): the problem, how it works, performance, and an appendix with the demo
-- [Design documents](docs/design): technical specification with the full configuration reference (Appendices C–E), proposal and white paper
+- [Design documents](docs/design): technical specification ([PDF](docs/design/technical-specification.pdf), Word, HTML, Markdown) with the full configuration reference (Appendices C–E), proposal and white paper
 - [Proposals](docs/proposals): signing in with a user's own identity; post-quantum keys in KMS
 - Results: [22 December 2026](docs/results/2026-12-22/report.html) after the change to post-quantum keys ([DOCX](docs/results/2026-12-22/report.docx), [Markdown](docs/results/2026-12-22/report.md), [raw data](docs/results/2026-12-22/raw)); [21 December 2026](docs/results/2026-12-21/report.html) before it ([DOCX](docs/results/2026-12-21/report.docx), [Markdown](docs/results/2026-12-21/report.md), [raw data](docs/results/2026-12-21/raw)); [16 October 2026](docs/results/2026-10-16)
 - Repeat the load matrix with `make perf-matrix`, make the report with `scripts/perf-report.py` and compare two runs with `scripts/perf-compare.py`
