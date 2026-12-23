@@ -8,6 +8,7 @@ December performance matrix supersedes, and adds slides on the tokenization flow
 handling and the matrix results. Matrix slides come from scripts/perf-deck.py, so every number is
 read from the run data. <example.txt> is the real output of one record through the basic and
 advanced packs (input / basic / advanced lines).
+Run build-deck-demo.py afterwards: this script writes the deck without the lakehouse demo appendix.
 """
 import html
 import importlib.util

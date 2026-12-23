@@ -1,0 +1,13 @@
+<section id="demostart" class="r" data-transition="fade">
+<p class="eyebrow">Appendix · live demo · start</p><h2>One command starts the demo and signs you in</h2><p class="cmd">cd lakehouse/demo &amp;&amp; ./demo.sh present</p><div class="cards"><div class="card" style="border-top:8px solid #2A78B8"><h3>Endpoint security</h3><p class="small">A password spray that succeeded. Eight queries, as a tier 1 and a cyber analyst.</p><p class="open"><a href="http://localhost:18810/lab/tree/endpoint.ipynb">Open the notebook</a></p><p class="open"><a href="http://localhost:18811/SQL/">Open the Spark UI</a></p></div><div class="card" style="border-top:8px solid #2A78B8"><h3>Payments</h3><p class="small">Card testing, fraud, and where the money went. Seven queries, as a fraud analyst and an investigator.</p><p class="open"><a href="http://localhost:18812/lab/tree/payments.ipynb">Open the notebook</a></p><p class="open"><a href="http://localhost:18813/SQL/">Open the Spark UI</a></p></div><div class="card" style="border-top:8px solid #D2652A"><h3>Then, in each notebook</h3><p class="small">Run the first cell: it starts Spark, about 10 seconds. The Spark UI opens only after that. Shift+Enter runs a cell; its first line says who asks.</p></div></div><p class="callout"><b>The links hold no password.</b> They work on the presenting machine, in the browser the command opened. Credentials last 60 minutes, as they would in production; <b>./demo.sh login</b> renews them without a restart.</p>
+<p class="footer">Secure telemetry tokenization · 41 · lakehouse/demo/README.md</p>
+<aside>KEY MESSAGE: This is a running system, not a recording: Spark reads tokenized tables from S3 and reveals values only for people who may see them.
+BEFORE THE MEETING:
+- Run ./demo.sh present. It opens both notebooks in your default browser and signs it in. Show this deck in that same browser, or links stop at a login page.
+- Run the first cell of each notebook, so that Spark is warm.
+- present starts both notebooks afresh. Your saved changes are kept as a copy in lakehouse/.demo/&lt;tenant&gt;/notebooks, but are not in the new notebook. During the demo use ./demo.sh login, which leaves them alone.
+DURING:
+- Each link in the next slides opens a new tab at that query. Spark keeps running, so the first cell is not needed again.
+- A user can reveal 10,000 values an hour, also here.
+IF ASKED, why not put the password in the link? Whoever has the deck could then act as every demo user. A deck is copied and mailed; a password should not be in it.</aside>
+</section>

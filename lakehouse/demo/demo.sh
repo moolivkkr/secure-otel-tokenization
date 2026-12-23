@@ -6,6 +6,7 @@
 #   demo.sh up | down | status              start or stop it; the data stays
 #   demo.sh shell endpoint|payments         SQL shell with the prepared queries
 #   demo.sh notebook [endpoint|payments]    the same in the browser, as notebooks (default: both)
+#   demo.sh present                         for the slides: start, notebooks, and sign your browser in to them
 #   demo.sh run endpoint|payments [NAME,..] run the prepared queries (default: all)
 #   demo.sh login                           renew the users' credentials (valid for 60 minutes)
 #   demo.sh verify                          compare the loaded data with what was generated
@@ -41,10 +42,16 @@ up() {
   is_up || { platform_stop; platform_start $all; }
   login >"$S/log/login.log" || { tail -3 "$S/log/login.log"; exit 1; }
 }
-notebook_name() { echo "$COMPOSE_PROJECT_NAME-notebook-$1"; }
-notebook_stop() { docker rm -f "$(notebook_name "$1")" >/dev/null 2>&1 || true; rm -f "$S/$1/notebook.url"; }
+# NOTEBOOK_PORT and NOTEBOOK_NAME: a second set beside the first, for a test. The slides link to 18810.
+notebook_name() { echo "$COMPOSE_PROJECT_NAME-${NOTEBOOK_NAME:-notebook}-$1"; }
+notebook_keep() { # what was changed and saved in the browser, before the container goes
+  local f="$S/$1/notebooks/$(date +%Y%m%d-%H%M%S).ipynb"
+  mkdir -p "$S/$1/notebooks"
+  if (umask 077; docker exec "$(notebook_name "$1")" cat "/tmp/demo/$1.ipynb" >"$f" 2>/dev/null) && [ -s "$f" ]; then echo "$1: the notebook as last saved is kept in $f"; else rm -f "$f"; fi
+}
+notebook_stop() { notebook_keep "$1"; docker rm -f "$(notebook_name "$1")" >/dev/null 2>&1 || true; rm -f "$S/$1/notebook.url" "$S/$1/sign-in.html"; }
 notebook() { # JupyterLab and the Spark UI on this machine only; the token in the URL is the password
-  local t="$1" port ui token url; port=$([ "$t" = endpoint ] && echo 18810 || echo 18812); ui=$((port+1))
+  local t="$1" port ui token url; port=$((${NOTEBOOK_PORT:-18810} + $([ "$t" = endpoint ] && echo 0 || echo 2))); ui=$((port+1))
   notebook_stop "$t"; token="$(openssl rand -hex 24)"; url="http://localhost:$port/lab/tree/$t.ipynb"
   JUPYTER_TOKEN="$token" LAKE_SPARK_IMAGE=otel-lakehouse/notebook:dev LAKE_SPARK_MASTER="local[4]" LAKE_SPARK_DRIVER_MEM=2g LAKE_SPARK_MEM=6g \
     DETOK_URL_ENDPOINT="https://host.docker.internal:$ENDPOINT_PORT" DETOK_URL_PAYMENTS="https://host.docker.internal:$PAYMENTS_PORT" \
@@ -109,6 +116,14 @@ case "${1:-}" in
     shift; [ $# -gt 0 ] || set -- $all
     need_up; docker build -q -t otel-lakehouse/notebook:dev "$demo/notebook" >/dev/null
     for t in "$@"; do notebook "$t"; done ;;
+  present) # The slides link to the notebooks without the token. Opening them once with it sets a cookie in the browser.
+    up; docker build -q -t otel-lakehouse/notebook:dev "$demo/notebook" >/dev/null
+    for t in $all; do notebook "$t" | grep -v 'notebook: '; done
+    for t in $all; do # through a private file, so that the token is not in the list of running programs
+      (umask 077; echo "<meta http-equiv=refresh content=\"0;url=$(cat "$S/$t/notebook.url")\">" >"$S/$t/sign-in.html")
+      ${DEMO_OPEN:-open} "$S/$t/sign-in.html"
+    done
+    say "ready, for 60 minutes (demo.sh login renews). Open the slides in the browser that has just opened the notebooks." ;;
   run) need_up; job "$2" /work/shell.py --run "${3:-all}" ;;
   verify)
     need_up; rc=0
@@ -156,5 +171,5 @@ case "${1:-}" in
     tar -C "$tmp" -xf "$f"; tar -C "$here" -xf "$tmp/state.tar"
     docker volume create --label com.docker.compose.project="$COMPOSE_PROJECT_NAME" --label com.docker.compose.volume=s3 "$volume" >/dev/null
     archive "$tmp" -xf /io/s3.tar -C /data; up; say "restored and running" ;;
-  *) sed -n '2,24p' "$0"; exit 2 ;;
+  *) sed -n '2,20p' "$0"; exit 2 ;;
 esac

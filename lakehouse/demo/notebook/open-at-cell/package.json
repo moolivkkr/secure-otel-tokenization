@@ -1,0 +1,1 @@
+{"name": "open-at-cell", "version": "1.0.0", "jupyterlab": {"extension": true, "_build": {"load": "static/remoteEntry.js", "extension": "./extension"}}}

@@ -1,0 +1,15 @@
+{"tenant": "endpoint", "test": "story", "query": "01-spray", "user": "tina", "rows": 7, "seconds": 6.1, "runs": 1, "includes_warm_up": true}
+{"tenant": "endpoint", "test": "story", "query": "02-success", "user": "tina", "rows": 1, "seconds": 0.9, "runs": 1, "includes_warm_up": false}
+{"tenant": "endpoint", "test": "story", "query": "03-who-tier1", "user": "tina", "rows": 1, "seconds": 0.4, "runs": 1, "includes_warm_up": false}
+{"tenant": "endpoint", "test": "story", "query": "04-who-analyst", "user": "alice", "rows": 1, "seconds": 0.3, "runs": 1, "includes_warm_up": false}
+{"tenant": "endpoint", "test": "story", "query": "05-timeline", "user": "alice", "rows": 18, "seconds": 1.5, "runs": 1, "includes_warm_up": false}
+{"tenant": "endpoint", "test": "story", "query": "06-beacon", "user": "alice", "rows": 2, "seconds": 0.6, "runs": 1, "includes_warm_up": false}
+{"tenant": "endpoint", "test": "story", "query": "07-sid-lookup", "user": "alice", "rows": 2, "seconds": 1.2, "runs": 1, "includes_warm_up": false}
+{"tenant": "endpoint", "test": "story", "query": "08-stored", "user": "tina", "rows": 1, "seconds": 0.3, "runs": 1, "includes_warm_up": false}
+{"tenant": "payments", "test": "story", "query": "01-card-testing", "user": "frank", "rows": 10, "seconds": 7.2, "runs": 1, "includes_warm_up": true}
+{"tenant": "payments", "test": "story", "query": "02-attempts-fraud", "user": "frank", "rows": 12, "seconds": 1.1, "runs": 1, "includes_warm_up": false}
+{"tenant": "payments", "test": "story", "query": "03-attempts-investigator", "user": "pam", "rows": 12, "seconds": 0.7, "runs": 1, "includes_warm_up": false}
+{"tenant": "payments", "test": "story", "query": "04-victims", "user": "pam", "rows": 12, "seconds": 1.2, "runs": 1, "includes_warm_up": false}
+{"tenant": "payments", "test": "story", "query": "05-mule", "user": "pam", "rows": 1, "seconds": 0.9, "runs": 1, "includes_warm_up": false}
+{"tenant": "payments", "test": "story", "query": "06-money", "user": "pam", "rows": 3, "seconds": 0.8, "runs": 1, "includes_warm_up": false}
+{"tenant": "payments", "test": "story", "query": "07-stored", "user": "frank", "rows": 1, "seconds": 0.3, "runs": 1, "includes_warm_up": false}

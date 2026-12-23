@@ -1,0 +1,6 @@
+.r .st.s7 { font-size:24px; }
+.r .st.s7 td { padding:9px 14px; }
+.r .half { flex:1; display:flex; flex-direction:column; gap:14px; }
+.r .st.hw { width:812px; }
+.r .open { font-size:28px; font-weight:600; color:#1F5F94; margin:0; }
+.r .cmd { font-family:'JetBrains Mono', 'Courier New', monospace; font-size:28px; line-height:1.4; background:#14213D; color:#F7F6F2; border-radius:12px; padding:20px 28px; margin:0; }

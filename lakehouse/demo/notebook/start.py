@@ -2,6 +2,7 @@
 are lost when the container stops, so every demo starts clean."""
 import json
 import os
+import shutil
 import sys
 
 TENANT = os.environ["LAKE_TENANTS"]
@@ -11,8 +12,15 @@ NAME, NS, MAIN, FIRST, FILTER = {
 }[TENANT]
 
 
-def md(text):
-    return {"cell_type": "markdown", "metadata": {}, "source": text}
+SETTINGS = {  # of JupyterLab, for a presentation: no questions about news, and tabs of one notebook do not save over each other
+    "apputils-extension/notification": {"fetchNews": "false", "checkForUpdates": False},
+    "docmanager-extension/plugin": {"autosave": False},
+    "notebook-extension/tracker": {"windowingMode": "none"},  # every cell is laid out at once, so a link can scroll to one
+}
+
+
+def md(text, **more):
+    return dict({"cell_type": "markdown", "metadata": {}, "source": text}, **more)
 
 
 def code(text):
@@ -35,11 +43,17 @@ def main():
         md("## The story"),
     ]
     for name, q in shell.load().items():
-        cells += [md(f"### {name[:2]}. {q['title']}\n\n**{q['user']}**: {q['say']}"), code(f"%%sql {q['user']}\n{q['sql']}")]
+        cells += [md(f"### {name[:2]}. {q['title']}\n\n**{q['user']}**: {q['say']}", id=f"q{name[:2]}"), code(f"%%sql {q['user']}\n{q['sql']}")]
     os.makedirs("/tmp/demo", exist_ok=True)
     with open(f"/tmp/demo/{TENANT}.ipynb", "w", encoding="utf-8") as f:
-        json.dump({"cells": [dict(c, id=f"c{i}") for i, c in enumerate(cells)], "nbformat": 4, "nbformat_minor": 5,
+        json.dump({"cells": [dict({"id": f"c{i}"}, **c) for i, c in enumerate(cells)], "nbformat": 4, "nbformat_minor": 5,
                    "metadata": {"kernelspec": {"name": "python3", "display_name": "Python 3", "language": "python"}}}, f)
+    for name, value in SETTINGS.items():
+        path = f"/tmp/.jupyter/lab/user-settings/@jupyterlab/{name}.jupyterlab-settings"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(value, f)
+    shutil.copytree("/work/notebook/open-at-cell", "/tmp/.local/share/jupyter/labextensions/open-at-cell")
     os.environ["PYTHONPATH"] = "/work/notebook:/work:" + os.environ["PYTHONPATH"]
     # The access token comes from JUPYTER_TOKEN; demo.sh publishes the port on this machine's loopback only.
     os.execvp("jupyter", ["jupyter", "lab", "--ip=0.0.0.0", "--port=8888", "--no-browser", "--ServerApp.root_dir=/tmp/demo",

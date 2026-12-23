@@ -18,7 +18,15 @@ Or in the browser, as Spark notebooks with the same queries:
 
 Run cells with Shift+Enter; `%%sql alice` at the top of a cell says who asks. The first cell starts Spark. Its own UI, with
 the plan of each query, is on the next port (18811, 18813). The address contains the password: anyone who has it can act
-as the demo users. `demo.sh down` stops the notebooks; changes made in them are not kept.
+as the demo users. `demo.sh down` stops the notebooks. A new start begins with the prepared queries again; what you had
+changed and saved (Cmd+S; there is no automatic saving) is kept as a copy in `lakehouse/.demo/<tenant>/notebooks`.
+
+To present with the slides (the appendix of the [December deck](../../docs/presentation/v2/source) links to every query):
+
+    demo.sh present              # starts everything, and signs your browser in to both notebooks
+
+Show the slides in the browser that this opens. The links in the slides hold no password: without that sign-in they stop at
+a login page. `demo.sh login` renews the 60-minute credentials and leaves the notebooks alone; `present` restarts them.
 
 Or run a whole story without typing: `demo.sh run endpoint`, `demo.sh run payments 02,03`.
 
@@ -31,7 +39,7 @@ Or run a whole story without typing: `demo.sh run endpoint`, `demo.sh run paymen
 
 | Query | User | What it shows |
 |---|---|---|
-| `01-spray` | tina, tier 1 | One address fails to log on to 41 accounts. Grouped on tokens, ten addresses revealed |
+| `01-spray` | tina, tier 1 | One address fails to log on to 41 accounts. Grouped on tokens, only the addresses in the result revealed |
 | `02-success` | tina | It got in as one of them |
 | `03-who-tier1` | tina | Who is that? Name, email and SID stay tokens: tier 1 has no right to them |
 | `04-who-analyst` | alice, analyst | **The same SQL, another person: now readable** |
@@ -95,7 +103,7 @@ The analysts shared one Spark process with 8 tasks, which is what limits them.
 | Reveal 100,000 values, one task | 1.18 s | 0.80 s |
 | All 964,810 rows, 1 column | 2.16 s, 0.7 GB | 1.65 s, 0.7 GB |
 | All rows, 2 columns | 3.35 s, 1.4 GB | 3.05 s, 0.8 GB |
-| All rows, 3 columns | 4.88 s, 2.1 GB | 4.33 s, 0.9 GB |
+| All rows, 3 columns | 4.88 s, 2.0 GB | 4.33 s, 0.9 GB |
 | All rows, 1 column, each value once (`reveal_columns`) | | 1.09 s, 0.8 GB |
 | All rows, 3 columns, each value once | | 2.32 s, 1.4 GB |
 
