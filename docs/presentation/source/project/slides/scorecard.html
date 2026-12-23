@@ -17,5 +17,5 @@
 - Met outright: no leaks, exact reveal, latency, zero loss on rotation, and no false tokens on the seven look-alike kinds.
 - Agent CPU: 5.5% of a 2-vCPU instance at 1,000 logs/s, measured directly, against 5%. 3.4 points of it is forwarding; the work is to cut that per-request floor and confirm on target EC2 instances.
 - Gateway throughput extrapolates to about 88,000 records/s per core, against a 50,000 target. The load test is in the plan.
-- No keys on disk: the reveal private keys are now AWS KMS keys and index keys are stored only as KMS ciphertext; agents hold keys in memory only. The unwrap is tested against an in-memory KMS; confirming it in AWS is in the test plan. The October version of this row said ‘met by design’; that overstated it, because the service loaded private keys from files.</aside>
+- No keys on disk: the reveal private keys are now AWS KMS keys and index keys are stored only as KMS ciphertext; agents hold keys in memory only. The unwrap is tested end to end against a local KMS (make kms-e2e); confirming it on AWS itself is in the test plan. The October version of this row said ‘met by design’; that overstated it, because the service loaded private keys from files.</aside>
 </section>
