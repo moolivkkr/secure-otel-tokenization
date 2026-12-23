@@ -62,7 +62,7 @@ cd secure-otel-tokenization
 ./install.sh              # compile, load 50,000 rows per data set, check them, open the notebooks
 ```
 
-The repository is private, so `git clone` needs your GitHub sign-in. Start Docker Desktop first.
+Start Docker Desktop first.
 
 | Option | |
 | --- | --- |
