@@ -112,6 +112,22 @@ GB is all Python workers together, for 8 tasks. The same rows without reveal tak
 analysts at once are within the noise of before: Spark's planning and reading take most of that time. The gain is in large
 reveals, in memory, and where the detokenizer is further away than on this machine (not measured).
 
+**Joins over whole tables** (endpoint, joined on the indexes, `demo.sh jointest`; median of three runs on 2026-12-23)
+
+| Query | Tables | Rows | Values shown | No reveal | With reveal |
+|---|---|---|---|---|---|
+| Every logon | 1 | 531,343 | 890,133 | 0.32 s | 1.43 s |
+| Every logon with the person | 2 | 531,266 | 1,421,245 | 0.38 s | 1.69 s |
+| Every connection, with the person and their logons on that machine in that hour | 3 | 155,935 | 467,805 | 0.61 s | 1.04 s |
+| The same, with the processes of that hour | 4 | 155,935 | 467,805 | 0.78 s | 1.13 s |
+| One line per person: logons, processes, connections | 4 | 2,017 | 4,034 | 0.35 s | 0.43 s |
+
+The cost of revealing follows the number of values in the result, not the number of tables: joins run on the indexes, and
+only the result is revealed. A person's name comes from one directory row, so it is the same token in every row it is
+joined to, and a batch reveals it once. In production the hourly cap (10,000 values) stops the four large ones.
+
+The generated logs cannot be joined on the Sysmon process ID: each background event has a random one.
+
 **Memory of Spark itself** (measured on 2026-12-22, before these changes)
 
 - **Rows hardly matter; columns and tasks do.** Rows pass through in blocks of 10,000.
@@ -149,6 +165,7 @@ its domain. Use it where values repeat. For nearly unique ones
     demo.sh verify                            # compares the tables with what was generated
     demo.sh loadtest                          # writes results/<date>.jsonl
     demo.sh memtest 1g 2g                     # memory and time by number of rows
+    demo.sh jointest                          # joins of 1 to 4 whole tables; writes results/<date>-join.jsonl
     demo.sh revealtest                        # cost of reveals; writes results/<date>-reveal.jsonl
     demo.sh save lakehouse/.demo-saved/FILE.tar         # stops the demo and writes one archive
     demo.sh restore lakehouse/.demo-saved/FILE.tar      # on a machine that has no demo state yet

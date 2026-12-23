@@ -12,6 +12,7 @@
 #   demo.sh loadtest                        measure queries and reveals; writes results/
 #   demo.sh memtest [1g 4g ...]            memory and time by number of rows, per Spark memory size
 #   demo.sh revealtest                      cost of reveals: one request, columns, each value once
+#   demo.sh jointest                        joins of 1 to 4 whole tables, with and without reveal
 #   demo.sh save FILE.tar | restore FILE.tar  everything in one archive, including private keys
 #
 # State: lakehouse/.demo (keys, users, audit logs; mode 0700, git-ignored) and the Docker volume
@@ -135,6 +136,11 @@ case "${1:-}" in
     platform_detokenizer load "$t" 18803 "$S/$t/audit-load.jsonl" -values-per-hour 1000000000 -batch-rate 1000000 -rate 1000000
     CAP_PORT=18803 job "$t" /work/revealtest.py "${@:2}" | sed -n 's/^REVEAL //p' | tee -a "$f"
     platform_stop load; rm -f "$S/$t/audit-load.jsonl"; say "added to $f" ;;
+  jointest)
+    need_up; mkdir -p "$demo/results"; f="$demo/results/$(date +%F)-join.jsonl"
+    platform_detokenizer load endpoint 18803 "$S/endpoint/audit-load.jsonl" -values-per-hour 1000000000 -batch-rate 1000000 -rate 1000000
+    CAP_PORT=18803 job endpoint /work/jointest.py "${@:2}" | sed -n 's/^JOIN //p' | tee "$f"
+    platform_stop load; rm -f "$S/endpoint/audit-load.jsonl"; say "written to $f" ;;
   save)
     f="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"; [ ! -e "$f" ] || { echo "$f exists" >&2; exit 1; }
     down; umask 077; tmp="$(mktemp -d "$(dirname "$f")/.demo-save.XXXX")"; trap 'rm -rf "$tmp"' EXIT
@@ -150,5 +156,5 @@ case "${1:-}" in
     tar -C "$tmp" -xf "$f"; tar -C "$here" -xf "$tmp/state.tar"
     docker volume create --label com.docker.compose.project="$COMPOSE_PROJECT_NAME" --label com.docker.compose.volume=s3 "$volume" >/dev/null
     archive "$tmp" -xf /io/s3.tar -C /data; up; say "restored and running" ;;
-  *) sed -n '2,23p' "$0"; exit 2 ;;
+  *) sed -n '2,24p' "$0"; exit 2 ;;
 esac
