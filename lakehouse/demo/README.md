@@ -77,19 +77,36 @@ the tables with what was generated. Tokens are random data and do not compress, 
 
 The analysts shared one Spark process with 8 tasks, which is what limits them.
 
-**Memory and rows** (payments, 8 tasks, 2 GB Spark memory)
+**What revealing costs** (payments; median of three runs each, old and new version in turn, on 2026-12-23)
 
-| Rows | Time: no reveal | 1 column | 3 columns | Python workers: 1 column | 3 columns |
-|---|---|---|---|---|---|
-| 1,000 | 0.7 s | 0.5 s | 0.6 s | 0.6 GB | 1.7 GB |
-| 10,000 | 0.3 s | 0.4 s | 0.7 s | 1.7 GB* | 1.7 GB |
-| 100,000 | 0.3 s | 0.6 s | 1.0 s | 1.8 GB* | 1.8 GB |
-| 964,810 | 0.3 s | 2.1 s | 4.8 s | 1.9 GB* | 2.0 GB |
+| | Before | Now |
+|---|---|---|
+| One request with 1 token | 12.8 ms | 3.6 ms |
+| One request with 1,000 tokens | 17.8 ms | 6.8 ms |
+| One request with 5,000 tokens | 37.7 ms | 17.7 ms |
+| Reveal 100,000 values, one task | 1.18 s | 0.80 s |
+| All 964,810 rows, 1 column | 2.16 s, 0.7 GB | 1.65 s, 0.7 GB |
+| All rows, 2 columns | 3.35 s, 1.4 GB | 3.05 s, 0.8 GB |
+| All rows, 3 columns | 4.88 s, 2.1 GB | 4.33 s, 0.9 GB |
+| All rows, 1 column, each value once (`reveal_columns`) | | 1.09 s, 0.8 GB |
+| All rows, 3 columns, each value once | | 2.32 s, 1.4 GB |
 
-\* Spark keeps workers for reuse, so this includes the idle ones of the 3-column query before it.
+GB is all Python workers together, for 8 tasks. The same rows without reveal take 0.3 s. What changed:
 
-- **Rows hardly matter for memory; columns and tasks do.** Rows pass through in blocks of 10,000. Each revealed column
-  needs its own Python process per task, about 70 MB each.
+- **The TLS connection stays open** between requests, tasks and queries of one user. The server still checks certificate,
+  token and rights on every request.
+- **All `detok` columns of a SELECT share one Python worker per task.** Each had its own before. No query has to change.
+- **The detokenizer uses several CPUs per request.** Decryption was the small part: parsing, hashing and writing the audit
+  records took longer, so these run in parallel too. It also collects garbage less often (up to 1 GB of memory).
+- **`detok.reveal_columns` reveals each distinct value once**, see below.
+
+**Queries of an analyst did not get noticeably faster.** Finding a value, small reveals (up to 10,000 values) and 16
+analysts at once are within the noise of before: Spark's planning and reading take most of that time. The gain is in large
+reveals, in memory, and where the detokenizer is further away than on this machine (not measured).
+
+**Memory of Spark itself** (measured on 2026-12-22, before these changes)
+
+- **Rows hardly matter; columns and tasks do.** Rows pass through in blocks of 10,000.
 - **More Spark memory does not make it faster.** 1, 2, 4 and 8 GB gave the same times. 1 GB was enough to reveal three
   columns of all 964,810 rows when the rows were passed on.
 - **Bringing all rows to the driver** (`collect()`, `toPandas()`) is different: 964,810 rows failed with 1 GB, also without
@@ -97,21 +114,26 @@ The analysts shared one Spark process with 8 tasks, which is what limits them.
 - For 8 tasks, plan 2 GB of Spark memory in a container of 6 GB.
 
 **How reveals are batched.** A task gets 10,000 rows at a time, drops duplicate tokens, and sends requests of up to 5,000
-tokens, one after the other. A request with 1 token takes 14 ms, one with 5,000 takes 36 ms. Of that, about 10 ms is the new
-TLS connection.
+tokens, one after the other.
 
 **Reveal each value once.** The same value gets a different token in every row, so the batch cannot recognize it, but the
-index can. All 964,810 rows with the customer email took 2.3 s row by row, and 1.2 s like this. It reveals 19,265 values
-instead of one per row, which also counts for the hourly cap and the audit log:
+index can. For the customer email that is 19,265 reveals instead of one per row, which also counts for the hourly cap and
+the audit log. In Python:
 
-    SELECT t.event_time, t.amount, r.email
-    FROM payment_events t LEFT JOIN (
+    detok.reveal_columns(spark.table("payments.payments.payment_events"), ["customer_email"], "FRD-2002")
+
+In SQL (`coalesce` keeps the token of a partial value, which has no index):
+
+    SELECT t.event_time, t.amount, coalesce(r.email, t.customer_email_tok) AS email
+    FROM payments.payments.payment_events t LEFT JOIN (
       SELECT customer_email_idx, detok(tok, 'FRD-2002') AS email
-      FROM (SELECT customer_email_idx, first(customer_email_tok) AS tok FROM payment_events
+      FROM (SELECT customer_email_idx, first(customer_email_tok) AS tok FROM payments.payments.payment_events
             WHERE customer_email_idx IS NOT NULL GROUP BY customer_email_idx)) r
       ON r.customer_email_idx = t.customer_email_idx
 
-Every row then shows one spelling of the value, for example without the capitals another row had.
+Every row then shows one spelling of the value, for example without the capitals another row had, or a logon name without
+its domain. Use it where values repeat. For nearly unique ones
+`detok` should be faster (not measured). In the demo add a filter: all 19,265 values are over the hourly cap.
 
 ## Build, save, move
 
@@ -119,6 +141,7 @@ Every row then shows one spelling of the value, for example without the capitals
     demo.sh verify                            # compares the tables with what was generated
     demo.sh loadtest                          # writes results/<date>.jsonl
     demo.sh memtest 1g 2g                     # memory and time by number of rows
+    demo.sh revealtest                        # cost of reveals; writes results/<date>-reveal.jsonl
     demo.sh save lakehouse/.demo-saved/FILE.tar         # stops the demo and writes one archive
     demo.sh restore lakehouse/.demo-saved/FILE.tar      # on a machine that has no demo state yet
 

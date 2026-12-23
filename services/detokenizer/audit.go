@@ -36,7 +36,12 @@ type AuditRecord struct {
 
 // fromToken fills in what a well-formed token says about itself.
 func (r *AuditRecord) fromToken(tok string, p *tokencrypto.Parsed, t *Tenant) {
-	r.TokenSHA256, r.Class, r.KeyVersion, r.DEKID = tokenHash(tok), p.Class, p.Version, p.DEKID
+	r.TokenSHA256 = tokenHash(tok)
+	r.fromParsed(p, t)
+}
+
+func (r *AuditRecord) fromParsed(p *tokencrypto.Parsed, t *Tenant) {
+	r.Class, r.KeyVersion, r.DEKID = p.Class, p.Version, p.DEKID
 	if t != nil {
 		if dek, ok := t.Registry.Get(p.DEKID); ok {
 			r.Producer = dek.Producer
@@ -57,16 +62,12 @@ func (a *Auditor) Log(recs ...AuditRecord) error {
 	if len(recs) == 0 {
 		return nil
 	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	for _, r := range recs {
-		if err := enc.Encode(r); err != nil {
-			return err
-		}
+	data, err := encodeLines(recs)
+	if err != nil {
+		return err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	data := buf.Bytes()
 	if a.torn { // keep the next records off the broken line
 		data = append([]byte{'\n'}, data...)
 	}
@@ -76,6 +77,42 @@ func (a *Auditor) Log(recs ...AuditRecord) error {
 	}
 	a.torn = err != nil
 	return err
+}
+
+// encodeLines is recs as JSON lines, in order. A batch reveal has thousands, and encoding them was
+// most of its time, so parts are encoded on several CPUs.
+func encodeLines(recs []AuditRecord) ([]byte, error) {
+	type part struct {
+		buf bytes.Buffer
+		err error
+	}
+	parts := make([]part, (len(recs)+parallelMin-1)/parallelMin)
+	parallel(len(parts), 1, func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			if len(parts) > 1 {
+				parts[i].buf.Grow(parallelMin * 600) // a record is about 500 bytes
+			}
+			enc := json.NewEncoder(&parts[i].buf)
+			for j := i * parallelMin; j < min((i+1)*parallelMin, len(recs)) && parts[i].err == nil; j++ {
+				parts[i].err = enc.Encode(&recs[j])
+			}
+		}
+	})
+	if len(parts) == 1 {
+		return parts[0].buf.Bytes(), parts[0].err
+	}
+	size := 0
+	for i := range parts {
+		if parts[i].err != nil {
+			return nil, parts[i].err
+		}
+		size += parts[i].buf.Len()
+	}
+	data := make([]byte, 0, size)
+	for i := range parts {
+		data = append(data, parts[i].buf.Bytes()...)
+	}
+	return data, nil
 }
 
 func tokenHash(tok string) string {

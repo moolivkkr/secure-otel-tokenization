@@ -235,17 +235,24 @@ func (s *Server) revealBatch(w http.ResponseWriter, r *http.Request, c *Caller, 
 
 	// Parse and authorize everything before decrypting anything.
 	resp := batchResponse{Results: make([]batchResult, len(req.Tokens))}
-	items := make([]*openItem, len(req.Tokens)) // nil: not to be decrypted
+	items := make([]*openItem, len(req.Tokens)) // nil: malformed, later also: not to be decrypted
+	parallel(len(items), parallelMin, func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			if p, err := parseToken(req.Tokens[i]); err == nil {
+				items[i] = &openItem{tok: req.Tokens[i], parsed: p, hash: tokenHash(req.Tokens[i])}
+			}
+		}
+	})
 	var open []*openItem
 	mayReveal := map[string]bool{}
 	deniedByClass := map[string]int{}
 	var deniedOrder []string
-	for i, tok := range req.Tokens {
-		p, err := parseToken(tok)
-		if err != nil {
+	for i, it := range items {
+		if it == nil {
 			resp.Results[i].Error = errMalformed
 			continue
 		}
+		p := it.parsed
 		resp.Results[i].Class = p.Class
 		ok, seen := mayReveal[p.Class]
 		if !seen {
@@ -259,10 +266,10 @@ func (s *Server) revealBatch(w http.ResponseWriter, r *http.Request, c *Caller, 
 			deniedByClass[p.Class]++
 			resp.Results[i].Error = errForbidden
 			resp.Denied++
+			items[i] = nil
 			continue
 		}
-		items[i] = &openItem{tok: tok, parsed: p}
-		open = append(open, items[i])
+		open = append(open, it)
 	}
 
 	release, ok := s.volume.Reserve(volumeKey(c.Tenant, subj.user), len(open))
@@ -300,7 +307,8 @@ func (s *Server) revealBatch(w http.ResponseWriter, r *http.Request, c *Caller, 
 			continue
 		}
 		d := rec
-		d.fromToken(it.tok, it.parsed, t)
+		d.TokenSHA256 = it.hash
+		d.fromParsed(it.parsed, t)
 		if it.err == nil {
 			d.Outcome = "revealed"
 			resp.Results[i].Value = &it.value

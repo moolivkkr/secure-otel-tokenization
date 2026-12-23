@@ -63,6 +63,14 @@ An event that has only a SID gets its account from the directory version valid a
     WHERE d.valid_from = (SELECT max(v.valid_from) FROM endpoint.security.user_directory v
                           WHERE v.user_sid_idx = e.user_sid_idx AND v.valid_from <= e.event_time);
 
+Several `detok` columns in one SELECT share one Python process per task. Where the same few values fill many rows,
+reveal each value once instead of once per row. In Python (`detok.py`):
+
+    df = detok.reveal_columns(spark.table("payments.payments.payment_events"), ["customer_email"], "FRD-2002")
+
+It joins on the index, so each row shows one spelling of the value. The [demo README](demo/README.md) has the same in SQL,
+and measurements.
+
 `detok_text(text, case)` reveals every token inside free text. A token the user may not see stays a token. A missing
 case ID, a changed token or a request over the volume cap fails the query.
 
@@ -103,7 +111,7 @@ numbers.
 - A user who may reveal a value can also save it (`CREATE TABLE AS SELECT detok(...)`). Case IDs are checked for form,
   not for existence.
 - The volume cap is held in memory: a restart clears it, and two detokenizer processes would count separately. Repeated
-  tokens in different batches, and retried tasks, count again.
+  tokens in different batches or columns, and retried tasks, count again.
 - New index keys change every index and `event_uid`. Old and new rows then no longer join, and collecting old files
   again stores them twice. No re-indexing job exists.
 - `CORP`, the `GRP-` prefix and the directory OUs that hold people are marked `SITE` in `endpoint_security.yaml` and must

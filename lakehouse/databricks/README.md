@@ -142,7 +142,7 @@ who creates and owns them in their private schema:
 
 ## To verify in a workspace
 
-- [ ] `databricks.secrets.get` works in an *iterator pandas* UDF (documented for scalar UDFs), and how fast an updated
+- [ ] `databricks.secrets.get` works in *pandas* UDFs, iterator (SQL functions) and series (notebooks) (documented for scalar UDFs), and how fast an updated
       secret is visible
 - [ ] `TaskContext` `user`: format, and its value in jobs, views and dashboards that run as their owner
 - [ ] `register()` over Databricks' Spark Connect: `addArtifacts`, and the module import in the sandbox

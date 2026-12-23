@@ -1,0 +1,40 @@
+{"tenant": "endpoint", "test": "collect", "records": 1006275, "source_mb": 3602, "seconds": 420, "cpu_seconds": 848}
+{"tenant": "payments", "test": "collect", "records": 1000000, "source_mb": 1822, "seconds": 143, "cpu_seconds": 365}
+{"tenant": "endpoint", "test": "ingest", "seconds": 188, "compact_seconds": 40}
+{"tenant": "payments", "test": "ingest", "seconds": 165, "compact_seconds": 34}
+{"tenant": "endpoint", "test": "storage", "table": "account_change", "rows": 463, "files": 28, "mb": 22.3}
+{"tenant": "endpoint", "test": "storage", "table": "network_activity", "rows": 155938, "files": 30, "mb": 171.8}
+{"tenant": "endpoint", "test": "storage", "table": "unmapped_events", "rows": 33697, "files": 30, "mb": 17.6}
+{"tenant": "endpoint", "test": "storage", "table": "process_activity", "rows": 282808, "files": 30, "mb": 415.0}
+{"tenant": "endpoint", "test": "storage", "table": "authentication", "rows": 531351, "files": 30, "mb": 496.9}
+{"tenant": "endpoint", "test": "storage", "table": "user_directory", "rows": 2018, "files": 1, "mb": 3.0}
+{"tenant": "endpoint", "test": "find", "how": "index filter", "first_s": 1.4, "median_s": 0.39, "min_s": 0.35, "max_s": 0.61}
+{"tenant": "endpoint", "test": "find", "how": "full scan of the same columns", "first_s": 1.27, "median_s": 0.89, "min_s": 0.88, "max_s": 0.97}
+{"tenant": "endpoint", "test": "aggregate", "how": "count distinct by index over all rows, reveal top 10", "first_s": 2.11, "median_s": 0.36, "min_s": 0.29, "max_s": 0.42}
+{"tenant": "endpoint", "test": "reveal", "tasks": 1, "tokens": 100, "read_only_s": 0.12, "values_per_s": 526, "first_s": 0.18, "median_s": 0.19, "min_s": 0.17, "max_s": 0.21}
+{"tenant": "endpoint", "test": "reveal", "tasks": 1, "tokens": 1000, "read_only_s": 0.12, "values_per_s": 5556, "first_s": 0.19, "median_s": 0.18, "min_s": 0.17, "max_s": 0.21}
+{"tenant": "endpoint", "test": "reveal", "tasks": 1, "tokens": 10000, "read_only_s": 0.14, "values_per_s": 43478, "first_s": 0.24, "median_s": 0.23, "min_s": 0.22, "max_s": 0.25}
+{"tenant": "endpoint", "test": "reveal", "tasks": 8, "tokens": 10000, "read_only_s": 0.16, "values_per_s": 38462, "first_s": 0.4, "median_s": 0.26, "min_s": 0.23, "max_s": 0.34}
+{"tenant": "endpoint", "test": "reveal", "tasks": 1, "tokens": 100000, "read_only_s": 0.24, "values_per_s": 140845, "first_s": 0.66, "median_s": 0.71, "min_s": 0.7, "max_s": 0.75}
+{"tenant": "endpoint", "test": "reveal", "tasks": 8, "tokens": 100000, "read_only_s": 0.28, "values_per_s": 204082, "first_s": 0.43, "median_s": 0.49, "min_s": 0.48, "max_s": 0.51}
+{"tenant": "endpoint", "test": "concurrent", "at_once": 1, "queries": 16, "p50_s": 0.17, "p95_s": 0.37, "queries_per_minute": 305}
+{"tenant": "endpoint", "test": "concurrent", "at_once": 4, "queries": 16, "p50_s": 0.31, "p95_s": 0.53, "queries_per_minute": 702}
+{"tenant": "endpoint", "test": "concurrent", "at_once": 8, "queries": 24, "p50_s": 0.52, "p95_s": 0.74, "queries_per_minute": 830}
+{"tenant": "endpoint", "test": "concurrent", "at_once": 16, "queries": 48, "p50_s": 1.02, "p95_s": 1.58, "queries_per_minute": 897}
+{"tenant": "payments", "test": "storage", "table": "unmapped_events", "rows": 4930, "files": 31, "mb": 1.3}
+{"tenant": "payments", "test": "storage", "table": "payouts", "rows": 26405, "files": 30, "mb": 23.6}
+{"tenant": "payments", "test": "storage", "table": "payment_events", "rows": 964810, "files": 30, "mb": 1366.1}
+{"tenant": "payments", "test": "storage", "table": "chargebacks", "rows": 3855, "files": 28, "mb": 10.5}
+{"tenant": "payments", "test": "find", "how": "index filter", "first_s": 1.94, "median_s": 0.62, "min_s": 0.51, "max_s": 0.81}
+{"tenant": "payments", "test": "find", "how": "full scan of the same columns", "first_s": 2.33, "median_s": 1.94, "min_s": 1.88, "max_s": 2.0}
+{"tenant": "payments", "test": "aggregate", "how": "count distinct by index over all rows, reveal top 10", "first_s": 2.42, "median_s": 0.46, "min_s": 0.45, "max_s": 0.63}
+{"tenant": "payments", "test": "reveal", "tasks": 1, "tokens": 100, "read_only_s": 0.14, "values_per_s": 455, "first_s": 0.22, "median_s": 0.22, "min_s": 0.2, "max_s": 0.23}
+{"tenant": "payments", "test": "reveal", "tasks": 1, "tokens": 1000, "read_only_s": 0.12, "values_per_s": 4762, "first_s": 0.25, "median_s": 0.21, "min_s": 0.18, "max_s": 0.22}
+{"tenant": "payments", "test": "reveal", "tasks": 1, "tokens": 10000, "read_only_s": 0.14, "values_per_s": 38462, "first_s": 0.25, "median_s": 0.26, "min_s": 0.25, "max_s": 0.31}
+{"tenant": "payments", "test": "reveal", "tasks": 8, "tokens": 10000, "read_only_s": 0.19, "values_per_s": 38462, "first_s": 0.46, "median_s": 0.26, "min_s": 0.23, "max_s": 0.33}
+{"tenant": "payments", "test": "reveal", "tasks": 1, "tokens": 100000, "read_only_s": 0.31, "values_per_s": 125000, "first_s": 0.83, "median_s": 0.8, "min_s": 0.78, "max_s": 0.83}
+{"tenant": "payments", "test": "reveal", "tasks": 8, "tokens": 100000, "read_only_s": 0.39, "values_per_s": 169492, "first_s": 0.62, "median_s": 0.59, "min_s": 0.54, "max_s": 0.68}
+{"tenant": "payments", "test": "concurrent", "at_once": 1, "queries": 16, "p50_s": 0.34, "p95_s": 0.43, "queries_per_minute": 172}
+{"tenant": "payments", "test": "concurrent", "at_once": 4, "queries": 16, "p50_s": 0.6, "p95_s": 0.76, "queries_per_minute": 389}
+{"tenant": "payments", "test": "concurrent", "at_once": 8, "queries": 24, "p50_s": 1.0, "p95_s": 1.29, "queries_per_minute": 434}
+{"tenant": "payments", "test": "concurrent", "at_once": 16, "queries": 48, "p50_s": 1.95, "p95_s": 2.3, "queries_per_minute": 452}

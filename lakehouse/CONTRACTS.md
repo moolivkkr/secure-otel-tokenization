@@ -174,6 +174,10 @@ ranges for public addresses. Every column of every table must be non-null in at 
   or workload identity in production.
 - UDFs are non-deterministic (never cached or reordered across users), and only distinct tokens in a
   batch are sent, at most 5000 a request.
+- A Python worker keeps one TLS connection for up to 30 idle seconds. The credential is read again and its owner checked
+  before every request; another certificate, server or CA means a new connection. The server verifies every request in full.
+- `reveal_columns(df, names, case_id)`: reveals each distinct indexed value once and joins it to its rows. One reveal, one
+  audit record and one count against the cap stand for all rows with that value.
 - No value, token or credential is logged or put in an exception message.
 
 ## 6. Version 2: no partial values in clear, users with their own identity

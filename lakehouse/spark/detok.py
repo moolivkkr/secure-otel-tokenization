@@ -21,8 +21,10 @@ import json
 import os
 import random
 import re
+import select
 import ssl
 import tempfile
+import threading
 import time
 import uuid
 from typing import Iterator, Tuple
@@ -46,6 +48,7 @@ MAX_TOKENS = 5000
 MAX_BODY = (8 << 20) - (64 << 10)  # the server's limit is 8 MiB; leave room for the envelope
 MAX_RESPONSE = 64 << 20  # 8 MiB of values, JSON-escaped at worst 6x, plus classes
 MAX_INDEX_VALUES = 100
+KEEP_IDLE = 30.0  # seconds; the server closes after 120, load balancers and NAT usually not before 60
 RETRY_STATUS = (502, 503)
 FATAL_KINDS = ("malformed", "unknown_key", "tampered")
 
@@ -156,10 +159,12 @@ class UserCredential:
     def principal(self):
         return self._load(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))[0]
 
-    def present(self, ctx):
-        """Load the certificate into ctx; return (principal, headers)."""
-        principal, token = self._load(ctx)
-        return principal, {"Authorization": "Bearer " + token}
+    def present(self, ctx=None):
+        """Load the certificate into ctx; return (principal, headers, digest of certificate and key).
+
+        Without ctx it is only read, to compare the digest with that of an open connection."""
+        principal, token, digest = self._load(ctx)
+        return principal, {"Authorization": "Bearer " + token}, digest
 
     def _load(self, ctx):
         # A renewal replaces three items one after the other, so a mix of old and new is read again.
@@ -169,8 +174,10 @@ class UserCredential:
                 token = token.strip()
                 problem = _credential_problem(cert, token)
                 if problem is None:
-                    _use_certificate(ctx, cert, key)
-                    return json.loads(_unb64(JWT_RE.fullmatch(token)[1]))["sub"], token
+                    if ctx is not None:
+                        _use_certificate(ctx, cert, key)
+                    digest = hashlib.sha256((cert + "\0" + key).encode()).digest()
+                    return json.loads(_unb64(JWT_RE.fullmatch(token)[1]))["sub"], token, digest
             except DetokError as e:  # not a renewal in progress
                 problem, pause = str(e), None
             except ssl.SSLError:
@@ -277,14 +284,45 @@ class DatabricksSecret(UserCredential):
         self._cached = None
 
 
+class _Kept(threading.local):
+    """The one connection a thread keeps open between requests, tasks and queries.
+
+    It saves the TLS handshake, not a check: the server verifies certificate, token and rights on every request, and
+    a connection made with another certificate, for another server or by another process is never used.
+    """
+
+    item = None  # (connection, server, certificate digest, time of last use)
+
+    def take(self, server):
+        """(connection, digest) or (None, None). The caller owns it and must keep() or close it."""
+        item, self.item = self.item, None
+        if item is None:
+            return None, None
+        conn, made_for, digest, used = item
+        if made_for == server and time.monotonic() - used < KEEP_IDLE:
+            poll = select.poll()
+            poll.register(conn.sock, select.POLLIN)
+            if not poll.poll(0):  # readable while idle means closed by the server
+                return conn, digest
+        conn.close()
+        return None, None
+
+    def keep(self, conn, server, digest):
+        self.item = (conn, server, digest, time.monotonic())
+
+
+_kept = _Kept()
+
+
 class Client:
-    """Reveals for the owner of the credential. One instance per Spark task; holds no revealed values.
+    """Reveals for the owner of the credential. Holds no revealed values.
 
     session_user is what the platform reports. It is only compared with the credential, never sent.
     """
 
     def __init__(self, config, session_user, query_id):
         self.config, self.session_user, self.query_id = config, session_user, query_id
+        self._reused = False  # whether the last request went over a kept connection
 
     def reveal(self, case_id, tokens):
         """{token: value} for distinct tokens; a token the user may not reveal maps to itself."""
@@ -332,6 +370,9 @@ class Client:
                 problem = "detokenizer refused the request: HTTP %d (%s)" % (
                     status, STATUS_HINT.get(status, "unexpected status"))
                 retry = status in RETRY_STATUS
+            if retry and self._reused:  # it was closed just as we used it: not a failed attempt
+                attempt -= 1
+                continue
             if not retry or attempt >= self.config.attempts:
                 raise DetokError(problem + (" after %d attempts" % attempt if attempt > 1 else ""))
             time.sleep(random.uniform(0, min(2.0, self.config.backoff * 2 ** (attempt - 1))))
@@ -345,18 +386,33 @@ class Client:
 
     def _once(self, path, data):
         """(status, payload, problem, retry). http.client uses no proxy settings and follows no redirect."""
-        cfg, conn, step = self.config, None, "TLS setup"
+        cfg, conn, done = self.config, None, False
+        server = (os.getpid(), cfg.host, cfg.port, cfg.ca_file, cfg.ca_pem, cfg.tls_groups)
+        self._reused = False
         try:
-            ctx = cfg.tls_context()
+            # The credential is read for every request: it may have been renewed or replaced.
             step = "user credential"
-            principal, headers = cfg.credential.present(ctx)  # read for every request: it may have been renewed
+            conn, made_with = _kept.take(server)
+            if conn is not None:
+                principal, headers, digest = cfg.credential.present()
+                if digest != made_with:
+                    conn.close()
+                    conn = None
+            if conn is None:
+                step = "TLS setup"
+                ctx = cfg.tls_context()
+                step = "user credential"
+                principal, headers, digest = cfg.credential.present(ctx)
             cfg.check_owner(principal, self.session_user)
-            headers.update({"Content-Type": "application/json", "Connection": "close"})
-            conn = http.client.HTTPSConnection(cfg.host, cfg.port, timeout=cfg.connect_timeout, context=ctx)
-            step = "connect"
-            conn.connect()
+            headers["Content-Type"] = "application/json"
+            if conn is not None:
+                self._reused = True
+            else:
+                conn = http.client.HTTPSConnection(cfg.host, cfg.port, timeout=cfg.connect_timeout, context=ctx)
+                step = "connect"
+                conn.connect()
+                conn.sock.settimeout(cfg.read_timeout)
             step = "request"
-            conn.sock.settimeout(cfg.read_timeout)
             deadline = time.monotonic() + cfg.read_timeout
             conn.request("POST", cfg.prefix + path, body=data, headers=headers)
             resp = conn.getresponse()
@@ -375,6 +431,8 @@ class Client:
                 parts.append(part)
             if resp.length:  # closed before Content-Length bytes arrived
                 return None, b"", "detokenizer connection lost", True
+            resp.close()  # read to its end; http.client wants to be told before the next request
+            done = conn.sock is not None  # else the server asked to close it
             return 200, b"".join(parts), None, False
         except DetokError as e:
             return None, b"", str(e), False
@@ -398,7 +456,9 @@ class Client:
         except Exception as e:  # e.g. http.client quotes a bad header value, which is a credential
             return None, b"", "detokenizer %s failed (%s)" % (step, type(e).__name__), False
         finally:
-            if conn is not None:
+            if done:
+                _kept.keep(conn, server, digest)
+            elif conn is not None:
                 conn.close()
 
 
@@ -431,14 +491,20 @@ def _chunks(tokens):
         yield chunk
 
 
+_task_query = (None, None)  # (task attempt, query ID), so that every batch of a task reports the same one
+
+
 def task_client(config):
+    global _task_query
     from pyspark.taskcontext import TaskContext
     tc = TaskContext.get()
     if tc is None:
         raise DetokError("not running inside a Spark task")
     query_id = tc.getLocalProperty("spark.jobGroup.id") or ""
     if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", query_id):
-        query_id = str(uuid.uuid4())
+        if _task_query[0] != tc.taskAttemptId():
+            _task_query = (tc.taskAttemptId(), str(uuid.uuid4()))
+        query_id = _task_query[1]
     return Client(config, tc.getLocalProperty("user"), query_id)
 
 
@@ -591,17 +657,52 @@ def register(spark, config=None):
     else:
         sc.addPyFile(here)
 
-    def detok(batches: Iterator[Tuple[pd.Series, pd.Series]]) -> Iterator[pd.Series]:
-        yield from detok_batches(batches, config)
+    # Series to Series, not Iterator to Iterator: Spark runs all such functions of one SELECT in one Python worker per
+    # task, but gives every iterator function workers of its own.
+    def detok(tokens: pd.Series, cases: pd.Series) -> pd.Series:
+        return next(detok_batches([(tokens, cases)], config))
 
-    def detok_text(batches: Iterator[Tuple[pd.Series, pd.Series]]) -> Iterator[pd.Series]:
-        yield from detok_text_batches(batches, config)
+    def detok_text(texts: pd.Series, cases: pd.Series) -> pd.Series:
+        return next(detok_text_batches([(texts, cases)], config))
 
-    def token_index(batches: Iterator[Tuple[pd.Series, pd.Series]]) -> Iterator[pd.Series]:
-        yield from token_index_batches(batches, config)
+    def token_index(classes: pd.Series, values: pd.Series) -> pd.Series:
+        return next(token_index_batches([(classes, values)], config))
 
     for f in (detok, detok_text, token_index):
         spark.udf.register(f.__name__, pandas_udf(f, "string").asNondeterministic())
+
+
+def reveal_columns(df, names, case_id):
+    """df plus a column <name> with the revealed <name>_tok, for each of names. Needs register() first.
+
+        detok.reveal_columns(df, ["customer_email", "card_last4"], "FRD-2002")
+
+    Where df has <name>_idx, each distinct value is revealed once and joined to its rows: fewer reveals to audit and to
+    count against the hourly cap. Every row then shows the same spelling of the value (an index ignores case, or the
+    domain of a logon name), and only the token that was opened is checked for tampering. Names, and single rows, without
+    index are revealed row by row: a partial value has none.
+    Worth it where values repeat; for nearly unique ones detok() is faster. df is read again per indexed name, so it
+    must give the same rows each time: no LIMIT without ORDER BY. A row missed that way shows its token.
+    """
+    from pyspark.sql import functions as F
+
+    if not CASE_RE.fullmatch(case_id or ""):
+        raise DetokError("a case ID such as CASE-123 is required to detokenize")
+    for name in names:
+        if name in df.columns:
+            raise DetokError("the data already has a column named like a revealed one")
+    indexed = [n for n in names if n + "_idx" in df.columns]
+    out = df.withColumns({n: F.call_udf("detok", F.col(n + "_tok"), F.lit(case_id)) for n in names if n not in indexed})
+    for n in indexed:
+        idx, tok, value = n + "_idx", n + "_tok", n + "__value"
+        once = df.where(F.col(idx).isNotNull() & F.col(tok).isNotNull()).groupBy(idx).agg(F.first(tok).alias("tok"))
+        once = once.select(F.col(idx).alias(n + "__idx"), "tok", F.call_udf("detok", "tok", F.lit(case_id)).alias(value))
+        # A token the user may not reveal comes back as it is: then every row keeps its own.
+        once = once.select(n + "__idx", F.when(F.col(value) != F.col("tok"), F.col(value)).alias(value))
+        out = (out.join(once, F.col(idx) == F.col(n + "__idx"), "left")
+               .withColumn(n, F.coalesce(value, F.call_udf("detok", F.when(F.col(idx).isNull(), F.col(tok)), F.lit(case_id)), tok))
+               .drop(n + "__idx", value))
+    return out
 
 
 def token_index(data_class, value, config=None, spark=None):

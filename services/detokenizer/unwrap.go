@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/service/kms"
@@ -122,6 +123,7 @@ const unwrapWorkers = 16
 type openItem struct {
 	tok    string
 	parsed *tokencrypto.Parsed
+	hash   string // for the audit record
 	value  string
 	err    error
 }
@@ -154,17 +156,29 @@ func (t *Tenant) openAll(ctx context.Context, items []*openItem) error {
 	return context.Cause(ctx)
 }
 
-// openGroup reveals tokens sharing one data key.
+// openGroup reveals tokens sharing one data key: one after the other until the first success, which
+// means the key is unwrapped and cached, then the rest on several CPUs.
 func (t *Tenant) openGroup(ctx context.Context, g []*openItem) error {
 	var badDEK error // the data key does not unwrap: do not ask KMS again for every token
-	for _, it := range g {
+	for i, it := range g {
 		if badDEK != nil {
 			it.err = badDEK
 			continue
 		}
 		it.value, it.err = t.open(ctx, it.tok, it.parsed.DEKID)
 		switch {
-		case it.err == nil, errors.Is(it.err, tokencrypto.ErrTampered), errors.Is(it.err, tokencrypto.ErrUnknownDEK):
+		case it.err == nil:
+			rest := g[i+1:]
+			parallel(len(rest), parallelMin, func(lo, hi int) {
+				for _, it := range rest[lo:hi] {
+					if ctx.Err() != nil {
+						return
+					}
+					it.value, _, it.err = t.Opener.Reveal(it.tok, t.Registry.Get)
+				}
+			})
+			return ctx.Err()
+		case errors.Is(it.err, tokencrypto.ErrTampered), errors.Is(it.err, tokencrypto.ErrUnknownDEK):
 		case isKMSUnavailable(it.err), ctx.Err() != nil:
 			return it.err
 		default:
@@ -172,4 +186,26 @@ func (t *Tenant) openGroup(ctx context.Context, g []*openItem) error {
 		}
 	}
 	return nil
+}
+
+// parallelMin is how many tokens are worth a goroutine: about 0.1 ms of work.
+const parallelMin = 128
+
+// parallelMax is the most CPUs one request uses at a time: more gained nothing in
+// BenchmarkBatch5000, and leaves them to other requests.
+const parallelMax = 4
+
+// parallel calls f for consecutive ranges of at least least items that together cover [0, n), on up
+// to parallelMax CPUs, and returns when all calls have.
+func parallel(n, least int, f func(lo, hi int)) {
+	parts := min(runtime.GOMAXPROCS(0), parallelMax, n/least)
+	if parts <= 1 {
+		f(0, n)
+		return
+	}
+	var wg sync.WaitGroup
+	for i := range parts {
+		wg.Go(func() { f(i*n/parts, (i+1)*n/parts) })
+	}
+	wg.Wait()
 }

@@ -1,0 +1,33 @@
+{"tenant": "payments", "test": "request", "tokens": 1, "median_ms": 12.8}
+{"tenant": "payments", "test": "request", "tokens": 1000, "median_ms": 17.7}
+{"tenant": "payments", "test": "request", "tokens": 5000, "median_ms": 37.7}
+{"tenant": "payments", "test": "0 columns", "rows": 1000, "median_s": 0.54, "min_s": 0.45, "python_peak_mb": 0}
+{"tenant": "payments", "test": "1 columns", "rows": 1000, "median_s": 0.44, "min_s": 0.43, "python_peak_mb": 617}
+{"tenant": "payments", "test": "0 columns", "rows": 100000, "median_s": 0.33, "min_s": 0.3, "python_peak_mb": 617}
+{"tenant": "payments", "test": "1 columns", "rows": 100000, "median_s": 0.58, "min_s": 0.54, "python_peak_mb": 681}
+{"tenant": "payments", "test": "0 columns", "rows": 964810, "median_s": 0.33, "min_s": 0.24, "python_peak_mb": 678}
+{"tenant": "payments", "test": "1 columns", "rows": 964810, "median_s": 2.16, "min_s": 2.01, "python_peak_mb": 748}
+{"tenant": "payments", "test": "2 columns", "rows": 964810, "median_s": 3.35, "min_s": 3.33, "python_peak_mb": 1412}
+{"tenant": "payments", "test": "3 columns", "rows": 964810, "median_s": 4.9, "min_s": 4.62, "python_peak_mb": 2058}
+{"tenant": "payments", "test": "request", "tokens": 1, "median_ms": 13.1}
+{"tenant": "payments", "test": "request", "tokens": 1000, "median_ms": 17.8}
+{"tenant": "payments", "test": "request", "tokens": 5000, "median_ms": 35.0}
+{"tenant": "payments", "test": "0 columns", "rows": 1000, "median_s": 0.49, "min_s": 0.46, "python_peak_mb": 0}
+{"tenant": "payments", "test": "1 columns", "rows": 1000, "median_s": 0.46, "min_s": 0.43, "python_peak_mb": 617}
+{"tenant": "payments", "test": "0 columns", "rows": 100000, "median_s": 0.39, "min_s": 0.37, "python_peak_mb": 617}
+{"tenant": "payments", "test": "1 columns", "rows": 100000, "median_s": 0.54, "min_s": 0.51, "python_peak_mb": 683}
+{"tenant": "payments", "test": "0 columns", "rows": 964810, "median_s": 0.28, "min_s": 0.24, "python_peak_mb": 680}
+{"tenant": "payments", "test": "1 columns", "rows": 964810, "median_s": 2.16, "min_s": 2.03, "python_peak_mb": 750}
+{"tenant": "payments", "test": "2 columns", "rows": 964810, "median_s": 3.4, "min_s": 3.36, "python_peak_mb": 1413}
+{"tenant": "payments", "test": "3 columns", "rows": 964810, "median_s": 4.88, "min_s": 4.8, "python_peak_mb": 2047}
+{"tenant": "payments", "test": "request", "tokens": 1, "median_ms": 11.6}
+{"tenant": "payments", "test": "request", "tokens": 1000, "median_ms": 18.8}
+{"tenant": "payments", "test": "request", "tokens": 5000, "median_ms": 38.1}
+{"tenant": "payments", "test": "0 columns", "rows": 1000, "median_s": 0.47, "min_s": 0.37, "python_peak_mb": 0}
+{"tenant": "payments", "test": "1 columns", "rows": 1000, "median_s": 0.49, "min_s": 0.48, "python_peak_mb": 615}
+{"tenant": "payments", "test": "0 columns", "rows": 100000, "median_s": 0.3, "min_s": 0.29, "python_peak_mb": 615}
+{"tenant": "payments", "test": "1 columns", "rows": 100000, "median_s": 0.52, "min_s": 0.52, "python_peak_mb": 683}
+{"tenant": "payments", "test": "0 columns", "rows": 964810, "median_s": 0.23, "min_s": 0.21, "python_peak_mb": 682}
+{"tenant": "payments", "test": "1 columns", "rows": 964810, "median_s": 2.17, "min_s": 2.14, "python_peak_mb": 744}
+{"tenant": "payments", "test": "2 columns", "rows": 964810, "median_s": 3.32, "min_s": 3.31, "python_peak_mb": 1408}
+{"tenant": "payments", "test": "3 columns", "rows": 964810, "median_s": 4.78, "min_s": 4.67, "python_peak_mb": 2050}

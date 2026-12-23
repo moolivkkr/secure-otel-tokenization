@@ -134,6 +134,9 @@ def untok(t):
 
 
 class Stub(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"  # connections stay open, as with the detokenizer
+    disable_nagle_algorithm = True
+
     def log_message(self, *a):
         pass
 
@@ -205,6 +208,7 @@ class TlsServer(http.server.ThreadingHTTPServer):
 
     def finish_request(self, request, client_address):
         with self.tls.wrap_socket(request, server_side=True) as s:  # in the connection's own thread
+            self.connections.append(s)
             super().finish_request(s, client_address)
 
     def handle_error(self, *a):
@@ -214,7 +218,7 @@ class TlsServer(http.server.ThreadingHTTPServer):
 @contextlib.contextmanager
 def serve():
     srv = TlsServer(("127.0.0.1", 0), Stub)
-    srv.requests, srv.script = [], []
+    srv.requests, srv.script, srv.connections = [], [], []
     srv.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     srv.tls.load_cert_chain(path("server.pem"), path("server.key"))
     srv.tls.verify_mode = ssl.CERT_REQUIRED
@@ -248,6 +252,7 @@ class TestCase(unittest.TestCase):
 
 class Base(TestCase):
     def setUp(self):
+        self.task = 1
         self.srv = self.enterContext(serve())
         self.enterContext(mock.patch.object(d.UserCredential, "pauses", ()))
         self.props = {}
@@ -258,7 +263,7 @@ class Base(TestCase):
         return config(self.srv.server_port, files(who) if isinstance(who, str) else who, **kw)
 
     def with_context(self, props):
-        tc = None if props is None else types.SimpleNamespace(getLocalProperty=props.get)
+        tc = None if props is None else types.SimpleNamespace(getLocalProperty=props.get, taskAttemptId=lambda: self.task)
         mod = types.ModuleType("pyspark.taskcontext")
         mod.TaskContext = types.SimpleNamespace(get=lambda: tc)
         self.enterContext(mock.patch.dict(sys.modules, {
@@ -614,6 +619,7 @@ class TransportTest(Base):
             h.send_header("Content-Length", "1000")
             h.end_headers()
             h.wfile.write(b'{"results"')
+            h.close_connection = True
 
         self.srv.script[:] = [drop, cut]
         self.assertEqual(self.one(), ["ann"])
@@ -633,6 +639,7 @@ class TransportTest(Base):
     def test_slow_drip_hits_the_deadline(self):
         def drip(h, body):
             h.send_response(200)
+            h.send_header("Connection", "close")
             h.end_headers()
             with contextlib.suppress(OSError):
                 for _ in range(40):
@@ -641,6 +648,70 @@ class TransportTest(Base):
 
         self.srv.script[:] = [drip]
         self.fails("response timed out", self.one, self.config(read_timeout=0.3))
+
+    def test_connection_is_reused(self):
+        for i in range(3):
+            self.assertEqual(self.detok([tok("a%d" % i)], ["CASE-1"]), ["a%d" % i])
+            self.task += 1
+        self.assertEqual((len(self.srv.requests), len(self.srv.connections)), (3, 1))
+
+    def test_another_user_never_gets_the_connection(self):
+        e = tok("ann@x", "email")
+        for who, want in (("alice", "ann@x"), ("tina", e), ("alice", "ann@x"), ("nora", e)):
+            self.assertEqual(self.detok([e], ["CASE-1"], self.config(who)), [want])
+        self.assertEqual(len(self.srv.connections), 4)
+
+    def test_owner_is_checked_on_a_kept_connection(self):
+        cfg = self.config(session_users="{name}@example.com")
+        self.props["user"] = "alice@example.com"
+        self.one(cfg)
+        self.props["user"] = "tina@example.com"
+        self.fails("does not belong", self.one, cfg)
+        self.assertEqual(len(self.srv.requests), 1)
+
+    def test_other_server_or_trust_is_not_reused(self):
+        self.one()
+        self.fails("not trusted", self.one, self.config(ca_file=path("otherca.pem")))
+        with serve() as other:
+            self.assertEqual(self.one(config(other.server_port, files("alice"))), ["ann"])
+            self.assertEqual(len(other.requests), 1)
+
+    def test_kept_connection_that_went_away(self):
+        """Closed while idle, closed on the next request, too old, or made before a fork: a new one, no failed attempt."""
+        cfg = self.config(attempts=1)
+
+        def close(h, body):
+            h.close_connection = True
+
+        self.one(cfg)
+        self.srv.connections[-1].shutdown(socket.SHUT_RDWR)
+        time.sleep(0.05)
+        self.assertEqual(self.one(cfg), ["ann"])
+        self.srv.script[:] = [close]
+        self.assertEqual(self.one(cfg), ["ann"])
+        n = len(self.srv.connections)
+        with mock.patch.object(d, "KEEP_IDLE", 0):
+            self.assertEqual(self.one(cfg), ["ann"])
+        with mock.patch.object(os, "getpid", lambda: -1):
+            self.assertEqual(self.one(cfg), ["ann"])
+        self.assertEqual(len(self.srv.connections), n + 2)
+
+    def test_server_may_ask_to_close(self):
+        self.srv.script[:] = [lambda h, b: h.reply(200, {"results": [{"value": "ann", "class": "username"}]}, [("Connection", "close")])]
+        self.assertEqual([self.one(), self.one()], [["ann"]] * 2)
+        self.assertEqual(len(self.srv.connections), 2)
+
+    def test_not_kept_after_a_failure(self):
+        self.srv.script[:] = [403]
+        self.fails("HTTP 403", self.one)
+        self.assertEqual(self.one(), ["ann"])
+        self.assertEqual(len(self.srv.connections), 2)
+
+    def test_one_query_id_per_task(self):
+        for self.task in (1, 1, 2):
+            self.one()
+        ids = [r[2]["query_id"] for r in self.srv.requests]
+        self.assertEqual((ids[0] == ids[1], ids[1] == ids[2]), (True, False))
 
     def test_redirect_refused(self):
         where = [("Location", "https://127.0.0.1:%d/elsewhere" % self.srv.server_port)]
@@ -921,6 +992,33 @@ class SparkTest(TestCase):
             self.assertEqual(r.t, "u%d" % (r.id % 700) if r.id % 5 else None)
             self.assertEqual(r.x, "cmd u%d /x" % r.id)
         self.assertFalse(any("on_behalf_of" in r[2] for r in self.srv.requests))
+
+    def test_columns_share_one_python_worker(self):
+        q = self.spark.sql("SELECT detok(t, c) a, detok(concat(t, ''), c) b, detok_text(txt, c) x FROM ev")
+        plan = self.spark._jvm.PythonSQLUtils.explainString(q._jdf.queryExecution(), "simple")
+        self.assertEqual(plan.count("ArrowEvalPython"), 1, plan)
+
+    def test_reveal_columns(self):
+        rows = [(i, tok("u%d" % (i % 7)) if i % 5 else None, tok("p%d" % i), tok("e%d@x" % (i % 3), "email")) for i in range(400)]
+        part = "tok:email:v1:." + tok("part", "email").split(".", 1)[1]  # no index, in a column that has one
+        rows = [(i, u, u and u.split(":")[3].split(".")[0], p, e, e.split(":")[3].split(".")[0]) for i, u, p, e in rows]
+        df = self.spark.createDataFrame(rows, "id int, u_tok string, u_idx string, p_tok string, e_tok string, e_idx string").repartition(4)
+        mixed = d.reveal_columns(df.selectExpr("id", "if(id = 3, '%s', e_tok) e_tok" % part, "if(id = 3, null, e_idx) e_idx"), ["e"], "CASE-1")
+        self.assertEqual({r.id: r.e for r in mixed.collect()}, {i: "part" if i == 3 else "e%d@x" % (i % 3) for i in range(400)})
+        self.srv.requests.clear()
+        got = d.reveal_columns(df, ["u", "p", "e"], "CASE-1")
+        self.assertEqual(got.columns, df.columns + ["p", "u", "e"])
+        got = got.collect()
+        self.assertEqual(len(got), 400)
+        for r in got:
+            self.assertEqual((r.u, r.p, r.e), ("u%d" % (r.id % 7) if r.id % 5 else None, "p%d" % r.id, "e%d@x" % (r.id % 3)))
+        sent = [t for q in self.srv.requests for t in q[2]["tokens"]]
+        self.assertEqual(len(sent), 7 + 400 + 3)
+        self.login("tina")  # may not reveal emails: every row keeps its own token
+        self.assertTrue(all(r.e == r.e_tok and r.p == "p%d" % r.id for r in d.reveal_columns(df, ["e", "p"], "CASE-1").collect()))
+        for names, case in ((["u"], "x"), (["u"], None), (["id"], "CASE-1")):
+            with self.assertRaises(d.DetokError):
+                d.reveal_columns(df, names, case)
 
     def test_a_query_keeps_the_user_it_was_built_with(self):
         text = "SELECT id, t, detok(t, c) v FROM ev WHERE t IS NOT NULL"

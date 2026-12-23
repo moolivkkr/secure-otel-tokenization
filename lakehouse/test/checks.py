@@ -2,8 +2,10 @@
 
   checks.py check|cap <tenant>
 """
+import ipaddress
 import json
 import os
+import re
 import sys
 
 import normalize
@@ -79,6 +81,36 @@ class Lake:
             n = self.q(f"SELECT count(*) n FROM ${f['table']} WHERE {f['column']} = '{ix}' AND source = '{f['source']}'")[0]["n"]
             got.append(n)
         check(got == [f["count"] for f in facts], f"{label}: one index finds it in {len(facts)} places", (got, facts))
+
+
+def same(v):
+    """One spelling for all that share an index: see Normalize in internal/tokencrypto."""
+    try:
+        ip = ipaddress.ip_address(v)
+        return str(getattr(ip, "ipv4_mapped", None) or ip)
+    except ValueError:
+        v = re.sub(r"[\s-]", "", v).casefold()
+        return re.sub(r"^.*\\|@.*$", "", v)  # a logon name with or without its domain; emails differ before the @
+
+
+def each_value_once(lake, table, names, case, may, may_not):
+    """detok.reveal_columns gives every row the value detok gives it, spelling aside, and with the user's rights only."""
+    cols = ", ".join(f"{n}_tok, {n}_idx" for n in names)
+    n = lake.q(f"SELECT count(*) n FROM ${table}")[0]["n"]
+    some = f"pmod(xxhash64(event_uid), {max(1, n // 400)}) = 0"  # about 400 rows: the hourly cap applies here too
+    for user in (may, may_not):
+        lake.sign_in(user)
+        df = lake.spark.sql(f"SELECT event_uid, {cols} FROM {lake.fq}.{table} WHERE {some}")
+        got = {r["event_uid"]: tuple(r[n] for n in names) for r in detok.reveal_columns(df, names, case).collect()}
+        want = lake.q(f"SELECT event_uid, {', '.join(f'detok({n}_tok, {case!r}) {n}' for n in names)} FROM ${table} WHERE {some}", user)
+        want = {r["event_uid"]: tuple(r[n] for n in names) for r in want}
+        def fold(d):
+            return {k: tuple(v if v is None or v.startswith("tok:") else same(v) for v in t) for k, t in d.items()}
+        check(len(got) > 100 and fold(got) == fold(want), f"reveal_columns as {user}: same as detok in all {len(got)} rows",
+              [(got.get(k), v) for k, v in want.items() if fold({0: got.get(k) or ()}) != fold({0: v})][:3])
+        kept = sum(1 for t in got.values() if (t[-1] or "").startswith("tok:"))
+        check((kept > 0) == (user == may_not), f"reveal_columns as {user}: {names[-1]} {'revealed' if user == may else 'stays a token'}", kept)
+
 
 
 def storage(lake, planted):
@@ -180,6 +212,7 @@ def endpoint(lake, planted, rows):
           "soc-tier1 finds the brute force by address; sees user, address and host", r)
     lake.rows_by_index(p["one_address"]["rows"], "ip", p["one_address"]["ip"], "tina", "one IP address")
     lake.rows_by_index(p["one_machine"]["rows"], "hostname", p["one_machine"]["hostname"], "tina", "one machine, short and full name")
+    each_value_once(lake, "authentication", ["user_name", "src_endpoint_ip", "user_sid"], case, "alice", "tina")
     v6 = p["one_ipv6_two_spellings"]
     check(len({lake.idx("ip", x, "tina") for x in v6["spellings"]}) == 1, "two spellings of one IPv6 address have one index")
     e = lake.idx_error("sid", a["sid"], "tina")
@@ -229,6 +262,8 @@ def payments(lake, planted, rows):
     check(pushed(lake, "payment_events", "customer_email_idx", ix), "the index filter is pushed down to Iceberg")
     r = lake.q(f"SELECT DISTINCT detok(beneficiary_iban_tok, '{case}') i FROM $payouts WHERE beneficiary_email_idx = '{ix}'", "pam")
     check([x["i"].replace(" ", "") for x in r] == [u["iban"]], "payments-investigator reveals the IBAN", r)
+
+    each_value_once(lake, "payment_events", ["customer_email", "card"], case, "pam", "frank")
 
     m = p["near_misses"]
     r = lake.q(f"SELECT {', '.join(m['clear_columns'])}, message FROM $payment_events WHERE event_id = '{m['event_id']}'")

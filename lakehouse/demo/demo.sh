@@ -10,6 +10,7 @@
 #   demo.sh verify                          compare the loaded data with what was generated
 #   demo.sh loadtest                        measure queries and reveals; writes results/
 #   demo.sh memtest [1g 4g ...]            memory and time by number of rows, per Spark memory size
+#   demo.sh revealtest                      cost of reveals: one request, columns, each value once
 #   demo.sh save FILE.tar | restore FILE.tar  everything in one archive, including private keys
 #
 # State: lakehouse/.demo (keys, users, audit logs; mode 0700, git-ignored) and the Docker volume
@@ -109,6 +110,11 @@ case "${1:-}" in
       platform_stop load; ls -l "$S/$t/audit-mem.jsonl" | awk '{print "audit log: " $5/1e6 " MB"}'; rm -f "$S/$t/audit-mem.jsonl"
     done
     say "written to $f" ;;
+  revealtest) # TENANT=payments
+    need_up; mkdir -p "$demo/results"; f="$demo/results/$(date +%F)-reveal.jsonl"; t="${TENANT:-payments}"
+    platform_detokenizer load "$t" 18803 "$S/$t/audit-load.jsonl" -values-per-hour 1000000000 -batch-rate 1000000 -rate 1000000
+    CAP_PORT=18803 job "$t" /work/revealtest.py "${@:2}" | sed -n 's/^REVEAL //p' | tee -a "$f"
+    platform_stop load; rm -f "$S/$t/audit-load.jsonl"; say "added to $f" ;;
   save)
     f="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"; [ ! -e "$f" ] || { echo "$f exists" >&2; exit 1; }
     down; umask 077; tmp="$(mktemp -d "$(dirname "$f")/.demo-save.XXXX")"; trap 'rm -rf "$tmp"' EXIT
@@ -124,5 +130,5 @@ case "${1:-}" in
     tar -C "$tmp" -xf "$f"; tar -C "$here" -xf "$tmp/state.tar"
     docker volume create --label com.docker.compose.project="$COMPOSE_PROJECT_NAME" --label com.docker.compose.volume=s3 "$volume" >/dev/null
     archive "$tmp" -xf /io/s3.tar -C /data; up; say "restored and running" ;;
-  *) sed -n '2,21p' "$0"; exit 2 ;;
+  *) sed -n '2,22p' "$0"; exit 2 ;;
 esac
