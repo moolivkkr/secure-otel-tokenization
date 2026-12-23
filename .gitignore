@@ -8,3 +8,5 @@ agent_state/tmp/
 lakehouse/.demo/
 lakehouse/.demo-saved/
 __pycache__/
+# compiled programs left by a plain `go build` in the module folder
+/services/detokenizer/detokenizer

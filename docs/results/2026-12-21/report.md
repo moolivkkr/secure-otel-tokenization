@@ -18,7 +18,7 @@ Kishore Mooli
 - Per run: 5 s warm-up, 30 s measured, 10 s drain. CPU from the agent's cgroup `cpu.stat`; memory from `memory.peak` and per-second `memory.current`, sampled from the harness through the host cgroup tree. Collector internal metrics (level normal) scraped at the end of each run, on in every configuration.
 - Plan (`scripts/perf-matrix.sh`): sweep A, 1 and 2 cores × 256 B / 1 KiB / 8 KiB × 0 / 2 / 10 PII values at 2,000/s with 2 decoys; sweep B, 0 / 5 / 10 decoys; sweep C, 1 / 2 / 4 cores × 1,000 / 5,000 / 10,000 / 20,000 records/s.
 - Environment: Docker Desktop Linux VM, 24 CPUs. Other containers were running on the same Docker host during the run. The same matrix on target EC2 instance types is part of the larger test plan.
-- Raw data: `raw/results.jsonl` (one object per run) and `raw/runs.tar.gz` (per-second samples, per-second throughput, collector metrics and agent config per run). The deck source is in `deck/`; `scripts/perf-deck.py` regenerates it.
+- Raw data: `raw/results.jsonl` (one object per run) and `raw/runs.tar.gz` (per-second samples, per-second throughput, collector metrics and agent config per run). The deck source is no longer stored in `deck/`; `scripts/perf-deck.py` regenerates it.
 
 ## Correctness under load
 
