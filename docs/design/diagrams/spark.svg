@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 284" width="722" height="284" role="img" aria-label="Spark sees tokens; values appear only in the result, under the analyst&#x27;s own rights" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Spark sees tokens; values appear only in the result, under the analyst&#x27;s own rights</text>
+<rect x="0" y="34" width="150" height="58" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="75" y="60" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Collector</text>
+<text x="75" y="74.5" font-size="11" fill="#5B6475" text-anchor="middle">tokenize, as in 8.1</text>
+<rect x="190" y="34" width="150" height="58" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="265" y="60" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">S3 landing</text>
+<text x="265" y="74.5" font-size="11" fill="#5B6475" text-anchor="middle">tokens and masks</text>
+<rect x="380" y="34" width="150" height="58" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="455" y="60" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Iceberg tables</text>
+<text x="455" y="74.5" font-size="11" fill="#5B6475" text-anchor="middle">_tok and _idx columns</text>
+<polyline points="150,63 190,63" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="190.0,63.0 183.3,60.0 183.3,66.0" fill="#8B8E84"/>
+<polyline points="340,63 380,63" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="380.0,63.0 373.3,60.0 373.3,66.0" fill="#8B8E84"/>
+<text x="170" y="56" font-size="11" fill="#5B6475" text-anchor="middle">L1</text>
+<text x="360" y="56" font-size="11" fill="#5B6475" text-anchor="middle">L2</text>
+<rect x="0" y="150" width="150" height="68" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="75" y="181" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Analyst</text>
+<text x="75" y="195.5" font-size="11" fill="#5B6475" text-anchor="middle">long-term certificate</text>
+<rect x="380" y="150" width="150" height="68" rx="6" fill="#D9E6F5" stroke="#1F6FCB" stroke-width="1.8"/>
+<text x="455" y="174" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Spark query</text>
+<text x="455" y="188.5" font-size="11" fill="#5B6475" text-anchor="middle">join on _idx,</text>
+<text x="455" y="203" font-size="11" fill="#5B6475" text-anchor="middle">then detok(_tok, case)</text>
+<rect x="190" y="226" width="150" height="52" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="265" y="249" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">ZTS</text>
+<text x="265" y="263.5" font-size="11" fill="#5B6475" text-anchor="middle">confirms the person</text>
+<rect x="580" y="34" width="140" height="58" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="650" y="60" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">AWS KMS</text>
+<text x="650" y="74.5" font-size="11" fill="#5B6475" text-anchor="middle">reveal private keys</text>
+<rect x="580" y="150" width="140" height="68" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="650" y="174" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Detokenization</text>
+<text x="650" y="188.5" font-size="11" fill="#5B6475" text-anchor="middle">grant per class,</text>
+<text x="650" y="203" font-size="11" fill="#5B6475" text-anchor="middle">audit, then value</text>
+<polyline points="455,92 455,150" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="455.0,150.0 458.0,143.3 452.0,143.3" fill="#8B8E84"/>
+<text x="463" y="125" font-size="11" fill="#5B6475" text-anchor="start">L4 filter, join</text>
+<polyline points="75,218 75,252 190,252" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="190.0,252.0 183.3,249.0 183.3,255.0" fill="#8B8E84"/>
+<polygon points="75.0,218.0 72.0,224.7 78.0,224.7" fill="#8B8E84"/>
+<text x="82" y="244" font-size="11" fill="#5B6475" text-anchor="start">L3 user-login</text>
+<polyline points="150,180 380,180" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="380.0,180.0 373.3,177.0 373.3,183.0" fill="#8B8E84"/>
+<text x="265" y="173" font-size="11" fill="#5B6475" text-anchor="middle">query, 60-minute credential</text>
+<polyline points="530,172 580,172" fill="none" stroke="#1F6FCB" stroke-width="2.2"/>
+<polygon points="580.0,172.0 572.5,168.7 572.5,175.3" fill="#1F6FCB"/>
+<polyline points="580,200 530,200" fill="none" stroke="#1F6FCB" stroke-width="2.2" stroke-dasharray="5 4"/>
+<polygon points="530.0,200.0 537.5,203.3 537.5,196.7" fill="#1F6FCB"/>
+<text x="555" y="163" font-size="11" fill="#1F2430" text-anchor="middle" font-weight="600">L5</text>
+<text x="555" y="215" font-size="11" fill="#1F2430" text-anchor="middle" font-weight="600">L6</text>
+<polyline points="650,150 650,92" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="650.0,92.0 647.0,98.7 653.0,98.7" fill="#8B8E84"/>
+<polygon points="650.0,150.0 653.0,143.3 647.0,143.3" fill="#8B8E84"/>
+<text x="658" y="125" font-size="11" fill="#5B6475" text-anchor="start">unwrap</text>
+</svg>

@@ -1,0 +1,2855 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Two-Way Tokenization with Workload Identity: Technical Specification</title><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono&family=IBM+Plex+Sans:wght@400;600;700&display=swap"><style>
+@page{size:Letter;margin:20mm 18mm 18mm}
+*{box-sizing:border-box}
+body{font:15px/1.5 'IBM Plex Sans','Helvetica Neue',Arial,sans-serif;color:#1F2430;max-width:860px;margin:40px auto;padding:0 24px}
+h1{font-size:30px;line-height:1.2;color:#14213D;margin:0 0 8px}h1+p{color:#5B6475;margin:0 0 24px}
+h2{font-size:22px;color:#14213D;margin:34px 0 10px;padding-top:12px;border-top:3px solid #D2652A}h3{font-size:16.5px;color:#14213D;margin:24px 0 8px}
+p,ul,ol{margin:0 0 11px}li{margin-bottom:4px}
+code{font:0.88em 'IBM Plex Mono','SF Mono',Menlo,monospace;background:#F3F1EA;padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:#F3F1EA;padding:12px 14px;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.4}pre code{padding:0;background:none;font-size:12px}
+table{border-collapse:collapse;width:100%;margin:6px 0 16px;font-size:13px;line-height:1.4}
+th,td{border:1px solid #DDD9CF;padding:6px 9px;text-align:left;vertical-align:top;overflow-wrap:break-word}th{background:#ECEAE3;font-weight:600}
+figure{margin:12px 0 16px}figure svg{display:block;width:100%;height:auto}figcaption{color:#5B6475;font-size:12.5px;margin-top:8px}
+@media print{body{max-width:none;margin:0;padding:0;font-size:10.5pt}h2,h3{break-after:avoid}tr,figure,li{break-inside:avoid}
+pre{break-inside:auto}thead{display:table-header-group}table{font-size:9pt}pre code{font-size:8.3pt}p{orphans:3;widows:3}figure{break-before:auto}}
+</style></head><body>
+<h1 id="two-way-tokenization-with-workload-identity-technical-specification">Two-Way Tokenization with Workload Identity: Technical Specification</h1>
+<p>Kishore Mooli · 23 December 2026 (first issued 15 October 2026)</p>
+<h2 id="1-overview-and-scope">1. Overview and scope</h2>
+<p>This specification describes how logs are tokenized on each machine, how tokens are revealed centrally, and how every party proves its identity with Athenz workload certificates. It is the build, operate and audit reference; the proposal and the white paper give the rationale and history. Sections 1 to 14 assume a single tenant unless they say otherwise.</p>
+<p><strong>Changed since October.</strong> Data keys are wrapped with hybrid post-quantum HPKE, and the reveal private keys live in AWS KMS (sections 4 and 5). People reveal under their own identity, with grants per data class and a batch interface (sections 6 and 7). A Spark path reads tokenized records from S3 (section 8.6). None of this has run against AWS, Databricks or a production Athenz; section 13.3 lists what is not verified.</p>
+<p><strong>Goals.</strong></p>
+<ul>
+<li>No PII leaves a machine in cleartext; secrets are masked and never revealable.</li>
+<li>An authorized analyst can recover an original value for a named case, through one audited service.</li>
+<li>Every connection carries a certificate-bound identity; no data key, index key or reveal key is written to disk in cleartext outside dev builds.</li>
+</ul>
+<p><strong>Non-goals.</strong> Tokenizing traces and metrics (they are masked only); isolation of several tenants inside one detokenizer process in dev mode (the lakehouse runs one process per tenant); detection that needs dictionaries or machine learning (names, street addresses); format-preserving tokens.</p>
+<p><strong>Glossary.</strong></p>
+<table>
+<colgroup><col style="width: 29%" /><col style="width: 71%" /></colgroup>
+<thead>
+<tr>
+<th>Term</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Data class</td>
+<td>Kind of PII with its own keys and reveal grant. Built in: <code>card</code>, <code>ssn</code>, <code>email</code>, <code>iban</code>, <code>phone</code>; more can be configured</td>
+</tr>
+<tr>
+<td>Token</td>
+<td><code>tok:&lt;class&gt;:v&lt;version&gt;:&lt;index&gt;.&lt;data key id&gt;.&lt;ciphertext&gt;~</code>, the replacement for one PII value</td>
+</tr>
+<tr>
+<td>Data key (DEK)</td>
+<td>AES-256 key created by one agent for one class, rotated every 4 h</td>
+</tr>
+<tr>
+<td>Reveal key pair</td>
+<td>Per-class hybrid post-quantum HPKE key pair (ML-KEM-1024 + P-384); agents hold the public key; both private halves are AWS KMS keys that only the detokenization service may use</td>
+</tr>
+<tr>
+<td>Index key</td>
+<td>Per-class HMAC key; equal values give equal indexes so analysts can pivot</td>
+</tr>
+<tr>
+<td>Wrapped DEK</td>
+<td>A data key sealed to the reveal public key, registered with the detokenization service</td>
+</tr>
+<tr>
+<td>Producer</td>
+<td><code>&lt;principal&gt;/&lt;instance id&gt;</code> of the agent that created a data key</td>
+</tr>
+<tr>
+<td>Workload certificate</td>
+<td>Athenz X.509 certificate for a service instance, derived from the machine's device certificate</td>
+</tr>
+<tr>
+<td>Bound token</td>
+<td>ZTS access token whose <code>cnf x5t#S256</code> claim names the certificate it must be presented with (RFC 8705)</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Requirements traceability.</strong></p>
+<table>
+<colgroup><col style="width: 43%" /><col style="width: 42%" /><col style="width: 15%" /></colgroup>
+<thead>
+<tr>
+<th>Requirement</th>
+<th>How it is met</th>
+<th>Section</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>FR-REDACT-01 to 04: one-pass multi-pattern matching, rule packs, allow-lists, metrics</td>
+<td>Pattern engine; PII and credentials packs; per-rule metrics with no values</td>
+<td>3, 10</td>
+</tr>
+<tr>
+<td>FR-REDACT-05: record why upstream is insufficient</td>
+<td>Decision record D-REDACT-ENGINE</td>
+<td>14</td>
+</tr>
+<tr>
+<td>FR-TOKEN-01, 06: tokenize at the agent; reveal only in a separate audited service</td>
+<td><code>tokenize</code> processor; detokenization service</td>
+<td>3, 7</td>
+</tr>
+<tr>
+<td>FR-TOKEN-02: FF1 or vault mapping</td>
+<td><strong>Deviation:</strong> HPKE-wrapped AES-256-GCM data keys (draft decision D-003)</td>
+<td>4</td>
+</tr>
+<tr>
+<td>FR-TOKEN-03: deterministic or randomized per class</td>
+<td>Ciphertext always randomized; deterministic index per class, optional</td>
+<td>3, 4</td>
+</tr>
+<tr>
+<td>FR-TOKEN-04: key version in tokens</td>
+<td><code>v&lt;version&gt;</code> field</td>
+<td>3</td>
+</tr>
+<tr>
+<td>FR-TOKEN-05: keys fetched with the Athenz identity, held in memory</td>
+<td><code>athenzkeys</code> extension fetches public and index keys from the detokenization service; reveal private keys in AWS KMS (<code>internal/kmskeys</code>)</td>
+<td>5</td>
+</tr>
+<tr>
+<td>FR-AUTH-01, 03, 04, 08: mTLS and cert-bound tokens over OTLP/gRPC</td>
+<td><code>workloadauth</code> client and server</td>
+<td>6</td>
+</tr>
+<tr>
+<td>FR-AUTH-02: one <code>athenzauth</code> extension</td>
+<td><strong>Deviation:</strong> <code>workloadauth</code> (identity platform) plus <code>athenzkeys</code></td>
+<td>6</td>
+</tr>
+<tr>
+<td>FR-AUTH-07: identity binding of resource attributes</td>
+<td><strong>Not built;</strong> superseded by a signed-JWT approach, open</td>
+<td>14</td>
+</tr>
+<tr>
+<td>FR-ID-01 to 03: device-certificate enrollment, refresh</td>
+<td><code>identity-agent</code></td>
+<td>6</td>
+</tr>
+<tr>
+<td>NFR-SEC-01: no secrets at rest</td>
+<td>Agents: memory only. Service: reveal private keys in AWS KMS, index keys stored only as KMS ciphertext (<code>kms.json</code>). Dev builds still use static key files</td>
+<td>5, 9</td>
+</tr>
+<tr>
+<td>NFR-PERF-01 to 03</td>
+<td>Measured; 01 not yet met, 02 not load-tested, 03 met</td>
+<td>12</td>
+</tr>
+<tr>
+<td>NFR-REL-01: no data dropped when credentials refresh</td>
+<td>Dual-token rotation; zero loss measured</td>
+<td>6, 13</td>
+</tr>
+</tbody>
+</table>
+<h2 id="2-architecture">2. Architecture</h2>
+<h3 id="21-context">2.1 Context</h3>
+<figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 394" width="722" height="394" role="img" aria-label="Tokens are created on the machine; only the key services can reverse them" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Tokens are created on the machine; only the key services can reverse them</text>
+<rect x="0" y="32" width="335" height="92" rx="6" fill="#F1F1EC" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="12" y="49" font-size="11" fill="#5B6475" text-anchor="start">Identity services (exist)</text>
+<rect x="357" y="32" width="363" height="92" rx="6" fill="#F1F1EC" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="369" y="49" font-size="11" fill="#5B6475" text-anchor="start">Key services</text>
+<rect x="14" y="58" width="145" height="52" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="86.5" y="81" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">CLM</text>
+<text x="86.5" y="95.5" font-size="11" fill="#5B6475" text-anchor="middle">device certificates</text>
+<rect x="176" y="58" width="145" height="52" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="248.5" y="81" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Athenz ZTS</text>
+<text x="248.5" y="95.5" font-size="11" fill="#5B6475" text-anchor="middle">certificates, tokens</text>
+<rect x="371" y="58" width="165" height="52" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="453.5" y="81" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Detokenization</text>
+<text x="453.5" y="95.5" font-size="11" fill="#5B6475" text-anchor="middle">keys, registry, reveal, audit</text>
+<rect x="560" y="58" width="146" height="52" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="633" y="81" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">AWS KMS</text>
+<text x="633" y="95.5" font-size="11" fill="#5B6475" text-anchor="middle">reveal private keys</text>
+<polyline points="536,84 560,84" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="560.0,84.0 553.3,81.0 553.3,87.0" fill="#8B8E84"/>
+<polygon points="536.0,84.0 542.7,87.0 542.7,81.0" fill="#8B8E84"/>
+<rect x="0" y="170" width="498" height="124" rx="6" fill="#F1F1EC" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="12" y="285" font-size="11" fill="#5B6475" text-anchor="start">Each machine: two services</text>
+<rect x="14" y="184" width="217" height="80" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="122.5" y="214" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">identity-agent</text>
+<text x="122.5" y="228.5" font-size="11" fill="#5B6475" text-anchor="middle">device cert to Athenz cert</text>
+<text x="122.5" y="243" font-size="11" fill="#5B6475" text-anchor="middle">writes /run/identity</text>
+<rect x="266" y="184" width="218" height="80" rx="6" fill="#D9E6F5" stroke="#1F6FCB" stroke-width="1.8"/>
+<text x="375" y="214" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">cyber-otel agent</text>
+<text x="375" y="228.5" font-size="11" fill="#5B6475" text-anchor="middle">tokenize PII, mask secrets</text>
+<text x="375" y="243" font-size="11" fill="#5B6475" text-anchor="middle">athenzkeys + workloadauth</text>
+<rect x="541" y="184" width="179" height="62" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="630.5" y="212" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Analyst</text>
+<text x="630.5" y="226.5" font-size="11" fill="#5B6475" text-anchor="middle">own certificate; reveal by case</text>
+<polyline points="86,110 86,184" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="86.0,184.0 89.0,177.3 83.0,177.3" fill="#8B8E84"/>
+<text x="93" y="151" font-size="11" fill="#5B6475" text-anchor="start">device cert</text>
+<polyline points="212,110 212,184" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="212.0,184.0 215.0,177.3 209.0,177.3" fill="#8B8E84"/>
+<polygon points="212.0,110.0 209.0,116.7 215.0,116.7" fill="#8B8E84"/>
+<text x="219" y="151" font-size="11" fill="#5B6475" text-anchor="start">register</text>
+<polyline points="294,110 294,184" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="294.0,184.0 297.0,177.3 291.0,177.3" fill="#8B8E84"/>
+<polygon points="294.0,110.0 291.0,116.7 297.0,116.7" fill="#8B8E84"/>
+<text x="301" y="151" font-size="11" fill="#5B6475" text-anchor="start">tokens</text>
+<polyline points="413,110 413,184" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="413.0,184.0 416.0,177.3 410.0,177.3" fill="#8B8E84"/>
+<polygon points="413.0,110.0 410.0,116.7 416.0,116.7" fill="#8B8E84"/>
+<text x="420" y="151" font-size="11" fill="#5B6475" text-anchor="start">keys</text>
+<polyline points="630,184 630,151 497,151 497,110" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="497.0,110.0 494.0,116.7 500.0,116.7" fill="#8B8E84"/>
+<text x="560" y="144" font-size="11" fill="#5B6475" text-anchor="start">reveal</text>
+<polyline points="375,264 375,332" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="375.0,332.0 378.0,325.3 372.0,325.3" fill="#8B8E84"/>
+<text x="383" y="316" font-size="11" fill="#5B6475" text-anchor="start">mTLS + bound token</text>
+<rect x="266" y="332" width="218" height="56" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="375" y="357" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Gateway</text>
+<text x="375" y="371.5" font-size="11" fill="#5B6475" text-anchor="middle">verifies mTLS + token</text>
+<rect x="541" y="332" width="179" height="56" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="630.5" y="357" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Destinations</text>
+<text x="630.5" y="371.5" font-size="11" fill="#5B6475" text-anchor="middle">tokens and masks only</text>
+<polyline points="484,360 541,360" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="541.0,360.0 534.3,357.0 534.3,363.0" fill="#8B8E84"/>
+</svg>
+<figcaption>Context: 8 components, 2 services per machine</figcaption></figure>
+<p>The agent turns PII into tokens before data leaves the machine. Everything after the agent sees only tokens and masks. Only the detokenization service, the one principal allowed to use the reveal private keys in AWS KMS, can turn a token back into a value, and only for a person with a grant on that data class and a case ID.</p>
+<h3 id="22-deployment">2.2 Deployment</h3>
+<figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 470" width="722" height="470" role="img" aria-label="Tokenization runs inside the agent before batching; only central services reverse it" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Tokenization runs inside the agent before batching; only central services reverse it</text>
+<rect x="0" y="32" width="392" height="432" rx="6" fill="#F1F1EC" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="12" y="49" font-size="11" fill="#5B6475" text-anchor="start">Each machine (EC2-style container)</text>
+<rect x="14" y="60" width="364" height="54" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="196" y="84" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">identity-agent (user identity)</text>
+<text x="196" y="98.5" font-size="11" fill="#5B6475" text-anchor="middle">device cert from CLM; new certificate at 2/3 lifetime</text>
+<rect x="14" y="138" width="364" height="54" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="196" y="162" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">/run/identity (memory-backed)</text>
+<text x="196" y="176.5" font-size="11" fill="#5B6475" text-anchor="middle">cert.pem, key.pem, ca.pem; mode 0640, group otel</text>
+<polyline points="196,114 196,138" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="196.0,138.0 199.0,131.3 193.0,131.3" fill="#8B8E84"/>
+<rect x="14" y="214" width="364" height="236" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="28" y="234" font-size="12" fill="#1F2430" text-anchor="start" font-weight="600">cyber-otel (user otel)</text>
+<rect x="28" y="246" width="206" height="34" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="131" y="267" font-size="12" fill="#1F2430" text-anchor="middle">filelog / OTLP receiver</text>
+<rect x="28" y="296" width="206" height="34" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="131" y="317" font-size="12" fill="#1F2430" text-anchor="middle">memory_limiter</text>
+<rect x="28" y="396" width="206" height="34" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="131" y="417" font-size="12" fill="#1F2430" text-anchor="middle">batch, OTLP exporter</text>
+<rect x="28" y="346" width="206" height="34" rx="6" fill="#D9E6F5" stroke="#1F6FCB" stroke-width="1.8"/>
+<text x="131" y="367" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">tokenize: tokens + masks</text>
+<polyline points="131,280 131,296" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="131.0,296.0 134.0,289.3 128.0,289.3" fill="#8B8E84"/>
+<polyline points="131,330 131,346" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="131.0,346.0 134.0,339.3 128.0,339.3" fill="#8B8E84"/>
+<polyline points="131,380 131,396" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="131.0,396.0 134.0,389.3 128.0,389.3" fill="#8B8E84"/>
+<rect x="258" y="246" width="106" height="34" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="311" y="267" font-size="12" fill="#1F2430" text-anchor="middle">athenzkeys</text>
+<rect x="258" y="296" width="106" height="34" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="311" y="317" font-size="12" fill="#1F2430" text-anchor="middle">workloadauth</text>
+<polyline points="311,192 311,246" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="311.0,246.0 314.0,239.3 308.0,239.3" fill="#8B8E84"/>
+<polyline points="258,268 246,268 246,358 234,358" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="234.0,358.0 240.7,361.0 240.7,355.0" fill="#8B8E84"/>
+<polyline points="311,330 311,413 234,413" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="234.0,413.0 240.7,416.0 240.7,410.0" fill="#8B8E84"/>
+<rect x="424" y="60" width="138" height="54" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="493" y="84" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Athenz ZTS</text>
+<text x="493" y="98.5" font-size="11" fill="#5B6475" text-anchor="middle">certificates, tokens</text>
+<rect x="582" y="60" width="138" height="54" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="651" y="84" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">CLM</text>
+<text x="651" y="98.5" font-size="11" fill="#5B6475" text-anchor="middle">device certs, policy</text>
+<polyline points="378,87 424,87" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="424.0,87.0 417.3,84.0 417.3,90.0" fill="#8B8E84"/>
+<polygon points="378.0,87.0 384.7,90.0 384.7,84.0" fill="#8B8E84"/>
+<rect x="424" y="146" width="296" height="72" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="572" y="172" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Detokenization service</text>
+<text x="572" y="186.5" font-size="11" fill="#5B6475" text-anchor="middle">GET keys, POST data keys, POST reveal, POST index</text>
+<text x="572" y="201" font-size="11" fill="#5B6475" text-anchor="middle">data-key registry; policy per role and class</text>
+<rect x="424" y="246" width="138" height="54" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="493" y="270" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">AWS KMS</text>
+<text x="493" y="284.5" font-size="11" fill="#5B6475" text-anchor="middle">reveal private keys</text>
+<rect x="582" y="246" width="138" height="54" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="651" y="270" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Audit sink</text>
+<text x="651" y="284.5" font-size="11" fill="#5B6475" text-anchor="middle">written before the value</text>
+<polyline points="493,218 493,246" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="493.0,246.0 496.0,239.3 490.0,239.3" fill="#8B8E84"/>
+<polygon points="493.0,218.0 490.0,224.7 496.0,224.7" fill="#8B8E84"/>
+<polyline points="651,218 651,246" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="651.0,246.0 654.0,239.3 648.0,239.3" fill="#8B8E84"/>
+<polyline points="364,258 408,258 408,182 424,182" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="424.0,182.0 417.3,179.0 417.3,185.0" fill="#8B8E84"/>
+<polygon points="364.0,258.0 370.7,261.0 370.7,255.0" fill="#8B8E84"/>
+<rect x="424" y="334" width="296" height="66" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="572" y="357" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Gateway</text>
+<text x="572" y="371.5" font-size="11" fill="#5B6475" text-anchor="middle">OTLP receiver + workloadauth server</text>
+<text x="572" y="386" font-size="11" fill="#5B6475" text-anchor="middle">verifies chain, token, role; forwards</text>
+<polyline points="234,422 408,422 408,367 424,367" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="424.0,367.0 417.3,364.0 417.3,370.0" fill="#8B8E84"/>
+<rect x="424" y="424" width="296" height="40" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="572" y="448" font-size="12" fill="#1F2430" text-anchor="middle">Destinations: tokens and masks only</text>
+<polyline points="572,400 572,424" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="572.0,424.0 575.0,417.3 569.0,417.3" fill="#8B8E84"/>
+</svg>
+<figcaption>Deployment: machine internals and central services</figcaption></figure>
+<p>The two services on each machine run as separate users. identity-agent owns the workload key and writes it to a memory-backed directory the <code>otel</code> group can read; cyber-otel never sees the device key. Tokenization sits after <code>memory_limiter</code> and before <code>batch</code>, so no batch ever holds cleartext PII.</p>
+<h3 id="23-components">2.3 Components</h3>
+<table>
+<colgroup><col style="width: 23%" /><col style="width: 20%" /><col style="width: 27%" /><col style="width: 30%" /></colgroup>
+<thead>
+<tr>
+<th>Component</th>
+<th>Runs</th>
+<th>Holds</th>
+<th>Built</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>identity-agent</td>
+<td>Each machine, user <code>identity</code></td>
+<td>Device certificate, workload key and certificate</td>
+<td>Exists (identity-platform)</td>
+</tr>
+<tr>
+<td>cyber-otel</td>
+<td>Each machine, user <code>otel</code></td>
+<td>Reveal public key, index key, data keys in memory</td>
+<td>This work</td>
+</tr>
+<tr>
+<td> <code>tokenize</code> processor</td>
+<td>In cyber-otel</td>
+<td>Compiled rule packs</td>
+<td>This work</td>
+</tr>
+<tr>
+<td> <code>athenzkeys</code> extension</td>
+<td>In cyber-otel</td>
+<td>Access token, class key sets</td>
+<td>This work</td>
+</tr>
+<tr>
+<td> <code>workloadauth</code> client</td>
+<td>In cyber-otel</td>
+<td>Bound access tokens, current and previous</td>
+<td>identity-platform</td>
+</tr>
+<tr>
+<td>Gateway</td>
+<td>One per tenant</td>
+<td>Tenant CA bundle, identity registry</td>
+<td><code>workloadauth</code> server from identity-platform</td>
+</tr>
+<tr>
+<td>Detokenization service</td>
+<td>Central, 2+ replicas intended</td>
+<td>Access to the reveal keys, index keys and opened data keys in memory, data-key registry, audit</td>
+<td>This work (prototype, one process: section 14.1)</td>
+</tr>
+<tr>
+<td>Key store</td>
+<td>AWS KMS</td>
+<td>Reveal private keys (ML_KEM_1024 and ECC_NIST_P384 keys per class), index-key KEK</td>
+<td>Built; ML-KEM path to be confirmed in AWS (section 13.3)</td>
+</tr>
+<tr>
+<td>Athenz ZTS, CLM</td>
+<td>Central</td>
+<td>Issuing CAs, roles, certificate policy</td>
+<td>Exist</td>
+</tr>
+</tbody>
+</table>
+<h3 id="24-trust-boundaries">2.4 Trust boundaries</h3>
+<table>
+<colgroup><col style="width: 28%" /><col style="width: 33%" /><col style="width: 39%" /></colgroup>
+<thead>
+<tr>
+<th>Boundary</th>
+<th>Crossing</th>
+<th>Protection</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Machine to gateway</td>
+<td>Tokenized telemetry</td>
+<td>mTLS with the workload certificate plus a certificate-bound token</td>
+</tr>
+<tr>
+<td>Machine to detokenization service</td>
+<td>Key fetch (O5), data-key registration (O7)</td>
+<td>Server TLS, bound token with role <code>otel-producers</code></td>
+</tr>
+<tr>
+<td>Analyst to detokenization service</td>
+<td>Reveal (I1–I9)</td>
+<td>mTLS, bound token of a person whose role is granted the class, case ID, rate limit and hourly volume cap</td>
+</tr>
+<tr>
+<td>Detokenization service to key store</td>
+<td>Decapsulate, DeriveSharedSecret, Decrypt</td>
+<td>Service IAM role is the only principal allowed these on the reveal keys; private keys never leave KMS</td>
+</tr>
+<tr>
+<td>Gateway to destinations</td>
+<td>Tokenized telemetry</td>
+<td>Unchanged from today; destinations never see cleartext PII</td>
+</tr>
+</tbody>
+</table>
+<h3 id="25-data-classes">2.5 Data classes</h3>
+<table>
+<colgroup><col style="width: 20%" /><col style="width: 29%" /><col style="width: 30%" /><col style="width: 21%" /></colgroup>
+<thead>
+<tr>
+<th>Class</th>
+<th>Examples</th>
+<th>Treatment</th>
+<th>Reversible</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>PII</td>
+<td><code>card</code>, <code>ssn</code>, <code>email</code>, <code>iban</code>, <code>phone</code>; with field rules also user names, SIDs, host names, IP addresses and others</td>
+<td>Tokenized</td>
+<td>Yes, per class, by an analyst</td>
+</tr>
+<tr>
+<td>Credentials</td>
+<td>AWS keys, tokens, passwords, private keys (23 rules)</td>
+<td>Masked <code>[REDACTED:&lt;rule-id&gt;]</code></td>
+<td>No</td>
+</tr>
+<tr>
+<td>Everything else</td>
+<td>Messages, attributes, resource data</td>
+<td>Unchanged</td>
+<td>Not applicable</td>
+</tr>
+</tbody>
+</table>
+<h2 id="3-data-protection-specification">3. Data protection specification</h2>
+<p>The agent replaces each detected value in one pass over every string field, applying the rule's own action; all behaviour below is defined by rule packs and field rules, not code.</p>
+<h3 id="31-detection-engine">3.1 Detection engine</h3>
+<ul>
+<li><strong>What is scanned.</strong> String values of resource, scope and log-record attributes, recursing into maps and lists, and log bodies (string or structured). Whole numbers are scanned as their digits, so a card number held as an integer is found too. Attribute keys, booleans and fractional numbers are not changed. Traces and metrics go through <code>patternredact</code>, which masks only.</li>
+<li><strong>Prefilters.</strong> Each rule's regex is reduced to a necessary condition: required literals (one Aho-Corasick pass over the lower-cased value), a run of a character alphabet with a minimum length, a byte class, and a minimum length. A rule runs its regex only where its condition holds, and run-filtered rules run it only inside the qualifying run. Prefilters may skip work but never change output; a differential test and fuzzing enforce this.</li>
+<li><strong>Validators.</strong> <code>luhn</code>; <code>card</code> (Luhn, 13–19 digits, known issuer prefix); <code>iban</code> (ISO 13616 mod-97); <code>us_ssn</code> (rejects area 000, 666, 900–999, group 00, serial 0000); <code>entropy</code> (minimum bits per byte). When a validator rejects a match, the engine retries at each word-boundary start inside it.</li>
+<li><strong>False-positive checks.</strong> A rule may require or exclude context words nearby, whole words, prefixes or expressions, and a pack may name zones where a rule does not apply. The PII pack exempts the account field of an AWS ARN and the numbers of a Windows SID. Every dropped candidate is counted per rule. Fields: user guide, section 7.</li>
+<li><strong>Overlaps.</strong> Earliest start wins, then the longest match, then the rule listed first.</li>
+<li><strong>Existing tokens</strong> (anything matching the token pattern) are protected: no rule may change them.</li>
+<li><strong>Limits.</strong> At most 1,000 rules and 4,096 bytes per regex by default; regexes are RE2 (linear time, no back-references) and must not match the empty string.</li>
+</ul>
+<h3 id="32-rule-format">3.2 Rule format</h3>
+<table>
+<colgroup><col style="width: 26%" /><col style="width: 44%" /><col style="width: 30%" /></colgroup>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning</th>
+<th>Default</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>id</code></td>
+<td>Unique rule name; used in metrics and masks</td>
+<td>required</td>
+</tr>
+<tr>
+<td><code>regex</code></td>
+<td>RE2 pattern; a capture group named <code>secret</code> limits the action to that group</td>
+<td>required</td>
+</tr>
+<tr>
+<td><code>class</code></td>
+<td>Data class for tokenization keys and reveal grants</td>
+<td>the <code>id</code></td>
+</tr>
+<tr>
+<td><code>action</code></td>
+<td><code>tokenize</code>, <code>mask</code> or <code>hash</code> (hash only in <code>patternredact</code>)</td>
+<td><code>mask</code></td>
+</tr>
+<tr>
+<td><code>replacement</code></td>
+<td>Mask text</td>
+<td><code>[REDACTED:&lt;id&gt;]</code></td>
+</tr>
+<tr>
+<td><code>validator</code>, <code>min_entropy</code></td>
+<td>See 3.1</td>
+<td>none</td>
+</tr>
+<tr>
+<td><code>scope</code></td>
+<td><code>attributes</code>, <code>log_body</code>, <code>span_name</code>, <code>span_events</code></td>
+<td>all</td>
+</tr>
+</tbody>
+</table>
+<p>A pack also has <code>name</code>, <code>version</code> and an <code>allow</code> list of exact literals or full-match regexes. Unknown fields are rejected, so a typo cannot silently disable a rule.</p>
+<p><strong>Field rules</strong> (<code>field_rules</code> on the processor) cover values that no pattern can recognize, such as a user name or a host name. A rule names <code>keys</code> (the whole value is replaced) or a <code>pattern</code> with one capture group, and a <code>class</code> or <code>action: mask</code>. With <code>replace_elsewhere</code> the same value is also replaced in the rest of the record. Classes listed in <code>no_index_classes</code> get tokens without an index, for values that must not be linkable, such as the last four digits of a card.</p>
+<h3 id="33-rule-packs">3.3 Rule packs</h3>
+<table>
+<colgroup><col style="width: 40%" /><col style="width: 17%" /><col style="width: 43%" /></colgroup>
+<thead>
+<tr>
+<th>Pack</th>
+<th>Action</th>
+<th>Rules</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>PII (<code>include_pii_pack</code>)</td>
+<td>tokenize</td>
+<td><code>card</code>, <code>ssn</code>, <code>email</code>, <code>iban</code>, <code>phone</code> (Appendix A)</td>
+</tr>
+<tr>
+<td>Credentials (<code>include_credentials_pack</code>)</td>
+<td>mask</td>
+<td>23 rules: cloud and SaaS keys (AWS, GitHub, GitLab, Slack, Stripe, Google, npm, PyPI, SendGrid, Shopify, DigitalOcean, Vault, Anthropic, Azure storage), private-key blocks, JWTs, <code>Authorization: Bearer</code> and <code>Basic</code> values, password-style assignments, credentials in URLs</td>
+</tr>
+</tbody>
+</table>
+<p>Allow-list: the AWS documentation example key and values made only of <code>x</code>, <code>*</code> or <code>&lt;redacted&gt;</code>.</p>
+<h3 id="34-token-format">3.4 Token format</h3>
+<pre><code>tok:&lt;class&gt;:v&lt;version&gt;:&lt;index&gt;.&lt;dek-id&gt;.&lt;ciphertext&gt;~</code></pre>
+<table>
+<colgroup><col style="width: 24%" /><col style="width: 49%" /><col style="width: 27%" /></colgroup>
+<thead>
+<tr>
+<th>Field</th>
+<th>Encoding</th>
+<th>Size</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>class</code></td>
+<td><code>[a-z0-9_-]{1,32}</code></td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>version</code></td>
+<td>Decimal reveal-key version</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>index</code></td>
+<td>Base64url of the first 16 bytes of HMAC-SHA256; empty when the class has no index key</td>
+<td>22 characters</td>
+</tr>
+<tr>
+<td><code>dek-id</code></td>
+<td>Base64url of a 12-byte random ID</td>
+<td>16 characters</td>
+</tr>
+<tr>
+<td><code>ciphertext</code></td>
+<td>Base64url of a 12-byte nonce + AES-GCM ciphertext + 16-byte tag</td>
+<td>4/3 × (28 + value length)</td>
+</tr>
+<tr>
+<td><code>~</code></td>
+<td>Terminator; outside the base64url alphabet</td>
+<td>1</td>
+</tr>
+</tbody>
+</table>
+<p>Normalization before indexing: <code>card</code>, <code>ssn</code>, <code>phone</code> keep digits only; <code>iban</code> is upper-cased with spaces removed; <code>email</code> is lower-cased; <code>username</code> loses its domain part and is lower-cased; <code>sid</code> and <code>device_id</code> are upper-cased; <code>person_name</code> is lower-cased with single spaces; <code>hostname</code> is lower-cased without a trailing dot; <code>ip</code> takes its one canonical form; other classes are used as is. The ciphertext always holds the original spelling.</p>
+<table>
+<colgroup><col style="width: 32%" /><col style="width: 35%" /><col style="width: 33%" /></colgroup>
+<thead>
+<tr>
+<th>Class</th>
+<th>Example raw length</th>
+<th>Token length</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>card</td>
+<td>19</td>
+<td>116</td>
+</tr>
+<tr>
+<td>ssn</td>
+<td>11</td>
+<td>104</td>
+</tr>
+<tr>
+<td>email</td>
+<td>23</td>
+<td>122</td>
+</tr>
+<tr>
+<td>iban</td>
+<td>27</td>
+<td>127</td>
+</tr>
+<tr>
+<td>phone</td>
+<td>12</td>
+<td>108</td>
+</tr>
+</tbody>
+</table>
+<h2 id="4-cryptography-specification">4. Cryptography specification</h2>
+<p>All primitives come from the Go standard library; nothing is custom except how they are composed, which is fully defined here and checked by the vectors in 4.4.</p>
+<h3 id="41-primitives">4.1 Primitives</h3>
+<table>
+<colgroup><col style="width: 22%" /><col style="width: 24%" /><col style="width: 54%" /></colgroup>
+<thead>
+<tr>
+<th>Purpose</th>
+<th>Primitive</th>
+<th>Parameters</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Value encryption</td>
+<td>AES-256-GCM</td>
+<td>12-byte random nonce per value; 16-byte tag; associated data = token header</td>
+</tr>
+<tr>
+<td>Data-key wrapping</td>
+<td>HPKE base mode, RFC 9180 (<code>crypto/hpke</code>)</td>
+<td>KEM 0x0051 MLKEM1024-P384 (draft-ietf-hpke-pq); KDF 0x0002 HKDF-SHA384; AEAD 0x0002 AES-256-GCM. Entries under the original KEM 0x0020 DHKEM(X25519) with HKDF-SHA256 still open: the KDF follows the recorded KEM</td>
+</tr>
+<tr>
+<td>Transport</td>
+<td>TLS 1.3 only</td>
+<td>Agent and analyst to detokenization service: key exchange SecP384r1MLKEM1024 only (<code>-tls-kex pq-required</code>, the default). <code>pq-preferred</code> also accepts classical P-384 from clients that offer no post-quantum group, which Python in Spark needs today. Agent to gateway (OTLP): X25519MLKEM768, the strongest hybrid the upstream collector <code>configtls</code> accepts (v1.73.0); that link carries tokens and masks only</td>
+</tr>
+<tr>
+<td>Index</td>
+<td>HMAC-SHA256</td>
+<td>Truncated to 16 bytes</td>
+</tr>
+<tr>
+<td>Random values</td>
+<td><code>crypto/rand</code></td>
+<td>Data keys (32 bytes), data-key IDs (12 bytes), nonces (12 bytes)</td>
+</tr>
+</tbody>
+</table>
+<h3 id="42-construction">4.2 Construction</h3>
+<ol type="1">
+<li><strong>Index.</strong> <code>index = base64url(HMAC-SHA256(index_key, class || 0x00 || normalize(class, value))[0:16])</code>, or empty when the class has no index key.</li>
+<li><strong>Header.</strong> <code>header = "tok:" || class || ":v" || version || ":" || index || "." || dek_id</code>.</li>
+<li><strong>Ciphertext.</strong> <code>ct = nonce || AES-256-GCM-Seal(dek, nonce, value, aad = header)</code>.</li>
+<li><strong>Token.</strong> <code>header || "." || base64url(ct) || "~"</code>; base64url without padding throughout.</li>
+<li><strong>Data-key wrap.</strong> <code>wrapped = HPKE-Seal(reveal_public_key, info, dek)</code> with <code>info = "otel-tok-dek|" || class || "|v" || version || "|" || dek_id</code>; <code>wrapped</code> is the 1,665-byte encapsulated key (ML-KEM-1024 ciphertext, 1,568 bytes, then the P-384 ephemeral point, 97 bytes) followed by the 48-byte sealed key: 1,713 bytes. Binding the data-key ID, class and version into <code>info</code> means a wrapped key cannot be re-labelled.</li>
+</ol>
+<p>The raw data key is cleared from memory once the cipher is initialized. Reveal reverses steps 5 and 3; any change to the header, including the class, version, index or data-key ID, makes step 3 fail.</p>
+<h3 id="43-nonce-safety">4.3 Nonce safety</h3>
+<p>Random 96-bit nonces under one key stay safe up to about 2^32 encryptions. A data key lives at most 4 hours; at 1,000 values per second that is 14.4 million encryptions, well below the limit.</p>
+<h3 id="44-test-vectors">4.4 Test vectors</h3>
+<p>Inputs: <code>index_key</code> = bytes 0x00 to 0x1f; <code>dek</code> = bytes 0x40 to 0x5f; <code>dek_id</code> bytes = 0xa0 to 0xab (<code>oKGio6Slpqeoqaqr</code>); <code>nonce</code> = bytes 0x10 to 0x1b; version 1.</p>
+<table>
+<colgroup><col style="width: 10%" /><col style="width: 30%" /><col style="width: 30%" /><col style="width: 29%" /></colgroup>
+<thead>
+<tr>
+<th>Class</th>
+<th>Value</th>
+<th>Normalized</th>
+<th>Index</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>card</td>
+<td><code>4111 1111 1111 1111</code></td>
+<td><code>4111111111111111</code></td>
+<td><code>TMumuucL0Jel3YXLXg2SYg</code></td>
+</tr>
+<tr>
+<td>card</td>
+<td><code>4111-1111-1111-1111</code></td>
+<td><code>4111111111111111</code></td>
+<td><code>TMumuucL0Jel3YXLXg2SYg</code></td>
+</tr>
+<tr>
+<td>email</td>
+<td><code>Alice.Smith@Example.com</code></td>
+<td><code>alice.smith@example.com</code></td>
+<td><code>_VDm3lMlwC0wYmztmWUYoQ</code></td>
+</tr>
+</tbody>
+</table>
+<p>Resulting tokens:</p>
+<pre><code>tok:card:v1:TMumuucL0Jel3YXLXg2SYg.oKGio6Slpqeoqaqr.EBESExQVFhcYGRobTQsM4HagJRKfhudh2skvhzQmtRkeJ-rKap_THfw4wvNV7XA~
+tok:card:v1:TMumuucL0Jel3YXLXg2SYg.oKGio6Slpqeoqaqr.EBESExQVFhcYGRobTQsM4HugJRKfi-dh2skihzQmtb1sPhMT-ATHFNCaJEXdMIY~
+tok:email:v1:_VDm3lMlwC0wYmztmWUYoQ.oKGio6Slpqeoqaqr.EBESExQVFhcYGRobOFZUsjO_R07H0r4QroBu23V74edlfid50EXJRGr7RueMAdKqgw-i~</code></pre>
+<p>The two card spellings share an index but not a ciphertext, which is what lets analysts pivot without revealing. Data-key wrapping has no fixed vector because HPKE encapsulation is randomized; its <code>info</code> for this data key and class <code>card</code> is <code>otel-tok-dek|card|v1|oKGio6Slpqeoqaqr</code>.</p>
+<h2 id="5-key-management">5. Key management</h2>
+<p>Only the reveal private keys can turn tokens back into values, so its custody decides the system's security; every other key is short-lived, scoped to one machine or class, or useless without it.</p>
+<table>
+<colgroup><col style="width: 14%" /><col style="width: 17%" /><col style="width: 18%" /><col style="width: 22%" /><col style="width: 13%" /><col style="width: 16%" /></colgroup>
+<thead>
+<tr>
+<th>Key</th>
+<th>Created by</th>
+<th>Distributed by</th>
+<th>Rotation</th>
+<th>Retained</th>
+<th>On compromise</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Data key</td>
+<td>Agent, per class: at start, then ahead of each rotation; registered before first use</td>
+<td>Never leaves the agent unwrapped; wrapped copy registered (O7)</td>
+<td>Every 4 h (<code>rotation_interval</code>) and on restart</td>
+<td>Wrapped copy kept as long as tokens it encrypted</td>
+<td>Affects one machine, class and window; restart the agent</td>
+</tr>
+<tr>
+<td>Reveal key pair</td>
+<td>Key administrator (dev: <code>detokenizer keygen</code>)</td>
+<td>Public key served by <code>GET /v1/keys/{class}</code> to <code>otel-producers</code></td>
+<td>New version on schedule or suspicion; agents pick it up at their next data-key rotation</td>
+<td>Private keys of every version kept as long as tokens of that version</td>
+<td>New version immediately; review the audit log for reveals of affected tokens</td>
+</tr>
+<tr>
+<td>Index key</td>
+<td>Key administrator, with the reveal key</td>
+<td>Same response as the public key</td>
+<td>Versioned with the reveal key; a new version breaks pivoting across the change</td>
+<td>As long as pivoting across versions is needed</td>
+<td>New version; treat low-entropy indexes as disclosed</td>
+</tr>
+<tr>
+<td>Workload certificate</td>
+<td>ZTS, on each registration and refresh</td>
+<td>Written by <code>identity-agent</code> to <code>/run/identity</code></td>
+<td>CLM policy lifetime; refresh at two thirds</td>
+<td>Not retained</td>
+<td>Short lifetime; revoke the instance</td>
+</tr>
+<tr>
+<td>Device certificate</td>
+<td>CLM</td>
+<td>Provisioned to the host</td>
+<td>CLM policy</td>
+<td>—</td>
+<td>Revoke in CLM; FR-ID-04 requires registration to check revocation (not verified here)</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Today (dev).</strong> <code>detokenizer keygen</code> writes an agent keyset (public and index keys) and a service keyset (private keys) as owner-only files, and the static-key extension <code>devtokenkeys</code> exists only in dev builds. Both break the no-keys-on-disk rule and are for testing only.</p>
+<p><strong>Production: AWS KMS.</strong> Each class has two KMS keys, an <code>ML_KEM_1024</code> key (<code>ENCAPSULATE_DECAPSULATE</code>) and an <code>ECC_NIST_P384</code> key (<code>KEY_AGREEMENT</code>), plus one symmetric KEK per tenant for the index keys. <code>detokenizer kms-setup</code> creates them and writes the tenant's <code>kms.json</code>; it is run by a key administrator, because the service role must not hold <code>kms:CreateKey</code>.</p>
+<ul>
+<li>Agents never call KMS and need no AWS credentials, so laptops and workstations work the same as EC2. They receive the hybrid public key and the index key from the detokenization service over TLS 1.3.</li>
+<li>Unwrapping a data key calls KMS <code>Decapsulate</code> (ML-KEM half) and <code>DeriveSharedSecret</code> (P-384 half); HPKE combines the two shared secrets. The private keys never leave KMS. The opened data key is cached in the service's memory, so KMS is called once per data key, on its first reveal and when a registration is checked.</li>
+<li>Index keys are generated by KMS (<code>GenerateDataKeyWithoutPlaintext</code>), stored only as ciphertext in <code>kms.json</code>, bound to their class by encryption context, and decrypted at service start.</li>
+<li>Key policy: only the detokenization service role may call <code>Decapsulate</code>, <code>DeriveSharedSecret</code> and <code>Decrypt</code> on these keys. Changes to that policy should alert.</li>
+<li>Why asymmetric and not a symmetric KMS key with <code>GenerateDataKey</code>: with a symmetric key the plain data key must travel from KMS to the agent through the service, and agent-cannot-reveal would rest on IAM policy alone. With the public key on the agent, the plain data key never leaves the agent and the agent cannot reveal by construction.</li>
+<li>Master-key rotation: KMS does not rotate asymmetric keys automatically. A new version is a new pair of KMS keys; tokens carry the version, so old and new coexist, and a version's keys are deleted only when its tokens' retention ends (crypto-shredding).</li>
+</ul>
+<p><strong>Versioning rule.</strong> Agents always fetch the latest version; the detokenization service keeps every version it has issued, because tokens name the version they were made with. Removing a version makes its tokens permanently unrevealable, which is also the mechanism for crypto-shredding a retention period.</p>
+<h2 id="6-identity-and-authentication">6. Identity and authentication</h2>
+<p>Every agent and analyst connection uses mutual TLS with an Athenz workload certificate and a ZTS access token bound to that certificate; the server accepts the request only if both verify and the caller holds the required role. People and services are told apart by who confirmed their certificate, not by name.</p>
+<h3 id="61-workload-certificate-lifecycle">6.1 Workload certificate lifecycle</h3>
+<ol type="1">
+<li><strong>Register.</strong> <code>identity-agent</code> signs an attestation with the device key and sends it with a CSR to ZTS through the instance provider <code>sys.auth.vertix-device</code>. The provider confirms the device certificate attests the machine name.</li>
+<li><strong>Write.</strong> The certificate chain (leaf and intermediates), the key (PKCS#8) and the CA bundle are written to <code>/run/identity</code> as 0640 files, key first and then certificate, each by atomic rename; <code>ready</code> is created after the first write.</li>
+<li><strong>Refresh.</strong> At two thirds of the lifetime by default (<code>--refresh-before</code>), the agent re-attests over mTLS with its current certificate and receives a new key and certificate. The CA bundle is refreshed every 10 minutes.</li>
+<li><strong>Lifetime.</strong> Requested with <code>--cert-expiry-minutes</code> and capped by CLM policy; the dev lab issued 30-day certificates by default and 6-minute ones for rotation tests.</li>
+<li><strong>Start-up.</strong> Registration is retried for up to 5 minutes (<code>--bootstrap-timeout</code>); <code>cyber-otel</code> starts only after <code>ready</code> exists.</li>
+</ol>
+<p><strong>People.</strong> <code>detokenizer user-login</code> exchanges a person's long-term certificate for a workload certificate and a token bound to it, through the instance provider <code>sys.auth.vertix-user</code>. Both expire together, after 60 minutes by default (1 minute to 24 hours). The result is written to an owner-only directory that the client, for example Spark, reads. This runs against <code>ztslocal</code>, a development stand-in for ZTS; the user provider does not exist in the real Athenz yet (<code>docs/proposals/user-workload-identity.md</code>).</p>
+<h3 id="62-names-adr-003">6.2 Names (ADR-003)</h3>
+<table>
+<colgroup><col style="width: 32%" /><col style="width: 68%" /></colgroup>
+<thead>
+<tr>
+<th>Name</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Subject CN and principal</td>
+<td><code>&lt;domain&gt;.cyber-otel</code>; a person: <code>&lt;domain&gt;.user.&lt;name&gt;</code>; an analyst service: <code>&lt;domain&gt;.analyst</code></td>
+</tr>
+<tr>
+<td>SPIFFE ID</td>
+<td><code>spiffe://&lt;domain&gt;.vertix.internal/ns/&lt;namespace&gt;/sa/&lt;domain&gt;.cyber-otel</code></td>
+</tr>
+<tr>
+<td>Instance</td>
+<td><code>athenz://instanceid/sys.auth.vertix-device/&lt;instance id&gt;</code></td>
+</tr>
+<tr>
+<td>Host</td>
+<td><code>athenz://hostname/&lt;machine&gt;.&lt;domain&gt;.vertix.internal</code></td>
+</tr>
+<tr>
+<td>Producer label on data keys</td>
+<td><code>&lt;principal&gt;/&lt;instance id&gt;</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="63-roles">6.3 Roles</h3>
+<table>
+<colgroup><col style="width: 38%" /><col style="width: 25%" /><col style="width: 36%" /></colgroup>
+<thead>
+<tr>
+<th>Role</th>
+<th>Held by</th>
+<th>Allows</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>&lt;domain&gt;:role.otel-producers</code></td>
+<td><code>cyber-otel</code></td>
+<td>Fetch class keys, register data keys, send to the gateway</td>
+</tr>
+<tr>
+<td><code>&lt;domain&gt;:role.cyber-analyst</code></td>
+<td>Analysts</td>
+<td>Reveal. Without a <code>policy.yaml</code>, every class; with one, the classes granted to the role</td>
+</tr>
+<tr>
+<td>Other roles named in <code>policy.yaml</code></td>
+<td>People, for example <code>soc-tier1</code> or <code>fraud-analyst</code></td>
+<td><code>reveal</code> and <code>search</code>, granted separately per class</td>
+</tr>
+<tr>
+<td><code>&lt;domain&gt;:role.reveal-delegate</code></td>
+<td>A service acting for a named user</td>
+<td>Off unless the service runs with <code>-allow-delegation</code>; the user's own grants still apply</td>
+</tr>
+</tbody>
+</table>
+<p>Only people may reveal or search, and only services may fetch or register keys. A service that must reveal has to be named in <code>-analyst-services</code>.</p>
+<h3 id="64-verification-order-gateway-and-detokenization-service">6.4 Verification order (gateway and detokenization service)</h3>
+<ol type="1">
+<li>TLS handshake requires a client certificate.</li>
+<li>Token type is <code>at+jwt</code>; issuer and audience select the trusted issuer entry.</li>
+<li>Signature checked against ZTS keys (fetched once, then cached).</li>
+<li>Expiry and issue time, with 60 s clock skew.</li>
+<li>Presented chain verifies against the trusted CA bundle.</li>
+<li><code>cnf x5t#S256</code> equals the SHA-256 of the presented leaf certificate (constant-time compare).</li>
+<li>The certificate's SPIFFE ID names the token's subject; roles are read from the token scope, instance and host from the certificate.</li>
+<li>Role and class check for the action; the detokenization service also checks that a data key's producer label equals the caller.</li>
+</ol>
+<h3 id="65-certificate-rotation-contract">6.5 Certificate rotation contract</h3>
+<p>After a rotation, existing connections still carry the old certificate while new ones carry the new one. During <code>previous_cert_window</code> the agent therefore sends two tokens, one bound to each certificate, and the gateway accepts whichever matches the presented certificate.</p>
+<table>
+<colgroup><col style="width: 44%" /><col style="width: 26%" /><col style="width: 29%" /></colgroup>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Where</th>
+<th>Value tested</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>tls.reload_interval</code></td>
+<td>Agent exporter</td>
+<td>30 s</td>
+</tr>
+<tr>
+<td><code>keepalive.server_parameters.max_connection_age</code> + grace</td>
+<td>Gateway receiver</td>
+<td>60 s + 10 s</td>
+</tr>
+<tr>
+<td><code>previous_cert_window</code></td>
+<td><code>workloadauth</code> client</td>
+<td>2 min 30 s; must be at least reload interval + connection age + grace + margin</td>
+</tr>
+</tbody>
+</table>
+<p>The old certificate stays valid for the last third of its lifetime, so the window is always covered.</p>
+<h2 id="7-interfaces">7. Interfaces</h2>
+<p>The detokenization service exposes four JSON endpoints and a health check over HTTPS; every request except the health check needs mTLS and <code>Authorization: Bearer &lt;bound token&gt;</code>, and responses carry <code>Cache-Control: no-store</code>. Bodies are limited to 64 KiB, a batch to 8 MiB and an index request to 1 MiB.</p>
+<h3 id="71-detokenization-service-api">7.1 Detokenization service API</h3>
+<table>
+<colgroup><col style="width: 15%" /><col style="width: 21%" /><col style="width: 16%" /><col style="width: 23%" /><col style="width: 25%" /></colgroup>
+<thead>
+<tr>
+<th>Endpoint</th>
+<th>Role</th>
+<th>Request</th>
+<th>Success</th>
+<th>Errors</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>GET /v1/keys/{class}</code></td>
+<td><code>otel-producers</code></td>
+<td>—</td>
+<td>200 <code>{class, version, kem, reveal_public, index_key}</code> (keys base64)</td>
+<td>401 authentication, 403 role, 404 unknown class</td>
+</tr>
+<tr>
+<td><code>POST /v1/deks</code></td>
+<td><code>otel-producers</code></td>
+<td>Wrapped data key (7.2)</td>
+<td>201 created, 200 already registered, <code>{id}</code></td>
+<td>400 invalid, 403 producer differs from caller, 409 same ID with different content, 422 does not unwrap</td>
+</tr>
+<tr>
+<td><code>POST /v1/reveal</code></td>
+<td>Reveal grant on the class</td>
+<td><code>{token, case_id}</code></td>
+<td>200 <code>{value, class, producer}</code></td>
+<td>400 body, missing case ID or malformed token; 401; 403 not granted; 404 data key not registered; 422 does not decrypt; 429 rate limit or volume cap; 503 KMS or audit log unavailable</td>
+</tr>
+<tr>
+<td><code>POST /v1/reveal</code>, batch form</td>
+<td>Reveal grant, checked per class</td>
+<td><code>{case_id, query_id, tokens}</code>, up to 5,000 tokens</td>
+<td>200 <code>{results, revealed, denied}</code>; each token has a value or its own error: <code>forbidden</code>, <code>malformed</code>, <code>unknown_key</code>, <code>tampered</code></td>
+<td>As above for the whole request; 413 too many tokens</td>
+</tr>
+<tr>
+<td><code>POST /v1/index</code></td>
+<td>Search grant on the class</td>
+<td><code>{class, values}</code>, up to 100 values</td>
+<td>200 <code>{indexes}</code>, to find records without a reveal</td>
+<td>400, 401, 403, 429, 503</td>
+</tr>
+<tr>
+<td><code>GET /healthz</code></td>
+<td>none</td>
+<td>—</td>
+<td>200</td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<p>Authorization happens before any decryption, and every reveal attempt writes an audit record, whatever the outcome. The record is written before the value is returned: if the audit log fails, the caller gets 503 and no value. One person can reveal 10,000 values in a rolling hour by default, across both forms. The batch form requires a case ID that looks like <code>SEC-1001</code>; nothing checks that the case exists.</p>
+<h3 id="72-wrapped-data-key">7.2 Wrapped data key</h3>
+<table>
+<colgroup><col style="width: 24%" /><col style="width: 24%" /><col style="width: 52%" /></colgroup>
+<thead>
+<tr>
+<th>Field</th>
+<th>Type</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>id</code></td>
+<td>string</td>
+<td>Data-key ID, as in tokens</td>
+</tr>
+<tr>
+<td><code>class</code></td>
+<td>string</td>
+<td>Data class</td>
+</tr>
+<tr>
+<td><code>version</code></td>
+<td>integer</td>
+<td>Reveal-key version it is wrapped to</td>
+</tr>
+<tr>
+<td><code>kem</code></td>
+<td>integer</td>
+<td>HPKE KEM ID (81 = MLKEM1024-P384; 32 = X25519, original suite)</td>
+</tr>
+<tr>
+<td><code>wrapped</code></td>
+<td>base64</td>
+<td>1,713 bytes (MLKEM1024-P384): encapsulated key + sealed data key; 80 bytes under X25519</td>
+</tr>
+<tr>
+<td><code>producer</code></td>
+<td>string</td>
+<td><code>&lt;principal&gt;/&lt;instance id&gt;</code></td>
+</tr>
+<tr>
+<td><code>created</code></td>
+<td>RFC 3339 time</td>
+<td>When the agent created it</td>
+</tr>
+</tbody>
+</table>
+<p>A serialized entry is about 2,428 bytes with MLKEM1024-P384 (276 bytes under X25519). The registry is append-only; re-registering an identical entry is accepted.</p>
+<h3 id="73-audit-record">7.3 Audit record</h3>
+<table>
+<colgroup><col style="width: 41%" /><col style="width: 59%" /></colgroup>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>time</code></td>
+<td>UTC time of the attempt</td>
+</tr>
+<tr>
+<td><code>tenant</code>, <code>principal</code>, <code>auth_method</code></td>
+<td>Verified caller and <code>bound-token</code></td>
+</tr>
+<tr>
+<td><code>tls_kex</code></td>
+<td>Key exchange of the connection, so classical clients can be found</td>
+</tr>
+<tr>
+<td><code>action</code>, <code>query_id</code>, <code>count</code>, <code>delegate</code></td>
+<td><code>reveal</code> or <code>search</code>; the query it belongs to; number of values when the record stands for several; the service that acted for the user</td>
+</tr>
+<tr>
+<td><code>case_id</code></td>
+<td>Case given by the analyst</td>
+</tr>
+<tr>
+<td><code>class</code>, <code>key_version</code>, <code>dek_id</code></td>
+<td>Parsed from the token</td>
+</tr>
+<tr>
+<td><code>producer</code></td>
+<td>Agent instance that registered the data key</td>
+</tr>
+<tr>
+<td><code>token_sha256</code></td>
+<td>SHA-256 of the token; never the token or value</td>
+</tr>
+<tr>
+<td><code>outcome</code>, <code>reason</code></td>
+<td><code>revealed</code>, <code>indexed</code>, <code>denied</code> or <code>error</code>, and why</td>
+</tr>
+</tbody>
+</table>
+<h3 id="74-configuration-reference">7.4 Configuration reference</h3>
+<table>
+<colgroup><col style="width: 19%" /><col style="width: 32%" /><col style="width: 24%" /><col style="width: 24%" /></colgroup>
+<thead>
+<tr>
+<th>Component</th>
+<th>Setting</th>
+<th>Default</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>tokenize</code></td>
+<td><code>key_provider</code></td>
+<td>required</td>
+<td>Extension that supplies keys (<code>athenzkeys</code>)</td>
+</tr>
+<tr>
+<td></td>
+<td><code>include_pii_pack</code></td>
+<td>true</td>
+<td>Tokenize card, SSN, email, IBAN, phone</td>
+</tr>
+<tr>
+<td></td>
+<td><code>include_credentials_pack</code></td>
+<td>true</td>
+<td>Mask 23 credential patterns</td>
+</tr>
+<tr>
+<td></td>
+<td><code>rule_packs</code></td>
+<td>none</td>
+<td>Extra YAML packs; actions <code>tokenize</code> or <code>mask</code></td>
+</tr>
+<tr>
+<td></td>
+<td><code>field_rules</code></td>
+<td>none</td>
+<td>Tokenize or mask named fields (section 3.2)</td>
+</tr>
+<tr>
+<td></td>
+<td><code>no_index_classes</code></td>
+<td>none</td>
+<td>Classes whose tokens carry no index</td>
+</tr>
+<tr>
+<td></td>
+<td><code>rotation_interval</code></td>
+<td>4h (minimum 1m)</td>
+<td>Data-key lifetime</td>
+</tr>
+<tr>
+<td></td>
+<td><code>max_key_age</code></td>
+<td>24h (at least rotation_interval)</td>
+<td>How long a data key stays in use when its successor cannot be registered; after that, values of the class are masked</td>
+</tr>
+<tr>
+<td></td>
+<td><code>resource_attributes</code></td>
+<td>true</td>
+<td>Also scan resource attributes</td>
+</tr>
+<tr>
+<td></td>
+<td><code>max_rules</code>, <code>max_pattern_length</code></td>
+<td>1,000; 4,096</td>
+<td>Limits on rule packs</td>
+</tr>
+<tr>
+<td><code>athenzkeys</code></td>
+<td><code>cert_file</code>, <code>key_file</code></td>
+<td><code>/run/identity/cert.pem</code>, <code>key.pem</code></td>
+<td>Workload certificate from <code>identity-agent</code></td>
+</tr>
+<tr>
+<td></td>
+<td><code>zts_url</code>, <code>zts_ca_file</code></td>
+<td>required</td>
+<td>ZTS and its CA</td>
+</tr>
+<tr>
+<td></td>
+<td><code>tenant</code>, <code>role</code></td>
+<td>required; <code>otel-producers</code></td>
+<td>Athenz domain and the role to request</td>
+</tr>
+<tr>
+<td></td>
+<td><code>endpoint</code>, <code>ca_file</code></td>
+<td>required</td>
+<td>Detokenization service and its CA</td>
+</tr>
+<tr>
+<td></td>
+<td><code>timeout</code></td>
+<td>15s</td>
+<td>Per request</td>
+</tr>
+<tr>
+<td><code>workloadauth</code> (client)</td>
+<td><code>zts_url</code>, <code>zts_ca</code>, <code>cert_file</code>, <code>key_file</code>, <code>scope</code></td>
+<td>required</td>
+<td>Token source and certificate files</td>
+</tr>
+<tr>
+<td></td>
+<td><code>previous_cert_window</code></td>
+<td>15m</td>
+<td>Dual-token window after a rotation</td>
+</tr>
+<tr>
+<td><code>workloadauth</code> (server)</td>
+<td><code>registry_file</code>, <code>jwks_ca</code>, <code>required_role</code></td>
+<td>required</td>
+<td>Trusted issuer, CA bundle, required role</td>
+</tr>
+<tr>
+<td><code>patternredact</code></td>
+<td><code>include_default_pack</code>, <code>rule_packs</code>, <code>resource_attributes</code></td>
+<td>true, none, true</td>
+<td>Masking for traces and metrics</td>
+</tr>
+<tr>
+<td>Detokenization service</td>
+<td><code>-mode athenz</code>, <code>-listen</code>, <code>-tenants-dir</code>, <code>-tls-cert</code>, <code>-tls-key</code>, <code>-identity-registry</code>, <code>-zts-ca</code>, <code>-audit</code></td>
+<td>none</td>
+<td>Server settings</td>
+</tr>
+<tr>
+<td></td>
+<td><code>-tls-kex</code></td>
+<td><code>pq-required</code></td>
+<td>Or <code>pq-preferred</code>, which also accepts classical P-384</td>
+</tr>
+<tr>
+<td></td>
+<td><code>-rate</code>, <code>-batch-rate</code>, <code>-values-per-hour</code></td>
+<td>30 and 600 per minute; 10,000</td>
+<td>Single reveals and batch requests per person; values per person in a rolling hour</td>
+</tr>
+<tr>
+<td></td>
+<td><code>-allow-delegation</code>, <code>-analyst-services</code></td>
+<td>off, none</td>
+<td>Let services act for people, or reveal themselves</td>
+</tr>
+<tr>
+<td></td>
+<td><code>-kms-region</code>, <code>-kms-endpoint</code></td>
+<td>AWS settings</td>
+<td>Where the tenant's KMS keys are</td>
+</tr>
+<tr>
+<td>Tenant directory</td>
+<td><code>kms.json</code>, <code>policy.yaml</code>, <code>registry.jsonl</code></td>
+<td><code>policy.yaml</code> optional</td>
+<td>KMS key names and sealed index keys; grants per role and class; registered data keys</td>
+</tr>
+</tbody>
+</table>
+<h2 id="8-sequence-flows">8. Sequence flows</h2>
+<p>Six flows cover the system: tokenizing on the way out, revealing on the way in, certificate rotation, data-key rotation, startup with its failure paths, and revealing from Spark. Step numbers are the ones used in sections 5, 6 and 11. Timings are p50 from <code>make idperf</code> against the live dev Athenz on 15 October; the 16 October rerun after the data-key change is in section 12.1 and agrees within run noise. Both predate the move of the reveal keys to KMS; only step O6 was measured again.</p>
+<h3 id="81-outbound-o1o10">8.1 Outbound (O1–O10)</h3>
+<figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 500" width="722" height="500" role="img" aria-label="Outbound: the agent wraps and registers a data key, then tokenizes locally" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Outbound: the agent wraps and registers a data key, then tokenizes locally</text>
+<line x1="150" y1="60" x2="150" y2="496" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="277.5" y1="60" x2="277.5" y2="496" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="405" y1="60" x2="405" y2="496" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="532.5" y1="60" x2="532.5" y2="496" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="660" y1="60" x2="660" y2="496" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<rect x="92.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="150" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">identity-agent</text>
+<rect x="219.5" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="277.5" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">cyber-otel</text>
+<rect x="347.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="405" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Athenz ZTS</text>
+<rect x="474.5" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="532.5" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Detokenization</text>
+<rect x="602.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="660" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Gateway</text>
+<text x="0" y="90" font-size="11" fill="#5B6475" text-anchor="start">At start and</text>
+<text x="0" y="104" font-size="11" fill="#5B6475" text-anchor="start">each refresh</text>
+<polyline points="150,94 405,94" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="405.0,94.0 398.3,91.0 398.3,97.0" fill="#8B8E84"/>
+<text x="277.5" y="87" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">O1 register: attestation + CSR</text>
+<polyline points="405,126 150,126" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="150.0,126.0 156.7,129.0 156.7,123.0" fill="#8B8E84"/>
+<text x="277.5" y="119" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">O2 workload certificate</text>
+<polyline points="150,144 168,144 168,158 151,158" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="151.0,158.0 157.7,161.0 157.7,155.0" fill="#8B8E84"/>
+<text x="176" y="155" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">O3 write files</text>
+<line x1="0" y1="172" x2="720" y2="172" stroke="#DCDDD6"/>
+<text x="0" y="200" font-size="11" fill="#5B6475" text-anchor="start">At start and</text>
+<text x="0" y="214" font-size="11" fill="#5B6475" text-anchor="start">every 4 h</text>
+<text x="0" y="228" font-size="11" fill="#5B6475" text-anchor="start">per class</text>
+<polyline points="277.5,204 405,204" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="405.0,204.0 398.3,201.0 398.3,207.0" fill="#8B8E84"/>
+<text x="341.25" y="197" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">O4 token request</text>
+<polyline points="405,236 277.5,236" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="277.5,236.0 284.2,239.0 284.2,233.0" fill="#8B8E84"/>
+<text x="341.25" y="229" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">bound token</text>
+<polyline points="277.5,268 532.5,268" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="532.5,268.0 525.8,265.0 525.8,271.0" fill="#8B8E84"/>
+<text x="405" y="261" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">O5 GET class keys</text>
+<polyline points="532.5,300 277.5,300" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="277.5,300.0 284.2,303.0 284.2,297.0" fill="#8B8E84"/>
+<text x="405" y="293" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">public + index key</text>
+<polyline points="277.5,318 295.5,318 295.5,332 278.5,332" fill="none" stroke="#1F6FCB" stroke-width="2.2"/>
+<polygon points="278.5,332.0 286.0,335.3 286.0,328.7" fill="#1F6FCB"/>
+<text x="303.5" y="329" font-size="11" fill="#1F2430" text-anchor="start" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">O6 wrap new key (ML-KEM-1024 + P-384)</text>
+<polyline points="277.5,364 532.5,364" fill="none" stroke="#1F6FCB" stroke-width="2.2"/>
+<polygon points="532.5,364.0 525.0,360.7 525.0,367.3" fill="#1F6FCB"/>
+<text x="405" y="357" font-size="11" fill="#1F2430" text-anchor="middle" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">O7 POST wrapped key</text>
+<line x1="0" y1="378" x2="720" y2="378" stroke="#DCDDD6"/>
+<text x="0" y="406" font-size="11" fill="#5B6475" text-anchor="start">Per record</text>
+<polyline points="277.5,396 295.5,396 295.5,410 278.5,410" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="278.5,410.0 285.2,413.0 285.2,407.0" fill="#8B8E84"/>
+<text x="303.5" y="407" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">O8 tokenize</text>
+<polyline points="277.5,442 660,442" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="660.0,442.0 653.3,439.0 653.3,445.0" fill="#8B8E84"/>
+<text x="468.75" y="435" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">O9 OTLP, mTLS + token</text>
+<polyline points="660,474 720,474" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="720.0,474.0 713.3,471.0 713.3,477.0" fill="#8B8E84"/>
+<text x="690" y="467" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">O10 out</text>
+</svg>
+<figcaption>Outbound sequence, steps O1–O10</figcaption></figure>
+<table>
+<colgroup><col style="width: 10%" /><col style="width: 27%" /><col style="width: 39%" /><col style="width: 24%" /></colgroup>
+<thead>
+<tr>
+<th>Step</th>
+<th>From → To</th>
+<th>What happens</th>
+<th>Measured (p50)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>O1</td>
+<td>identity-agent → ZTS</td>
+<td>Register: attestation signed with the device key, plus a CSR, through the device instance provider</td>
+<td>16.4 ms</td>
+</tr>
+<tr>
+<td>O2</td>
+<td>ZTS → identity-agent</td>
+<td>Workload certificate, lifetime set by CLM policy</td>
+<td>(in O1)</td>
+</tr>
+<tr>
+<td>O3</td>
+<td>identity-agent</td>
+<td>Write certificate and key to <code>/run/identity</code>; a later refresh costs 29.8 ms</td>
+<td>ready in 105 ms</td>
+</tr>
+<tr>
+<td>O4</td>
+<td>cyber-otel → ZTS</td>
+<td>Token for role <code>otel-producers</code>, bound to the certificate</td>
+<td>16.1 ms; then 1 µs cached</td>
+</tr>
+<tr>
+<td>O5</td>
+<td>cyber-otel → detokenization service</td>
+<td>Fetch the class's reveal public key and index key</td>
+<td>0.90 ms</td>
+</tr>
+<tr>
+<td>O6</td>
+<td>cyber-otel</td>
+<td>Create an AES-256 data key; wrap it with HPKE (ML-KEM-1024 + P-384) to the reveal public key</td>
+<td>0.33 ms (X25519: 0.05 ms)</td>
+</tr>
+<tr>
+<td>O7</td>
+<td>cyber-otel → detokenization service</td>
+<td>Register the wrapped key, labelled with principal and instance; rejected if it does not unwrap or the label differs from the caller. Done before the key's first use: at start for the first key, ahead of expiry for each next one (section 8.4)</td>
+<td>0.84 ms</td>
+</tr>
+<tr>
+<td>O8</td>
+<td>cyber-otel</td>
+<td>Detect PII and secrets in one pass; index = HMAC of the normalized value; ciphertext = AES-GCM under the data key; secrets masked</td>
+<td>0.7 µs per value; 10.5 µs per record</td>
+</tr>
+<tr>
+<td>O9</td>
+<td>cyber-otel → gateway</td>
+<td>OTLP over mTLS with the bound token; gateway verifies chain, token, binding and role</td>
+<td>0.7 ms per verification</td>
+</tr>
+<tr>
+<td>O10</td>
+<td>gateway → destinations</td>
+<td>Only tokens and masks are forwarded</td>
+<td>0 leaks in 36 redacting load runs</td>
+</tr>
+</tbody>
+</table>
+<h3 id="82-inbound-i1i9">8.2 Inbound (I1–I9)</h3>
+<figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 486" width="722" height="486" role="img" aria-label="Inbound: the data key is unwrapped only for a verified analyst" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Inbound: the data key is unwrapped only for a verified analyst</text>
+<line x1="150" y1="60" x2="150" y2="482" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="277.5" y1="60" x2="277.5" y2="482" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="405" y1="60" x2="405" y2="482" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="532.5" y1="60" x2="532.5" y2="482" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="660" y1="60" x2="660" y2="482" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<rect x="92.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="150" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Analyst client</text>
+<rect x="219.5" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="277.5" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Athenz ZTS</text>
+<rect x="347.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="405" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Detokenization</text>
+<rect x="474.5" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="532.5" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">AWS KMS</text>
+<rect x="602.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="660" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Audit sink</text>
+<text x="0" y="90" font-size="11" fill="#5B6475" text-anchor="start">Per analyst</text>
+<text x="0" y="104" font-size="11" fill="#5B6475" text-anchor="start">session</text>
+<polyline points="150,94 277.5,94" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="277.5,94.0 270.8,91.0 270.8,97.0" fill="#8B8E84"/>
+<text x="213.75" y="87" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">I1 register</text>
+<polyline points="277.5,126 150,126" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="150.0,126.0 156.7,129.0 156.7,123.0" fill="#8B8E84"/>
+<text x="213.75" y="119" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">analyst certificate</text>
+<polyline points="150,158 277.5,158" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="277.5,158.0 270.8,155.0 270.8,161.0" fill="#8B8E84"/>
+<text x="213.75" y="151" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">I2 token request</text>
+<polyline points="277.5,190 150,190" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="150.0,190.0 156.7,193.0 156.7,187.0" fill="#8B8E84"/>
+<text x="213.75" y="183" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">bound token</text>
+<line x1="0" y1="204" x2="720" y2="204" stroke="#DCDDD6"/>
+<text x="0" y="232" font-size="11" fill="#5B6475" text-anchor="start">Per reveal</text>
+<polyline points="150,236 405,236" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="405.0,236.0 398.3,233.0 398.3,239.0" fill="#8B8E84"/>
+<text x="277.5" y="229" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">I3 POST reveal (token, case ID)</text>
+<polyline points="405,254 423,254 423,268 406,268" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="406.0,268.0 412.7,271.0 412.7,265.0" fill="#8B8E84"/>
+<text x="395" y="265" font-size="11" fill="#1F2430" text-anchor="end" stroke="#fff" stroke-width="4" paint-order="stroke">I4 verify caller, role and class</text>
+<polyline points="405,286 423,286 423,300 406,300" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="406.0,300.0 412.7,303.0 412.7,297.0" fill="#8B8E84"/>
+<text x="395" y="297" font-size="11" fill="#1F2430" text-anchor="end" stroke="#fff" stroke-width="4" paint-order="stroke">I5 limits, parse token</text>
+<polyline points="405,332 532.5,332" fill="none" stroke="#1F6FCB" stroke-width="2.2"/>
+<polygon points="532.5,332.0 525.0,328.7 525.0,335.3" fill="#1F6FCB"/>
+<text x="468.75" y="325" font-size="11" fill="#1F2430" text-anchor="middle" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">I6 unwrap</text>
+<polyline points="532.5,364 405,364" fill="none" stroke="#1F6FCB" stroke-width="2.2" stroke-dasharray="5 4"/>
+<polygon points="405.0,364.0 412.5,367.3 412.5,360.7" fill="#1F6FCB"/>
+<text x="468.75" y="357" font-size="11" fill="#1F2430" text-anchor="middle" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">shared secrets</text>
+<polyline points="405,382 423,382 423,396 406,396" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="406.0,396.0 412.7,399.0 412.7,393.0" fill="#8B8E84"/>
+<text x="395" y="393" font-size="11" fill="#1F2430" text-anchor="end" stroke="#fff" stroke-width="4" paint-order="stroke">I7 decrypt (AES-GCM)</text>
+<polyline points="405,428 660,428" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="660.0,428.0 653.3,425.0 653.3,431.0" fill="#8B8E84"/>
+<text x="532.5" y="421" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">I8 audit record</text>
+<polyline points="405,460 150,460" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="150.0,460.0 156.7,463.0 156.7,457.0" fill="#8B8E84"/>
+<text x="277.5" y="453" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">I9 original value</text>
+</svg>
+<figcaption>Inbound sequence, steps I1–I9</figcaption></figure>
+<table>
+<colgroup><col style="width: 10%" /><col style="width: 28%" /><col style="width: 42%" /><col style="width: 19%" /></colgroup>
+<thead>
+<tr>
+<th>Step</th>
+<th>From → To</th>
+<th>What happens</th>
+<th>Measured (p50)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>I1</td>
+<td>Analyst client → ZTS</td>
+<td>Analyst workload certificate, obtained as in O1–O3</td>
+<td>16.4 ms</td>
+</tr>
+<tr>
+<td>I2</td>
+<td>Analyst client → ZTS</td>
+<td>Token for role <code>cyber-analyst</code>, bound to the analyst certificate</td>
+<td>16.1 ms; then cached</td>
+</tr>
+<tr>
+<td>I3</td>
+<td>Analyst client → detokenization service</td>
+<td>Reveal request: one token and a case ID, over mTLS with the bound token</td>
+<td>—</td>
+</tr>
+<tr>
+<td>I4</td>
+<td>Detokenization service</td>
+<td>Verify chain, token signature and binding; the role must be granted the token's class</td>
+<td>0.7 ms</td>
+</tr>
+<tr>
+<td>I5</td>
+<td>Detokenization service</td>
+<td>Per-analyst rate limit (30 a minute by default) and hourly volume cap; read class, key version and data-key ID from the token</td>
+<td>—</td>
+</tr>
+<tr>
+<td>I6</td>
+<td>Detokenization service → AWS KMS</td>
+<td>Unwrap the registered data key: KMS Decapsulate + DeriveSharedSecret; cached in memory after first use</td>
+<td>Not yet measured against AWS</td>
+</tr>
+<tr>
+<td>I7</td>
+<td>Detokenization service</td>
+<td>Decrypt with AES-GCM; a tampered token fails here</td>
+<td>—</td>
+</tr>
+<tr>
+<td>I8</td>
+<td>Detokenization service → audit sink</td>
+<td>Record time, principal, case ID, class, key version, data-key ID, producer and SHA-256 of the token; never the value. If this fails, no value is returned</td>
+<td>—</td>
+</tr>
+<tr>
+<td>I9</td>
+<td>Detokenization service → analyst</td>
+<td>Original value, class and producing instance</td>
+<td>19.8 ms first; 0.83 ms warm, end to end (before KMS)</td>
+</tr>
+</tbody>
+</table>
+<h3 id="83-certificate-rotation-r1r7">8.3 Certificate rotation (R1–R7)</h3>
+<figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 386" width="722" height="386" role="img" aria-label="Certificate rotation: two tokens keep every connection accepted" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Certificate rotation: two tokens keep every connection accepted</text>
+<line x1="150" y1="60" x2="150" y2="382" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="320" y1="60" x2="320" y2="382" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="490" y1="60" x2="490" y2="382" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="660" y1="60" x2="660" y2="382" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<rect x="92.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="150" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">identity-agent</text>
+<rect x="262.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="320" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">cyber-otel</text>
+<rect x="432.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="490" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Athenz ZTS</text>
+<rect x="602.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="660" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Gateway</text>
+<text x="0" y="90" font-size="11" fill="#5B6475" text-anchor="start">New certificate</text>
+<polyline points="150,80 168,80 168,94 151,94" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="151.0,94.0 157.7,97.0 157.7,91.0" fill="#8B8E84"/>
+<text x="176" y="91" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">R1 at 2/3 lifetime</text>
+<polyline points="320,126 490,126" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="490.0,126.0 483.3,123.0 483.3,129.0" fill="#8B8E84"/>
+<text x="405" y="119" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">R2 token for new cert</text>
+<polyline points="490,158 320,158" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="320.0,158.0 326.7,161.0 326.7,155.0" fill="#8B8E84"/>
+<text x="405" y="151" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">bound token (new)</text>
+<line x1="0" y1="172" x2="720" y2="172" stroke="#DCDDD6"/>
+<text x="0" y="200" font-size="11" fill="#5B6475" text-anchor="start">Old connection</text>
+<text x="0" y="214" font-size="11" fill="#5B6475" text-anchor="start">(old cert)</text>
+<polyline points="320,204 660,204" fill="none" stroke="#1F6FCB" stroke-width="2.2"/>
+<polygon points="660.0,204.0 652.5,200.7 652.5,207.3" fill="#1F6FCB"/>
+<text x="490" y="197" font-size="11" fill="#1F2430" text-anchor="middle" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">R3 Bearer new + previous token</text>
+<polyline points="660,222 678,222 678,236 661,236" fill="none" stroke="#1F6FCB" stroke-width="2.2"/>
+<polygon points="661.0,236.0 668.5,239.3 668.5,232.7" fill="#1F6FCB"/>
+<text x="650" y="233" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">R4 primary fails, previous matches</text>
+<line x1="0" y1="250" x2="720" y2="250" stroke="#DCDDD6"/>
+<text x="0" y="278" font-size="11" fill="#5B6475" text-anchor="start">Reconnected</text>
+<text x="0" y="292" font-size="11" fill="#5B6475" text-anchor="start">(new cert)</text>
+<polyline points="320,282 660,282" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="660.0,282.0 653.3,279.0 653.3,285.0" fill="#8B8E84"/>
+<text x="490" y="275" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">R5 reconnect after max_connection_age</text>
+<polyline points="660,300 678,300 678,314 661,314" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="661.0,314.0 667.7,317.0 667.7,311.0" fill="#8B8E84"/>
+<text x="650" y="311" font-size="11" fill="#1F2430" text-anchor="end" stroke="#fff" stroke-width="4" paint-order="stroke">R6 primary matches new cert</text>
+<line x1="0" y1="328" x2="720" y2="328" stroke="#DCDDD6"/>
+<text x="0" y="356" font-size="11" fill="#5B6475" text-anchor="start">After window</text>
+<polyline points="320,360 660,360" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="660.0,360.0 653.3,357.0 653.3,363.0" fill="#8B8E84"/>
+<text x="490" y="353" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">R7 one token after the window</text>
+</svg>
+<figcaption>Certificate rotation, steps R1–R7: the dual-token window of workloadauth</figcaption></figure>
+<p>TLS presents the client certificate only at the handshake, and gRPC connections live long, so after R1 some connections still carry the old certificate. For <code>previous_cert_window</code> the client sends <code>Authorization: Bearer &lt;token for the new cert&gt;</code> and <code>x-workload-token-prev: &lt;token for the previous cert&gt;</code> (R3). The gateway checks the primary against the certificate the connection presented and, only if that fails, the secondary against the same certificate (R4). Each token stays bound to the presented certificate and the gateway keeps no state. Once the gateway's <code>max_connection_age</code> closes old connections, new ones carry the new certificate (R5–R6); after the window one token remains (R7). With a single token and a fixed switch delay, two rotation runs lost 40% and 58% of records (9,000 of 15,002 and 6,300 of 15,001 delivered); the dual-token window delivered 15,001 of 15,001.</p>
+<p><code>athenzkeys</code> handles the same problem on its HTTPS calls differently: it drops pooled connections when the certificate file changes, and retries once on a 401.</p>
+<h3 id="84-data-key-rotation-k1k7">8.4 Data-key rotation (K1–K7)</h3>
+<figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 468" width="722" height="468" role="img" aria-label="Every data key is registered before use; rotation never waits on the network" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Every data key is registered before use; rotation never waits on the network</text>
+<line x1="150" y1="60" x2="150" y2="464" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="405" y1="60" x2="405" y2="464" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="660" y1="60" x2="660" y2="464" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<rect x="92.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="150" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">tokenize</text>
+<rect x="347.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="405" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">rotation loop</text>
+<rect x="602.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="660" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Detokenization</text>
+<text x="0" y="90" font-size="11" fill="#5B6475" text-anchor="start">At start</text>
+<polyline points="150,94 660,94" fill="none" stroke="#1F6FCB" stroke-width="2.2"/>
+<polygon points="660.0,94.0 652.5,90.7 652.5,97.3" fill="#1F6FCB"/>
+<text x="405" y="87" font-size="11" fill="#1F2430" text-anchor="middle" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">K1 GET keys, POST data key</text>
+<polyline points="660,126 150,126" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="150.0,126.0 156.7,129.0 156.7,123.0" fill="#8B8E84"/>
+<text x="405" y="119" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">registered, per class</text>
+<line x1="0" y1="140" x2="720" y2="140" stroke="#DCDDD6"/>
+<text x="0" y="168" font-size="11" fill="#5B6475" text-anchor="start">Before</text>
+<text x="0" y="182" font-size="11" fill="#5B6475" text-anchor="start">expiry</text>
+<polyline points="405,172 660,172" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="660.0,172.0 653.3,169.0 653.3,175.0" fill="#8B8E84"/>
+<text x="532.5" y="165" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">K2 GET class keys</text>
+<polyline points="660,204 405,204" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="405.0,204.0 411.7,207.0 411.7,201.0" fill="#8B8E84"/>
+<text x="532.5" y="197" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">public + index key</text>
+<polyline points="405,222 423,222 423,236 406,236" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="406.0,236.0 412.7,239.0 412.7,233.0" fill="#8B8E84"/>
+<text x="431" y="233" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">K3 new key, hybrid HPKE wrap</text>
+<polyline points="405,268 660,268" fill="none" stroke="#1F6FCB" stroke-width="2.2"/>
+<polygon points="660.0,268.0 652.5,264.7 652.5,271.3" fill="#1F6FCB"/>
+<text x="532.5" y="261" font-size="11" fill="#1F2430" text-anchor="middle" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">K4 POST wrapped key</text>
+<polyline points="660,300 405,300" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="405.0,300.0 411.7,303.0 411.7,297.0" fill="#8B8E84"/>
+<text x="532.5" y="293" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">registered</text>
+<polyline points="405,332 150,332" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="150.0,332.0 156.7,335.0 156.7,329.0" fill="#8B8E84"/>
+<text x="277.5" y="325" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">next key ready</text>
+<polyline points="150,350 168,350 168,364 151,364" fill="none" stroke="#1F6FCB" stroke-width="2.2"/>
+<polygon points="151.0,364.0 158.5,367.3 158.5,360.7" fill="#1F6FCB"/>
+<text x="176" y="361" font-size="11" fill="#1F2430" text-anchor="start" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">K5 swap in, no network</text>
+<line x1="0" y1="378" x2="720" y2="378" stroke="#DCDDD6"/>
+<text x="0" y="406" font-size="11" fill="#5B6475" text-anchor="start">Service</text>
+<text x="0" y="420" font-size="11" fill="#5B6475" text-anchor="start">down</text>
+<polyline points="405,396 423,396 423,410 406,410" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="406.0,410.0 412.7,413.0 412.7,407.0" fill="#8B8E84"/>
+<text x="431" y="407" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">K6 retry 1 s to 1 min, warn</text>
+<polyline points="150,428 168,428 168,442 151,442" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="151.0,442.0 157.7,445.0 157.7,439.0" fill="#8B8E84"/>
+<text x="176" y="439" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">K7 keep key to max_key_age</text>
+</svg>
+<figcaption>Data-key rotation, steps K1–K7, from internal/tokencrypto/sealer.go</figcaption></figure>
+<p>A data key is per class and per agent, and every key is registered before its first use. At start the processor creates and registers one key per class (K1); start fails if it cannot. A background loop prepares the next key ahead of expiry, by the smaller of <code>rotation_interval</code> / 10 and 5 minutes: it fetches the class keys (K2), wraps a new key (K3) and registers it (K4) with a 5 s timeout. At expiry the record path swaps in the registered successor (K5) without any network call.</p>
+<p>If the detokenization service is down when a key is due:</p>
+<ul>
+<li>The current key, already registered, stays in use, so every token remains revealable. The loop retries, backing off from 1 s to 1 min, and logs a warning per class (K6).</li>
+<li>Past <code>max_key_age</code> (default 24 h), values of that class are masked and counted by <code>processor_tokenize_failures</code>; the loop keeps retrying (K7).</li>
+<li><code>make live-keyoutage</code> checks this live: with 1-minute keys and the service stopped for 130 s across a rotation, 12,002 of 12,002 records passed, 0 were masked, and every token's key was in the registry.</li>
+</ul>
+<h3 id="85-startup-and-failures">8.5 Startup and failures</h3>
+<figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 432" width="722" height="432" role="img" aria-label="Any identity or key problem stops startup; at run time the current key carries on" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Any identity or key problem stops startup; at run time the current key carries on</text>
+<rect x="410" y="34" width="310" height="304" rx="6" fill="#FBEFEF" stroke="#C23B3B" stroke-width="1.4"/>
+<text x="565" y="164" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Start fails</text>
+<text x="565" y="181" font-size="11" fill="#5B6475" text-anchor="middle">the collector exits with the error</text>
+<text x="565" y="198" font-size="11" fill="#5B6475" text-anchor="middle">nothing is received or sent</text>
+<text x="565" y="215" font-size="11" fill="#5B6475" text-anchor="middle">fix identity, keys or config, then restart</text>
+<rect x="0" y="34" width="330" height="58" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="165" y="60" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">athenzkeys starts</text>
+<text x="165" y="74.5" font-size="11" fill="#5B6475" text-anchor="middle">certificate with instance ID; ZTS token (O4)</text>
+<polyline points="330,63 410,63" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="410.0,63.0 403.3,60.0 403.3,66.0" fill="#8B8E84"/>
+<text x="370" y="57" font-size="11" fill="#5B6475" text-anchor="middle">error</text>
+<polyline points="165,92 165,116" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="165.0,116.0 168.0,109.3 162.0,109.3" fill="#8B8E84"/>
+<rect x="0" y="116" width="330" height="58" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="165" y="142" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">tokenize finds its key provider</text>
+<text x="165" y="156.5" font-size="11" fill="#5B6475" text-anchor="middle">key_provider names a loaded extension</text>
+<polyline points="330,145 410,145" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="410.0,145.0 403.3,142.0 403.3,148.0" fill="#8B8E84"/>
+<text x="370" y="139" font-size="11" fill="#5B6475" text-anchor="middle">error</text>
+<polyline points="165,174 165,198" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="165.0,198.0 168.0,191.3 162.0,191.3" fill="#8B8E84"/>
+<rect x="0" y="198" width="330" height="58" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="165" y="224" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Register a data key per class (O5 to O7)</text>
+<text x="165" y="238.5" font-size="11" fill="#5B6475" text-anchor="middle">every configured class; before any record</text>
+<polyline points="330,227 410,227" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="410.0,227.0 403.3,224.0 403.3,230.0" fill="#8B8E84"/>
+<text x="370" y="221" font-size="11" fill="#5B6475" text-anchor="middle">error</text>
+<polyline points="165,256 165,280" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="165.0,280.0 168.0,273.3 162.0,273.3" fill="#8B8E84"/>
+<rect x="0" y="280" width="330" height="58" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="165" y="306" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Compile rule packs</text>
+<text x="165" y="320.5" font-size="11" fill="#5B6475" text-anchor="middle">max_rules and max_pattern_length enforced</text>
+<polyline points="330,309 410,309" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="410.0,309.0 403.3,306.0 403.3,312.0" fill="#8B8E84"/>
+<text x="370" y="303" font-size="11" fill="#5B6475" text-anchor="middle">error</text>
+<polyline points="165,338 165,362" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="165.0,362.0 168.0,355.3 162.0,355.3" fill="#8B8E84"/>
+<rect x="0" y="362" width="330" height="58" rx="6" fill="#D9E6F5" stroke="#1F6FCB" stroke-width="1.8"/>
+<text x="165" y="388" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Running</text>
+<text x="165" y="402.5" font-size="11" fill="#5B6475" text-anchor="middle">next keys registered ahead of expiry (K2 to K5)</text>
+<rect x="410" y="362" width="310" height="64" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="565" y="384" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Next key cannot be registered</text>
+<text x="565" y="398.5" font-size="11" fill="#5B6475" text-anchor="middle">current key stays in use; warning logged</text>
+<text x="565" y="413" font-size="11" fill="#5B6475" text-anchor="middle">masked only after max_key_age (24 h)</text>
+<polyline points="330,391 410,391" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="410.0,391.0 403.3,388.0 403.3,394.0" fill="#8B8E84"/>
+<text x="370" y="385" font-size="11" fill="#5B6475" text-anchor="middle">later</text>
+</svg>
+<figcaption>Startup checks and the run-time failure path</figcaption></figure>
+<table>
+<colgroup><col style="width: 40%" /><col style="width: 23%" /><col style="width: 37%" /></colgroup>
+<thead>
+<tr>
+<th>Failure</th>
+<th>When</th>
+<th>Behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Certificate missing or without an instance ID</td>
+<td>Start</td>
+<td>Collector does not start</td>
+</tr>
+<tr>
+<td>ZTS unreachable, or role <code>otel-producers</code> not granted</td>
+<td>Start</td>
+<td>Collector does not start</td>
+</tr>
+<tr>
+<td>Detokenization service unreachable, a class has no keys, or a data key is refused</td>
+<td>Start</td>
+<td>Collector does not start</td>
+</tr>
+<tr>
+<td>Detokenization service unreachable</td>
+<td>Data-key rotation</td>
+<td>Current registered key stays in use with a warning; values masked only after <code>max_key_age</code></td>
+</tr>
+<tr>
+<td>Gateway rejects the connection</td>
+<td>Any time</td>
+<td>Exporter retry and queue, as for any OTLP failure</td>
+</tr>
+<tr>
+<td>Certificate rotates</td>
+<td>About every 2/3 of the lifetime</td>
+<td>Dual-token window; no loss in testing</td>
+</tr>
+</tbody>
+</table>
+<p>No path sends a detected value in cleartext: a tokenization error masks the value (fail closed).</p>
+<h3 id="86-reveal-from-spark-l1l6">8.6 Reveal from Spark (L1–L6)</h3>
+<figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 284" width="722" height="284" role="img" aria-label="Spark sees tokens; values appear only in the result, under the analyst&#x27;s own rights" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Spark sees tokens; values appear only in the result, under the analyst&#x27;s own rights</text>
+<rect x="0" y="34" width="150" height="58" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="75" y="60" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Collector</text>
+<text x="75" y="74.5" font-size="11" fill="#5B6475" text-anchor="middle">tokenize, as in 8.1</text>
+<rect x="190" y="34" width="150" height="58" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="265" y="60" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">S3 landing</text>
+<text x="265" y="74.5" font-size="11" fill="#5B6475" text-anchor="middle">tokens and masks</text>
+<rect x="380" y="34" width="150" height="58" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="455" y="60" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Iceberg tables</text>
+<text x="455" y="74.5" font-size="11" fill="#5B6475" text-anchor="middle">_tok and _idx columns</text>
+<polyline points="150,63 190,63" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="190.0,63.0 183.3,60.0 183.3,66.0" fill="#8B8E84"/>
+<polyline points="340,63 380,63" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="380.0,63.0 373.3,60.0 373.3,66.0" fill="#8B8E84"/>
+<text x="170" y="56" font-size="11" fill="#5B6475" text-anchor="middle">L1</text>
+<text x="360" y="56" font-size="11" fill="#5B6475" text-anchor="middle">L2</text>
+<rect x="0" y="150" width="150" height="68" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="75" y="181" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Analyst</text>
+<text x="75" y="195.5" font-size="11" fill="#5B6475" text-anchor="middle">long-term certificate</text>
+<rect x="380" y="150" width="150" height="68" rx="6" fill="#D9E6F5" stroke="#1F6FCB" stroke-width="1.8"/>
+<text x="455" y="174" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Spark query</text>
+<text x="455" y="188.5" font-size="11" fill="#5B6475" text-anchor="middle">join on _idx,</text>
+<text x="455" y="203" font-size="11" fill="#5B6475" text-anchor="middle">then detok(_tok, case)</text>
+<rect x="190" y="226" width="150" height="52" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="265" y="249" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">ZTS</text>
+<text x="265" y="263.5" font-size="11" fill="#5B6475" text-anchor="middle">confirms the person</text>
+<rect x="580" y="34" width="140" height="58" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="650" y="60" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">AWS KMS</text>
+<text x="650" y="74.5" font-size="11" fill="#5B6475" text-anchor="middle">reveal private keys</text>
+<rect x="580" y="150" width="140" height="68" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="650" y="174" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Detokenization</text>
+<text x="650" y="188.5" font-size="11" fill="#5B6475" text-anchor="middle">grant per class,</text>
+<text x="650" y="203" font-size="11" fill="#5B6475" text-anchor="middle">audit, then value</text>
+<polyline points="455,92 455,150" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="455.0,150.0 458.0,143.3 452.0,143.3" fill="#8B8E84"/>
+<text x="463" y="125" font-size="11" fill="#5B6475" text-anchor="start">L4 filter, join</text>
+<polyline points="75,218 75,252 190,252" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="190.0,252.0 183.3,249.0 183.3,255.0" fill="#8B8E84"/>
+<polygon points="75.0,218.0 72.0,224.7 78.0,224.7" fill="#8B8E84"/>
+<text x="82" y="244" font-size="11" fill="#5B6475" text-anchor="start">L3 user-login</text>
+<polyline points="150,180 380,180" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="380.0,180.0 373.3,177.0 373.3,183.0" fill="#8B8E84"/>
+<text x="265" y="173" font-size="11" fill="#5B6475" text-anchor="middle">query, 60-minute credential</text>
+<polyline points="530,172 580,172" fill="none" stroke="#1F6FCB" stroke-width="2.2"/>
+<polygon points="580.0,172.0 572.5,168.7 572.5,175.3" fill="#1F6FCB"/>
+<polyline points="580,200 530,200" fill="none" stroke="#1F6FCB" stroke-width="2.2" stroke-dasharray="5 4"/>
+<polygon points="530.0,200.0 537.5,203.3 537.5,196.7" fill="#1F6FCB"/>
+<text x="555" y="163" font-size="11" fill="#1F2430" text-anchor="middle" font-weight="600">L5</text>
+<text x="555" y="215" font-size="11" fill="#1F2430" text-anchor="middle" font-weight="600">L6</text>
+<polyline points="650,150 650,92" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="650.0,92.0 647.0,98.7 653.0,98.7" fill="#8B8E84"/>
+<polygon points="650.0,150.0 653.0,143.3 647.0,143.3" fill="#8B8E84"/>
+<text x="658" y="125" font-size="11" fill="#5B6475" text-anchor="start">unwrap</text>
+</svg>
+<figcaption>Spark path, steps L1–L6: records in S3, reveal inside the query</figcaption></figure>
+<p>The same collector can write to S3 instead of a gateway. An ingest job turns the files into typed Iceberg tables, in which every tokenized field has a token column and, where its class has one, an index column.</p>
+<ul>
+<li><strong>L1–L2.</strong> The collector writes tokenized records to S3; ingest loads them into Iceberg. Neither holds a key.</li>
+<li><strong>L3.</strong> The analyst signs in with <code>detokenizer user-login</code> (section 6.1).</li>
+<li><strong>L4.</strong> The query filters and joins on index columns, which needs no reveal.</li>
+<li><strong>L5.</strong> <code>detok(&lt;column&gt;_tok, '&lt;case ID&gt;')</code> sends the tokens of the result in batches to <code>POST /v1/reveal</code>, with the analyst's own certificate and token.</li>
+<li><strong>L6.</strong> The service decides per class, writes the audit records and returns values. A class the analyst may not see comes back as NULL.</li>
+</ul>
+<p>Spark never holds a key and names no user, so a query cannot reveal under somebody else's rights. Schemas, limits and results are in <code>lakehouse/README.md</code> and <code>lakehouse/demo/README.md</code>. The path is tested on open-source Spark with local stand-ins for S3, KMS and ZTS, not on Databricks or AWS.</p>
+<h2 id="9-deployment">9. Deployment</h2>
+<p>The same two binaries run on every machine, as services today and as sidecars later on AWS Fargate; only the central pieces need high availability.</p>
+<h3 id="91-each-machine">9.1 Each machine</h3>
+<table>
+<colgroup><col style="width: 29%" /><col style="width: 71%" /></colgroup>
+<thead>
+<tr>
+<th>Item</th>
+<th>Specification</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Services</td>
+<td><code>identity-agent</code> then <code>cyber-otel</code>, under a lightweight supervisor (systemd once packages exist); <code>cyber-otel</code> starts only after <code>/run/identity/ready</code> exists</td>
+</tr>
+<tr>
+<td>Users</td>
+<td><code>identity</code> owns the device key and writes <code>/run/identity</code>; <code>otel</code> runs <code>cyber-otel</code> and reads the files through group <code>otel</code></td>
+</tr>
+<tr>
+<td><code>/run/identity</code></td>
+<td>Memory-backed; <code>cert.pem</code>, <code>key.pem</code> (0640), <code>ca.pem</code>, <code>ready</code></td>
+</tr>
+<tr>
+<td>Keys</td>
+<td>Device and workload keys in a TPM on real hosts; memory-backed files in containers</td>
+</tr>
+<tr>
+<td>Agent pipeline</td>
+<td>Receivers (file log, OTLP) → <code>memory_limiter</code> → <code>tokenize</code> → <code>batch</code> → OTLP/gRPC exporter with <code>workloadauth</code>; extensions <code>athenzkeys</code>, <code>workloadauth</code>, <code>health_check</code></td>
+</tr>
+<tr>
+<td>Process hardening</td>
+<td>Run as non-root; core dumps and swap disabled for <code>cyber-otel</code> (NFR-SEC-03, not yet verified)</td>
+</tr>
+</tbody>
+</table>
+<h3 id="92-central-services">9.2 Central services</h3>
+<table>
+<colgroup><col style="width: 24%" /><col style="width: 21%" /><col style="width: 22%" /><col style="width: 34%" /></colgroup>
+<thead>
+<tr>
+<th>Service</th>
+<th>Instances</th>
+<th>State</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Gateway</td>
+<td>2 or more</td>
+<td>None</td>
+<td>Trusts one CA bundle; <code>max_connection_age</code> 60 s in tests</td>
+</tr>
+<tr>
+<td>Detokenization service</td>
+<td>2 or more</td>
+<td>Shared registry, audit sink</td>
+<td>Server certificate from the platform CA. Today one process with file-based registry and audit log</td>
+</tr>
+<tr>
+<td>Data-key registry</td>
+<td>Durable store</td>
+<td>About 2.4 KB per data key (276 bytes under X25519)</td>
+<td>Append-only; kept as long as tokens</td>
+</tr>
+<tr>
+<td>Key store</td>
+<td>AWS KMS</td>
+<td>Reveal private keys, index-key KEK</td>
+<td>Section 5</td>
+</tr>
+<tr>
+<td>Audit sink</td>
+<td>Durable, append-only</td>
+<td>One record per reveal attempt</td>
+<td>Retention set by compliance</td>
+</tr>
+<tr>
+<td>Athenz ZTS, CLM</td>
+<td>Existing</td>
+<td>—</td>
+<td>Device instance provider registered</td>
+</tr>
+</tbody>
+</table>
+<h3 id="93-network-paths">9.3 Network paths</h3>
+<table>
+<colgroup><col style="width: 36%" /><col style="width: 31%" /><col style="width: 33%" /></colgroup>
+<thead>
+<tr>
+<th>From → To</th>
+<th>Protocol</th>
+<th>When</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>identity-agent</code> → ZTS</td>
+<td>HTTPS (attestation, then mTLS)</td>
+<td>Start and each refresh</td>
+</tr>
+<tr>
+<td><code>identity-agent</code> → PKI bundle endpoint</td>
+<td>HTTPS</td>
+<td>Every 10 minutes</td>
+</tr>
+<tr>
+<td><code>cyber-otel</code> → ZTS</td>
+<td>HTTPS, mTLS</td>
+<td>After each certificate refresh</td>
+</tr>
+<tr>
+<td><code>cyber-otel</code> → detokenization service</td>
+<td>HTTPS, mTLS + token</td>
+<td>Start and every 4 h per class</td>
+</tr>
+<tr>
+<td><code>cyber-otel</code> → gateway</td>
+<td>OTLP/gRPC, mTLS + token</td>
+<td>Continuous</td>
+</tr>
+<tr>
+<td>Gateway, detokenization service → ZTS</td>
+<td>HTTPS</td>
+<td>Signing keys, first request then cached</td>
+</tr>
+<tr>
+<td>Detokenization service → AWS KMS</td>
+<td>HTTPS, AWS credentials of the service role</td>
+<td>Start; first use and registration of each data key</td>
+</tr>
+<tr>
+<td>Analyst client → ZTS, detokenization service</td>
+<td>HTTPS, mTLS + token</td>
+<td>Per case</td>
+</tr>
+</tbody>
+</table>
+<h3 id="94-builds">9.4 Builds</h3>
+<table>
+<colgroup><col style="width: 31%" /><col style="width: 40%" /><col style="width: 29%" /></colgroup>
+<thead>
+<tr>
+<th>Build</th>
+<th>Contents</th>
+<th>Use</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>cyber-otel-dev</code></td>
+<td>Agent components plus <code>devtokenkeys</code>, upstream <code>redaction</code> and <code>debug</code></td>
+<td>Tests only</td>
+</tr>
+<tr>
+<td><code>otel-gateway</code> (dev)</td>
+<td>Gateway components plus <code>debug</code></td>
+<td>Tests only</td>
+</tr>
+<tr>
+<td><code>lakehouse-dev</code></td>
+<td>File receiver, <code>tokenize</code>, S3 exporter, <code>athenzkeys</code>, plus <code>devtokenkeys</code> and <code>debug</code></td>
+<td>Tests and demo only</td>
+</tr>
+<tr>
+<td>Production agent and gateway</td>
+<td>Same without <code>devtokenkeys</code>, upstream <code>redaction</code> and <code>debug</code></td>
+<td><strong>Not created yet</strong>; a build check should reject the dev-only components</td>
+</tr>
+</tbody>
+</table>
+<h2 id="10-operations">10. Operations</h2>
+<p>The signals that matter are tokenization failures, export rejections, certificate age and reveal activity; two of them have no metric yet.</p>
+<h3 id="101-metrics">10.1 Metrics</h3>
+<table>
+<colgroup><col style="width: 49%" /><col style="width: 17%" /><col style="width: 35%" /></colgroup>
+<thead>
+<tr>
+<th>Metric (Prometheus name)</th>
+<th>Labels</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>otelcol_processor_tokenize_tokens</code></td>
+<td><code>class</code></td>
+<td>Tokens issued</td>
+</tr>
+<tr>
+<td><code>otelcol_processor_tokenize_masked</code></td>
+<td><code>rule_id</code></td>
+<td>Secrets masked</td>
+</tr>
+<tr>
+<td><code>otelcol_processor_tokenize_suppressed</code></td>
+<td><code>rule_id</code></td>
+<td>Candidates dropped by false-positive checks</td>
+</tr>
+<tr>
+<td><code>otelcol_processor_tokenize_failures</code></td>
+<td>—</td>
+<td>Values masked because tokenization failed (fail closed)</td>
+</tr>
+<tr>
+<td><code>otelcol_processor_tokenize_bytes_scanned</code>, <code>_duration</code></td>
+<td>—</td>
+<td>Work and batch processing time (ms)</td>
+</tr>
+<tr>
+<td><code>otelcol_processor_patternredact_matches</code></td>
+<td><code>rule_id</code></td>
+<td>Masks in traces and metrics</td>
+</tr>
+<tr>
+<td><code>otelcol_exporter_send_failed_log_records</code></td>
+<td>—</td>
+<td>Agent records the gateway did not accept</td>
+</tr>
+<tr>
+<td><code>otelcol_receiver_refused_log_records</code></td>
+<td>—</td>
+<td>Gateway rejections</td>
+</tr>
+</tbody>
+</table>
+<p>No metric reports a matched value. Not yet exported: data-key registrations waiting to be sent, and any metric from the detokenization service (only its audit log).</p>
+<h3 id="102-alerts">10.2 Alerts</h3>
+<table>
+<colgroup><col style="width: 26%" /><col style="width: 38%" /><col style="width: 36%" /></colgroup>
+<thead>
+<tr>
+<th>Alert</th>
+<th>Condition</th>
+<th>Likely cause</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Tokenization failing</td>
+<td><code>tokenize_failures</code> increasing</td>
+<td>Class keys unavailable at data-key rotation; PII is being masked and cannot be revealed</td>
+</tr>
+<tr>
+<td>Export rejected</td>
+<td><code>send_failed</code> or gateway <code>refused</code> increasing</td>
+<td>Certificate, token or rotation-window problem; CA bundle mismatch</td>
+</tr>
+<tr>
+<td>Certificate not refreshing</td>
+<td>Certificate past 80% of its lifetime</td>
+<td>Identity agent cannot reach ZTS</td>
+</tr>
+<tr>
+<td>Reveal anomaly</td>
+<td>Reveals per analyst well above normal, many denied attempts, or refusals by the volume cap (audit log)</td>
+<td>Misuse or a stolen analyst identity</td>
+</tr>
+</tbody>
+</table>
+<h3 id="103-runbooks">10.3 Runbooks</h3>
+<ol type="1">
+<li><strong>Certificate not refreshing.</strong> Check the identity agent log and its reach to ZTS. The current certificate stays valid for the last third of its lifetime; if it expires, the agent can no longer fetch tokens or export.</li>
+<li><strong>Detokenization service unavailable.</strong> At start-up, <code>athenzkeys</code> fails and the agent does not become healthy. While running, nothing changes for the data: when a key is due, the agent keeps using its current, registered key, logs "next data key not registered" with the class, and retries with backoff. Values are masked (fail closed; the failure metric rises) only once the key is older than max_key_age (24 h). Every token stays revealable.</li>
+<li><strong>Suspected key exposure.</strong> Rotate in this order: the exposed key's version; the index keys of affected classes; agent certificates through CLM. Search the audit log for reveals of affected tokens. Old tokens stay revealable through retained versions.</li>
+<li><strong>KMS or audit log unavailable.</strong> Reveals answer 503 and return nothing. Data keys already opened stay usable in memory while KMS is down, but agents cannot register new ones; they keep their current keys, as in runbook 2.</li>
+<li><strong>Registry restore.</strong> Restore from backup. Tokens whose data keys are missing cannot be revealed; the agents' producer labels show which machines and windows are affected.</li>
+<li><strong>Gateway rejects after rotation.</strong> Check <code>previous_cert_window</code> against reload interval plus connection age plus grace, and clock skew between agents and the gateway (60 s tolerance).</li>
+</ol>
+<h2 id="11-security">11. Security</h2>
+<p>Each threat is closed by a control at a named point with a test that would fail if the control broke; the last column of 11.2 lists what is proposed but not built.</p>
+<h3 id="111-threats-and-controls">11.1 Threats and controls</h3>
+<table>
+<colgroup><col style="width: 25%" /><col style="width: 28%" /><col style="width: 18%" /><col style="width: 29%" /></colgroup>
+<thead>
+<tr>
+<th>Threat</th>
+<th>Control</th>
+<th>Enforced at</th>
+<th>Test</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>PII leaves the machine in cleartext</td>
+<td>Tokenized or masked before the first hop</td>
+<td>Agent, O8</td>
+<td>0 of 4,230 planted values leaked (make compare); 0 leaks in 36 redacting load runs</td>
+</tr>
+<tr>
+<td>Secrets become revealable</td>
+<td>Credential rules always mask; <code>hash</code> refused in <code>tokenize</code></td>
+<td>Agent, O8</td>
+<td>0 of 290 planted secrets leaked (one-pass test)</td>
+</tr>
+<tr>
+<td>Agent reveals what it tokenized</td>
+<td>Agent holds only the HPKE public key; private halves are KMS keys</td>
+<td>Key design</td>
+<td>Wrong-key, agent-reveal and other-tenant tests</td>
+</tr>
+<tr>
+<td>Stolen token replayed</td>
+<td>Token bound to the certificate</td>
+<td>Gateway O9; service I4</td>
+<td>Replay with a same-identity certificate rejected</td>
+</tr>
+<tr>
+<td>Unknown or foreign client</td>
+<td>Chain must verify against the trusted CA bundle</td>
+<td>Gateway, service</td>
+<td>Foreign-CA rejection</td>
+</tr>
+<tr>
+<td>Agent registers keys as another machine</td>
+<td>Producer label must equal the caller</td>
+<td>Service, O7</td>
+<td>Producer spoofing rejected</td>
+</tr>
+<tr>
+<td>Tampered token</td>
+<td>Header is the GCM associated data</td>
+<td>I7</td>
+<td>Tamper tests on every field</td>
+</tr>
+<tr>
+<td>Reveal abuse</td>
+<td>Grant per class, case ID, rate limit, hourly volume cap, audit with no values</td>
+<td>Service, I3–I8</td>
+<td>Audit contains no value or token</td>
+</tr>
+<tr>
+<td>Data loss on certificate rotation</td>
+<td>Dual-token window</td>
+<td>Agent and gateway</td>
+<td>15,001 of 15,001 delivered</td>
+</tr>
+</tbody>
+</table>
+<h3 id="112-key-exposure">11.2 Key exposure</h3>
+<table>
+<colgroup><col style="width: 20%" /><col style="width: 21%" /><col style="width: 11%" /><col style="width: 27%" /><col style="width: 21%" /></colgroup>
+<thead>
+<tr>
+<th>Key exposed</th>
+<th>Attacker can</th>
+<th>Step</th>
+<th>Built</th>
+<th>Proposed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Reveal private key</td>
+<td>With the registry and stored tokens, reveal every token of that class and version</td>
+<td>I6</td>
+<td>KMS keys meant to be usable only by the service role; never leave KMS. Hybrid ML-KEM-1024 + P-384, so a future quantum computer cannot open a stolen registry</td>
+<td>Scheduled versions; alert on key-policy changes</td>
+</tr>
+<tr>
+<td>Index key</td>
+<td>Guess values behind indexes: all SSNs in about 20 s, all 10-digit phones in about 3.5 min at 49 million guesses/s measured on one 30-core machine</td>
+<td>O8</td>
+<td>Fetched into memory only; can be switched off per class (<code>no_index_classes</code>)</td>
+<td>No index for SSN and phone by default; search by value only through the service</td>
+</tr>
+<tr>
+<td>Data key</td>
+<td>Decrypt one machine's tokens of one class for one 4-hour window; forge tokens for that machine</td>
+<td>O6–O8</td>
+<td>Memory only; 4 h rotation</td>
+<td>Disable core dumps and swap; lock key memory</td>
+</tr>
+<tr>
+<td>Agent workload key</td>
+<td>Act as that agent until expiry: fetch the index key, register keys, send data</td>
+<td>O1–O5, O9</td>
+<td>Short lifetime; bound tokens; group-only file access</td>
+<td>TPM-held keys; alert on one instance from two places</td>
+</tr>
+<tr>
+<td>Detokenization TLS key</td>
+<td>Serve agents a fake reveal public key so future tokens are encrypted to the attacker</td>
+<td>O5</td>
+<td>Agents verify the server certificate</td>
+<td>Signed class key sets</td>
+</tr>
+<tr>
+<td>Analyst identity</td>
+<td>Reveal the classes granted to that person, up to 10,000 values an hour</td>
+<td>I1–I3</td>
+<td>Grant per class, case ID, rate limit, volume cap, audit; 60-minute credential</td>
+<td>Sign-in with MFA; revocation of long-term certificates; reveal-volume alerts</td>
+</tr>
+<tr>
+<td>Access token</td>
+<td>Nothing without the certificate key</td>
+<td>O4, I2</td>
+<td>Certificate binding</td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<h3 id="113-residual-risks">11.3 Residual risks</h3>
+<ul>
+<li>Index keys on every agent make low-entropy values guessable if a key leaks; disabling the index for those classes is the only full fix.</li>
+<li>Until signed key sets exist, an attacker who can impersonate the detokenization service to agents can capture future tokens.</li>
+<li>A person who may reveal a value can also save it, for example with <code>CREATE TABLE AS SELECT</code> in Spark. Case IDs are recorded, not checked against a ticket system.</li>
+<li>Dev builds hold static keys on disk; they must never reach production, and no build check enforces that yet.</li>
+<li>Gateway rejection paths are tested in unit tests only; the live runs covered the accepted path.</li>
+</ul>
+<h2 id="12-performance-and-capacity">12. Performance and capacity</h2>
+<p>Across 45 one-minute runs at 2,000 records/s on 16 October, after the data-key change, no record was lost and no redacting run leaked a value. Tokenization with full authentication used 1.8 to 9.3 times less agent CPU than upstream masking in every case but one, and identity costs fall almost entirely outside the record path. A second matrix in December, after the post-quantum change, found no measurable change per record.</p>
+<h3 id="121-agent-cpu-and-identity-timings">12.1 Agent CPU and identity timings</h3>
+<figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 376" width="722" height="376" role="img" aria-label="Upstream masking costs up to 9.3 times more agent CPU than tokenization with authentication" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Upstream masking costs up to 9.3 times more agent CPU than tokenization with authentication</text>
+<text x="0" y="33" font-size="11" fill="#5B6475" text-anchor="start">Agent CPU per record, 2,000 records/s, one minute per case, log scale. Exception: 256 B with 10 values.</text>
+<rect x="0.5" y="47.5" width="9" height="9" fill="#D2652A"/>
+<text x="16" y="56" font-size="11" fill="#1F2430" text-anchor="start">Upstream masking</text>
+<circle cx="134.6" cy="52.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="145.6" y="56" font-size="11" fill="#1F2430" text-anchor="start">Tokenize + full authentication</text>
+<circle cx="349.6" cy="52.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="360.6" y="56" font-size="11" fill="#1F2430" text-anchor="start">Forwarding only</text>
+<text x="720" y="74" font-size="11" fill="#5B6475" text-anchor="end">Upstream ÷ tokenize</text>
+<line x1="120.0" y1="80" x2="120.0" y2="352" stroke="#E2E3DC"/>
+<text x="120" y="368" font-size="11" fill="#5B6475" text-anchor="middle">10 µs</text>
+<line x1="190.7" y1="80" x2="190.7" y2="352" stroke="#E2E3DC"/>
+<text x="190.742" y="368" font-size="11" fill="#5B6475" text-anchor="middle">20 µs</text>
+<line x1="284.3" y1="80" x2="284.3" y2="352" stroke="#E2E3DC"/>
+<text x="284.258" y="368" font-size="11" fill="#5B6475" text-anchor="middle">50 µs</text>
+<line x1="355.0" y1="80" x2="355.0" y2="352" stroke="#E2E3DC"/>
+<text x="355" y="368" font-size="11" fill="#5B6475" text-anchor="middle">100 µs</text>
+<line x1="425.7" y1="80" x2="425.7" y2="352" stroke="#E2E3DC"/>
+<text x="425.742" y="368" font-size="11" fill="#5B6475" text-anchor="middle">200 µs</text>
+<line x1="519.3" y1="80" x2="519.3" y2="352" stroke="#E2E3DC"/>
+<text x="519.258" y="368" font-size="11" fill="#5B6475" text-anchor="middle">500 µs</text>
+<line x1="590.0" y1="80" x2="590.0" y2="352" stroke="#E2E3DC"/>
+<text x="590" y="368" font-size="11" fill="#5B6475" text-anchor="middle">1000 µs</text>
+<text x="0" y="99" font-size="11" fill="#1F2430" text-anchor="start">256 B, 0 PII</text>
+<line x1="173.7" y1="95" x2="256.7" y2="95" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="146.1" cy="95.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="252.2" y="90.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="173.7" cy="95.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="99" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">2.3×</text>
+<text x="0" y="129" font-size="11" fill="#1F2430" text-anchor="start">256 B, 2 PII</text>
+<line x1="223.3" y1="125" x2="285.3" y2="125" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="150.0" cy="125.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="280.8" y="120.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="223.3" cy="125.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="129" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">1.8×</text>
+<text x="0" y="159" font-size="11" fill="#1F2430" text-anchor="start">256 B, 10 PII</text>
+<line x1="296.9" y1="155" x2="279.8" y2="155" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="163.1" cy="155.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="275.3" y="150.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="296.9" cy="155.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="159" font-size="11" fill="#1F2430" text-anchor="end">0.8×</text>
+<text x="0" y="189" font-size="11" fill="#1F2430" text-anchor="start">1 KiB, 0 PII</text>
+<line x1="189.0" y1="185" x2="353.0" y2="185" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="166.4" cy="185.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="348.5" y="180.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="189.0" cy="185.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="189" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">5.0×</text>
+<text x="0" y="219" font-size="11" fill="#1F2430" text-anchor="start">1 KiB, 2 PII</text>
+<line x1="245.4" y1="215" x2="371.8" y2="215" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="177.1" cy="215.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="367.3" y="210.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="245.4" cy="215.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="219" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">3.4×</text>
+<text x="0" y="249" font-size="11" fill="#1F2430" text-anchor="start">1 KiB, 10 PII</text>
+<line x1="299.1" y1="245" x2="389.0" y2="245" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="179.1" cy="245.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="384.5" y="240.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="299.1" cy="245.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="249" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">2.4×</text>
+<text x="0" y="279" font-size="11" fill="#1F2430" text-anchor="start">8 KiB, 0 PII</text>
+<line x1="297.5" y1="275" x2="525.4" y2="275" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="243.4" cy="275.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="520.9" y="270.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="297.5" cy="275.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="279" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">9.3×</text>
+<text x="0" y="309" font-size="11" fill="#1F2430" text-anchor="start">8 KiB, 2 PII</text>
+<line x1="333.4" y1="305" x2="549.5" y2="305" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="237.4" cy="305.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="545.0" y="300.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="333.4" cy="305.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="309" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">8.3×</text>
+<text x="0" y="339" font-size="11" fill="#1F2430" text-anchor="start">8 KiB, 10 PII</text>
+<line x1="363.9" y1="335" x2="563.6" y2="335" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="234.1" cy="335.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="559.1" y="330.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="363.9" cy="335.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="339" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">7.1×</text>
+</svg>
+<figcaption>Agent CPU per record, make load-e2e, 16 October 2026</figcaption></figure>
+<p>The exception is short messages dense with PII (256 B with 10 values), where the per-value cryptography outweighs the scanning saved and upstream masking costs only 0.85 times as much as tokenization. Latency was the same in every configuration (p50 208 to 306 ms, p99 335 to 414 ms), set by batching at two hops.</p>
+<p><strong>Before and after the data-key change.</strong> The same 45 cases ran on 15 October, before data keys were registered at start (chart below).</p>
+<figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 376" width="722" height="376" role="img" aria-label="Agent CPU after the data-key change is within run-to-run noise" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Agent CPU after the data-key change is within run-to-run noise</text>
+<text x="0" y="33" font-size="11" fill="#5B6475" text-anchor="start">Agent CPU per record, 15 October (hollow) and 16 October (filled), log scale. Forwarding, whose code did not change, moved as much.</text>
+<circle cx="5.0" cy="52.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="16" y="56" font-size="11" fill="#1F2430" text-anchor="start">Tokenize + full authentication</text>
+<circle cx="220.0" cy="52.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="231" y="56" font-size="11" fill="#1F2430" text-anchor="start">Forwarding only</text>
+<text x="640" y="74" font-size="11" fill="#5B6475" text-anchor="end">Tokenize</text>
+<text x="720" y="74" font-size="11" fill="#5B6475" text-anchor="end">Forwarding</text>
+<line x1="120.0" y1="80" x2="120.0" y2="352" stroke="#E2E3DC"/>
+<text x="120" y="368" font-size="11" fill="#5B6475" text-anchor="middle">10 µs</text>
+<line x1="224.1" y1="80" x2="224.1" y2="352" stroke="#E2E3DC"/>
+<text x="224.12" y="368" font-size="11" fill="#5B6475" text-anchor="middle">20 µs</text>
+<line x1="361.8" y1="80" x2="361.8" y2="352" stroke="#E2E3DC"/>
+<text x="361.76" y="368" font-size="11" fill="#5B6475" text-anchor="middle">50 µs</text>
+<line x1="465.9" y1="80" x2="465.9" y2="352" stroke="#E2E3DC"/>
+<text x="465.88" y="368" font-size="11" fill="#5B6475" text-anchor="middle">100 µs</text>
+<line x1="570.0" y1="80" x2="570.0" y2="352" stroke="#E2E3DC"/>
+<text x="570" y="368" font-size="11" fill="#5B6475" text-anchor="middle">200 µs</text>
+<text x="0" y="99" font-size="11" fill="#1F2430" text-anchor="start">256 B, 0 PII</text>
+<line x1="186.7" y1="95" x2="158.5" y2="95" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="186.7" cy="95.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<circle cx="158.5" cy="95.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="720" y="99" font-size="11" fill="#1F2430" text-anchor="end">−17%</text>
+<line x1="212.4" y1="95" x2="199.0" y2="95" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="212.4" cy="95.0" r="4.6" fill="#fff" stroke="#1F6FCB" stroke-width="1.6"/>
+<circle cx="199.0" cy="95.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="640" y="99" font-size="11" fill="#1F2430" text-anchor="end">−9%</text>
+<text x="0" y="129" font-size="11" fill="#1F2430" text-anchor="start">256 B, 2 PII</text>
+<line x1="196.0" y1="125" x2="164.2" y2="125" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="196.0" cy="125.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<circle cx="164.2" cy="125.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="720" y="129" font-size="11" fill="#1F2430" text-anchor="end">−19%</text>
+<line x1="285.9" y1="125" x2="272.0" y2="125" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="285.9" cy="125.0" r="4.6" fill="#fff" stroke="#1F6FCB" stroke-width="1.6"/>
+<circle cx="272.0" cy="125.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="640" y="129" font-size="11" fill="#1F2430" text-anchor="end">−9%</text>
+<text x="0" y="159" font-size="11" fill="#1F2430" text-anchor="start">256 B, 10 PII</text>
+<line x1="190.6" y1="155" x2="183.4" y2="155" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="190.6" cy="155.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<circle cx="183.4" cy="155.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="720" y="159" font-size="11" fill="#1F2430" text-anchor="end">−5%</text>
+<line x1="382.1" y1="155" x2="380.4" y2="155" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="382.1" cy="155.0" r="4.6" fill="#fff" stroke="#1F6FCB" stroke-width="1.6"/>
+<circle cx="380.4" cy="155.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="640" y="159" font-size="11" fill="#1F2430" text-anchor="end">−1%</text>
+<text x="0" y="189" font-size="11" fill="#1F2430" text-anchor="start">1 KiB, 0 PII</text>
+<line x1="221.6" y1="185" x2="188.3" y2="185" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="221.6" cy="185.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<circle cx="188.3" cy="185.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="720" y="189" font-size="11" fill="#1F2430" text-anchor="end">−20%</text>
+<line x1="260.6" y1="185" x2="221.6" y2="185" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="260.6" cy="185.0" r="4.6" fill="#fff" stroke="#1F6FCB" stroke-width="1.6"/>
+<circle cx="221.6" cy="185.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="640" y="189" font-size="11" fill="#1F2430" text-anchor="end">−23%</text>
+<text x="0" y="219" font-size="11" fill="#1F2430" text-anchor="start">1 KiB, 2 PII</text>
+<line x1="207.6" y1="215" x2="204.1" y2="215" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="207.6" cy="215.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<circle cx="204.1" cy="215.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="720" y="219" font-size="11" fill="#1F2430" text-anchor="end">−2%</text>
+<line x1="312.1" y1="215" x2="304.6" y2="215" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="312.1" cy="215.0" r="4.6" fill="#fff" stroke="#1F6FCB" stroke-width="1.6"/>
+<circle cx="304.6" cy="215.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="640" y="219" font-size="11" fill="#1F2430" text-anchor="end">−5%</text>
+<text x="0" y="249" font-size="11" fill="#1F2430" text-anchor="start">1 KiB, 10 PII</text>
+<line x1="216.4" y1="245" x2="206.9" y2="245" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="216.4" cy="245.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<circle cx="206.9" cy="245.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="720" y="249" font-size="11" fill="#1F2430" text-anchor="end">−6%</text>
+<line x1="403.3" y1="245" x2="383.6" y2="245" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="403.3" cy="245.0" r="4.6" fill="#fff" stroke="#1F6FCB" stroke-width="1.6"/>
+<circle cx="383.6" cy="245.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="640" y="249" font-size="11" fill="#1F2430" text-anchor="end">−12%</text>
+<text x="0" y="279" font-size="11" fill="#1F2430" text-anchor="start">8 KiB, 0 PII</text>
+<line x1="325.1" y1="275" x2="301.6" y2="275" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="325.1" cy="275.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<circle cx="301.6" cy="275.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="720" y="279" font-size="11" fill="#1F2430" text-anchor="end">−14%</text>
+<line x1="391.7" y1="275" x2="381.2" y2="275" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="391.7" cy="275.0" r="4.6" fill="#fff" stroke="#1F6FCB" stroke-width="1.6"/>
+<circle cx="381.2" cy="275.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="640" y="279" font-size="11" fill="#1F2430" text-anchor="end">−7%</text>
+<text x="0" y="309" font-size="11" fill="#1F2430" text-anchor="start">8 KiB, 2 PII</text>
+<line x1="316.9" y1="305" x2="292.8" y2="305" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="316.9" cy="305.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<circle cx="292.8" cy="305.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="720" y="309" font-size="11" fill="#1F2430" text-anchor="end">−15%</text>
+<line x1="459.9" y1="305" x2="434.1" y2="305" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="459.9" cy="305.0" r="4.6" fill="#fff" stroke="#1F6FCB" stroke-width="1.6"/>
+<circle cx="434.1" cy="305.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="640" y="309" font-size="11" fill="#1F2430" text-anchor="end">−16%</text>
+<text x="0" y="339" font-size="11" fill="#1F2430" text-anchor="start">8 KiB, 10 PII</text>
+<line x1="319.9" y1="335" x2="287.9" y2="335" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="319.9" cy="335.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<circle cx="287.9" cy="335.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="720" y="339" font-size="11" fill="#1F2430" text-anchor="end">−19%</text>
+<line x1="492.5" y1="335" x2="479.0" y2="335" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="492.5" cy="335.0" r="4.6" fill="#fff" stroke="#1F6FCB" stroke-width="1.6"/>
+<circle cx="479.0" cy="335.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="640" y="339" font-size="11" fill="#1F2430" text-anchor="end">−9%</text>
+</svg>
+<figcaption>Agent CPU before and after the data-key change, 15 and 16 October 2026</figcaption></figure>
+<p>Tokenization with full authentication changed by −1% to −23% per case, and forwarding alone, whose code the change does not touch, by −2% to −20%. The difference is run-to-run noise on this host: the change neither costs nor saves measurable CPU, as expected, since the record path now only reads the current key.</p>
+<p><strong>After the post-quantum change.</strong> On 22 December, 99 runs in containers with fixed CPU limits compared no tokenization, the basic rules and the rules with false-positive checks. No record was lost and no value leaked. CPU per record moved by a median of 2.1% for both rule sets and 4.7% for forwarding, whose code did not change, so the difference is noise. Preparing five data keys at start takes 3.2 ms instead of 0.45 ms. Container figures are higher than the process figures above and should not be mixed with them. Report: <code>docs/results/2026-12-22</code>.</p>
+<p><strong>Identity and key timings</strong> (chart below). Round trips to ZTS, the CLM and the detokenization service happen only at start, at rotation or on a first reveal; per-record and per-request steps cost microseconds. Registering one data key per class at start costs about 4 ms (5 × 0.83 ms), less than run-to-run variation: agent startup measured 64.8 ms p50, against 68.5 ms on 15 October. These figures predate the reveal keys in KMS, except the data-key wrap, which was measured again.</p>
+<figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 434" width="722" height="434" role="img" aria-label="Identity round trips run only at start, rotation or first reveal" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Identity round trips run only at start, rotation or first reveal</text>
+<text x="0" y="33" font-size="11" fill="#5B6475" text-anchor="start">Median (dot) and 95th percentile (line), log scale. Blue: steps that repeat per record or request.</text>
+<text x="620" y="48" font-size="11" fill="#5B6475" text-anchor="start">How often</text>
+<line x1="215.0" y1="54" x2="215.0" y2="410" stroke="#E2E3DC"/>
+<text x="215" y="426" font-size="11" fill="#5B6475" text-anchor="middle">0.1 µs</text>
+<line x1="270.0" y1="54" x2="270.0" y2="410" stroke="#E2E3DC"/>
+<text x="270" y="426" font-size="11" fill="#5B6475" text-anchor="middle">1 µs</text>
+<line x1="325.0" y1="54" x2="325.0" y2="410" stroke="#E2E3DC"/>
+<text x="325" y="426" font-size="11" fill="#5B6475" text-anchor="middle">10 µs</text>
+<line x1="380.0" y1="54" x2="380.0" y2="410" stroke="#E2E3DC"/>
+<text x="380" y="426" font-size="11" fill="#5B6475" text-anchor="middle">100 µs</text>
+<line x1="435.0" y1="54" x2="435.0" y2="410" stroke="#E2E3DC"/>
+<text x="435" y="426" font-size="11" fill="#5B6475" text-anchor="middle">1 ms</text>
+<line x1="490.0" y1="54" x2="490.0" y2="410" stroke="#E2E3DC"/>
+<text x="490" y="426" font-size="11" fill="#5B6475" text-anchor="middle">10 ms</text>
+<line x1="545.0" y1="54" x2="545.0" y2="410" stroke="#E2E3DC"/>
+<text x="545" y="426" font-size="11" fill="#5B6475" text-anchor="middle">100 ms</text>
+<line x1="600.0" y1="54" x2="600.0" y2="410" stroke="#E2E3DC"/>
+<text x="600" y="426" font-size="11" fill="#5B6475" text-anchor="middle">1 s</text>
+<text x="0" y="72" font-size="11" fill="#1F2430" text-anchor="start">O3 identity-agent ready</text>
+<line x1="544.4" y1="68" x2="557.6" y2="68" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="544.4" cy="68.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="534.395" y="72" font-size="11" fill="#1F2430" text-anchor="end" stroke="#fff" stroke-width="4" paint-order="stroke">97.5 ms</text>
+<text x="620" y="72" font-size="11" fill="#5B6475" text-anchor="start">once per start</text>
+<text x="0" y="97" font-size="11" fill="#1F2430" text-anchor="start">cyber-otel healthy, keys registered</text>
+<line x1="534.6" y1="93" x2="542.7" y2="93" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="534.6" cy="93.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="549.747" y="97" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">64.8 ms</text>
+<text x="620" y="97" font-size="11" fill="#5B6475" text-anchor="start">once per start</text>
+<text x="0" y="122" font-size="11" fill="#1F2430" text-anchor="start">Certificate refresh</text>
+<line x1="518.1" y1="118" x2="522.0" y2="118" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="518.1" cy="118.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="530.093" y="122" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">32.4 ms</text>
+<text x="620" y="122" font-size="11" fill="#5B6475" text-anchor="start">per rotation</text>
+<text x="0" y="147" font-size="11" fill="#1F2430" text-anchor="start">I9 reveal, first</text>
+<line x1="509.2" y1="143" x2="509.2" y2="143" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="509.2" cy="143.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="521.18" y="147" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">22.3 ms</text>
+<text x="620" y="147" font-size="11" fill="#5B6475" text-anchor="start">first reveal</text>
+<text x="0" y="172" font-size="11" fill="#1F2430" text-anchor="start">O4 / I2 token, first</text>
+<line x1="505.8" y1="168" x2="507.9" y2="168" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="505.8" cy="168.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="517.754" y="172" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">19.3 ms</text>
+<text x="620" y="172" font-size="11" fill="#5B6475" text-anchor="start">per rotation</text>
+<text x="0" y="197" font-size="11" fill="#1F2430" text-anchor="start">O1 register</text>
+<line x1="500.4" y1="193" x2="537.5" y2="193" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="500.4" cy="193.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="544.452" y="197" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">15.5 ms</text>
+<text x="620" y="197" font-size="11" fill="#5B6475" text-anchor="start">once per start</text>
+<text x="0" y="222" font-size="11" fill="#1F2430" text-anchor="start">O9 / I4 verify, first</text>
+<line x1="477.4" y1="218" x2="477.4" y2="218" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="477.4" cy="218.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="489.377" y="222" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">5.9 ms</text>
+<text x="620" y="222" font-size="11" fill="#5B6475" text-anchor="start">first request</text>
+<text x="0" y="247" font-size="11" fill="#1F2430" text-anchor="start">O7 data-key registration</text>
+<line x1="430.5" y1="243" x2="435.8" y2="243" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="430.5" cy="243.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="442.776" y="247" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">830 µs</text>
+<text x="620" y="247" font-size="11" fill="#5B6475" text-anchor="start">per key rotation</text>
+<text x="0" y="272" font-size="11" fill="#1F2430" text-anchor="start">I9 reveal, warm</text>
+<line x1="430.0" y1="268" x2="436.8" y2="268" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="430.0" cy="268.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="443.816" y="272" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">810 µs</text>
+<text x="620" y="272" font-size="11" fill="#5B6475" text-anchor="start">per reveal</text>
+<text x="0" y="297" font-size="11" fill="#1F2430" text-anchor="start">O5 class keys fetch</text>
+<line x1="429.2" y1="293" x2="431.3" y2="293" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="429.2" cy="293.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="441.187" y="297" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">784 µs</text>
+<text x="620" y="297" font-size="11" fill="#5B6475" text-anchor="start">per key rotation</text>
+<text x="0" y="322" font-size="11" fill="#1F2430" text-anchor="start">O9 / I4 verify, warm</text>
+<line x1="426.7" y1="318" x2="428.4" y2="318" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="426.7" cy="318.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="438.65" y="322" font-size="11" fill="#1F2430" text-anchor="start" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">705 µs</text>
+<text x="620" y="322" font-size="11" fill="#5B6475" text-anchor="start">per request</text>
+<text x="0" y="347" font-size="11" fill="#1F2430" text-anchor="start">O6 data-key wrap (December)</text>
+<line x1="408.5" y1="343" x2="408.5" y2="343" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="408.5" cy="343.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="420.518" y="347" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">330 µs</text>
+<text x="620" y="347" font-size="11" fill="#5B6475" text-anchor="start">per key rotation</text>
+<text x="0" y="372" font-size="11" fill="#1F2430" text-anchor="start">O4 token, cached</text>
+<line x1="270.0" y1="368" x2="270.0" y2="368" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="270.0" cy="368.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="282" y="372" font-size="11" fill="#1F2430" text-anchor="start" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">1 µs</text>
+<text x="620" y="372" font-size="11" fill="#5B6475" text-anchor="start">per request</text>
+<text x="0" y="397" font-size="11" fill="#1F2430" text-anchor="start">O8 tokenize one value</text>
+<line x1="261.5" y1="393" x2="261.5" y2="393" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="261.5" cy="393.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="273.48" y="397" font-size="11" fill="#1F2430" text-anchor="start" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">0.7 µs</text>
+<text x="620" y="397" font-size="11" fill="#5B6475" text-anchor="start">per value</text>
+</svg>
+<figcaption>Identity and key timings, make idperf, 16 October 2026</figcaption></figure>
+<h3 id="122-requirements-status">12.2 Requirements status</h3>
+<table>
+<colgroup><col style="width: 26%" /><col style="width: 20%" /><col style="width: 32%" /><col style="width: 22%" /></colgroup>
+<thead>
+<tr>
+<th>Requirement</th>
+<th>Target</th>
+<th>Measured</th>
+<th>Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>No PII off the machine</td>
+<td>0 leaks</td>
+<td>0 of 4,230 planted; 0 in 36 redacting load runs</td>
+<td>Met</td>
+</tr>
+<tr>
+<td>Exact reveal</td>
+<td>Original returned</td>
+<td>3,000 of 3,000; 20.7 million fuzz inputs</td>
+<td>Met</td>
+</tr>
+<tr>
+<td>Redaction latency (NFR-PERF-03)</td>
+<td>p99 at or under 10 µs per 1 KiB, 200 rules</td>
+<td>7.4 µs clean, 8.5 µs with 5% PII</td>
+<td>Met</td>
+</tr>
+<tr>
+<td>No loss across certificate rotation</td>
+<td>0 lost</td>
+<td>15,001 of 15,001; 15,002 of 15,002 after the change</td>
+<td>Met</td>
+</tr>
+<tr>
+<td>Agent CPU (NFR-PERF-01)</td>
+<td>At most 2% of a core at 1,000 logs/s</td>
+<td>3.4% at 1 KiB with 2 PII values (34.2 µs per record, October, process). In a 2-CPU container in December: 5.5% of the limit, of which forwarding alone 3.4%</td>
+<td>Not yet; re-measure on reference hardware</td>
+</tr>
+<tr>
+<td>Gateway throughput (NFR-PERF-02)</td>
+<td>50,000 records/s per replica</td>
+<td>About 88,000/s per core, extrapolated</td>
+<td>Not yet load-tested</td>
+</tr>
+<tr>
+<td>No key material on disk (NFR-SEC-01)</td>
+<td>None</td>
+<td>Service: private keys in KMS, index keys as KMS ciphertext. Agents: memory only. Dev builds still use static key files</td>
+<td>Met in KMS mode; ML-KEM path to confirm in AWS</td>
+</tr>
+</tbody>
+</table>
+<h3 id="123-sizing">12.3 Sizing</h3>
+<table>
+<colgroup><col style="width: 27%" /><col style="width: 42%" /><col style="width: 31%" /></colgroup>
+<thead>
+<tr>
+<th>Quantity</th>
+<th>Value</th>
+<th>Basis</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Data-key registrations per agent</td>
+<td>30 a day, plus one per class per restart</td>
+<td>5 classes × one key per 4 h</td>
+</tr>
+<tr>
+<td>Registry growth</td>
+<td>About 73 KB per agent per day (8.3 KB under X25519)</td>
+<td>30 entries × 2,428 bytes, measured in the December matrix registry</td>
+</tr>
+<tr>
+<td>Token size</td>
+<td>104 bytes (SSN) to 128 bytes (email) in the load samples; typical PII grows by 93 to 100 bytes</td>
+<td>Header, index, data-key ID, then base64 of nonce, ciphertext and GCM tag, so longer values grow by a third more</td>
+</tr>
+<tr>
+<td>Gateway CPU</td>
+<td>11.3 µs per record, about 88,000 records/s per core</td>
+<td>1 KiB, 2 PII, full auth</td>
+</tr>
+<tr>
+<td>ZTS load per agent</td>
+<td>Per certificate rotation: one refresh, plus one token per role (otel-producers)</td>
+<td>O1–O4</td>
+</tr>
+<tr>
+<td>Reveal capacity</td>
+<td>0.81 ms warm per reveal (before KMS); 30 a minute and 10,000 values an hour per analyst by default. From Spark, 100,000 values in 0.80 s in one task, with the cap raised</td>
+<td>I1–I9, rate limit; <code>lakehouse/demo/README.md</code></td>
+</tr>
+</tbody>
+</table>
+<p>Load and identity figures, unless dated otherwise, were measured on 16 October 2026, after the data-key change; the 15 October baselines and every raw result are in <code>docs/results/2026-10-16</code> in the repository. One Apple M5 Ultra host ran every component as a local process, against the dev Athenz ZTS and CLM in the lab cluster. Each load case ran once, so expect about ±10% noise. Absolute CPU figures will be higher on typical agent hardware; the ratios between options are the reliable result.</p>
+<h2 id="13-verification">13. Verification</h2>
+<p>Every claim in this document traces to a test that runs from the repository; the live tests run real binaries on one machine, against the dev Athenz or a local stand-in, not in a cluster.</p>
+<h3 id="131-test-suites">13.1 Test suites</h3>
+<table>
+<colgroup><col style="width: 25%" /><col style="width: 45%" /><col style="width: 30%" /></colgroup>
+<thead>
+<tr>
+<th>Suite</th>
+<th>What it proves</th>
+<th>Command</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Unit (race detector on)</td>
+<td>Engine, validators, token format, crypto, key providers, verifier order, processors</td>
+<td><code>make test</code></td>
+</tr>
+<tr>
+<td>Benchmarks and performance gate</td>
+<td>Throughput and per-record cost against fixed thresholds, median of 3 runs</td>
+<td><code>make bench</code>, <code>make perf-gate</code></td>
+</tr>
+<tr>
+<td>Golden corpus</td>
+<td>Every planted value tokenized or masked, nothing else changed</td>
+<td><code>make test-integration</code></td>
+</tr>
+<tr>
+<td>In-process comparison</td>
+<td>Same messages and patterns through each processor; equal coverage proven in the test</td>
+<td><code>make compare</code></td>
+</tr>
+<tr>
+<td>Binary comparison</td>
+<td>The same comparison through built collector binaries, incl. upstream <code>redactionprocessor</code></td>
+<td><code>make compare-binary</code></td>
+</tr>
+<tr>
+<td>One-pass check</td>
+<td>Mask and tokenize in one scan give the same output as two passes</td>
+<td><code>make compare-onepass</code></td>
+</tr>
+<tr>
+<td>Reveal keys in KMS</td>
+<td>Set-up, tokenize and reveal through the AWS SDK against a local KMS</td>
+<td><code>make kms-e2e</code></td>
+</tr>
+<tr>
+<td>Load in containers</td>
+<td>CPU, memory, loss and leaks under CPU limits; 99 runs on 22 December</td>
+<td><code>make perf-matrix</code></td>
+</tr>
+<tr>
+<td>Lakehouse</td>
+<td>Collector, S3, Iceberg and Spark for two datasets; who may reveal what. 133 checks passed on 23 December</td>
+<td><code>make lakehouse-e2e</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="132-live-tests">13.2 Live tests</h3>
+<table>
+<colgroup><col style="width: 28%" /><col style="width: 35%" /><col style="width: 36%" /></colgroup>
+<thead>
+<tr>
+<th>Test</th>
+<th>Setup</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>End to end (<code>make live-athenz</code>)</td>
+<td>identity-agent certificates for cyber-otel and an analyst; detokenization service in Athenz mode; analyst reveal with a cert-bound token</td>
+<td>11 of 11 checks pass: no cleartext out, AWS key masked, data key registered under this instance, analyst reveals, agent cannot reveal or obtain the analyst role, audit records the reveal without the value</td>
+</tr>
+<tr>
+<td>Rotation under load (<code>make live-rotation</code>)</td>
+<td>Certificate rotated about every 2 minutes for 5 minutes at 50 records/s; mTLS plus bound token to the gateway</td>
+<td>13 of 13 checks pass; 15,001 of 15,001 records delivered; 2 rotations; no refusals; data keys registered across rotations</td>
+</tr>
+<tr>
+<td>Load matrix (<code>make load-e2e</code>)</td>
+<td>5 configurations × 3 sizes × 3 PII levels, 1 minute each at 2,000 records/s</td>
+<td>45 runs, zero loss; zero cleartext leaks in the 36 runs that redact (the none baseline forwards cleartext by design)</td>
+</tr>
+<tr>
+<td>Identity timings (<code>make idperf</code>)</td>
+<td>Startup, token fetch and data key registration latency</td>
+<td>See section 12</td>
+</tr>
+<tr>
+<td>Key-service outage (make live-keyoutage)</td>
+<td>1-minute data keys at 50 records/s for 4 minutes; detokenization service stopped for 130 s across a rotation</td>
+<td>8 of 8 checks pass: 12,002 of 12,002 records, 0 masked, every token's data key registered, rotation resumed after recovery. Rotation under load rerun after this change: 13 of 13, 15,002 of 15,002, with fail-closed revocation checking at the gateway</td>
+</tr>
+</tbody>
+</table>
+<p>The rotation test failed twice before the dual-token window existed: 9,000 of 15,002 and then 6,300 of 15,001 records arrived. That run is the regression the window fixes.</p>
+<h3 id="133-not-yet-verified">13.3 Not yet verified</h3>
+<ul>
+<li>Gateway rejection paths (foreign CA, wrong role, replayed token) run in unit tests only, not live.</li>
+<li>No run in the target test namespace (identity-agent plus cyber-otel in one EC2-like container) or as a Fargate sidecar under LocalStack.</li>
+<li>The unwrap against real AWS KMS. It is tested end to end through the unmodified AWS SDK client against <code>kmslocal</code> (<code>make kms-e2e</code>), a local KMS that speaks the AWS KMS protocol and performs the real ML-KEM-1024, raw P-384 ECDH and AES-256-GCM operations, with a per-identity policy for the admin/service split. That confirms our side of the wire and the cryptography, not AWS's implementation, IAM evaluation or latency. LocalStack cannot stand in: current images need an account token, and the free 2025 image has no ML-KEM and runs HKDF over the <code>DeriveSharedSecret</code> result, where AWS returns it raw.</li>
+<li>The identity and rotation tests of section 13.2 ran in October, before the reveal keys moved to KMS, and have not been repeated since.</li>
+<li>Sign-in of people against the real Athenz. The user provider exists only in <code>ztslocal</code>.</li>
+<li>The Spark path on Databricks or AWS. TLS from Spark is classical P-384 for now, because its image has OpenSSL 3.0; the keys that protect the data are post-quantum in any case.</li>
+<li>No soak test longer than 5 minutes, and none across a data-key rotation at the default 4 hours.</li>
+</ul>
+<h2 id="14-limitations-and-open-decisions">14. Limitations and open decisions</h2>
+<h3 id="141-known-limitations">14.1 Known limitations</h3>
+<table>
+<colgroup><col style="width: 29%" /><col style="width: 40%" /><col style="width: 32%" /></colgroup>
+<thead>
+<tr>
+<th>Limitation</th>
+<th>Effect</th>
+<th>Path forward</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Agent CPU over target</td>
+<td>With full auth at 1 KiB and 2 PII values: 34.2 µs per record (16 Oct; 35.9 µs on 15 Oct), about 3.4% of a core at 1,000 logs/s against a 2% target; about 17.5 µs of that is forwarding alone</td>
+<td>Measure on a reference agent host reading files, not OTLP; then profile or revise the target</td>
+</tr>
+<tr>
+<td><code>tokenize</code> handles logs only</td>
+<td>Traces and metrics get masking (<code>patternredact</code>), not reversible tokens</td>
+<td>Extend through the shared walker if a use case needs it</td>
+</tr>
+<tr>
+<td>Detokenization service runs as one process</td>
+<td>Registry and audit log are local files, and rate limits and volume caps are in memory: a restart clears the caps, and a second process would count separately and not see new data keys</td>
+<td>Shared registry and shared counters before running two replicas</td>
+</tr>
+<tr>
+<td>Detokenization service exposes no metrics</td>
+<td>Reveal rates and failures visible only in the audit log</td>
+<td>Add Prometheus counters per outcome and class</td>
+</tr>
+<tr>
+<td>No production manifests</td>
+<td>Deployment exists only as test scripts</td>
+<td>Write manifests for the test namespace, then the Fargate sidecar</td>
+</tr>
+<tr>
+<td>Dev key provider has no build guard</td>
+<td>A dev build could ship static keys</td>
+<td>Fail the production build if <code>devtokenkeys</code> is linked</td>
+</tr>
+<tr>
+<td>Single tenant assumed</td>
+<td>The lakehouse demo runs two tenants, each with its own process, keys, policy and audit log; gateways with several tenants are not exercised</td>
+<td>Revisit when a second tenant onboards</td>
+</tr>
+<tr>
+<td>Key-service outage longer than max_key_age</td>
+<td>After 24 h without a registered successor, values of that class are masked until the service returns</td>
+<td>Alert on the rotation warning long before the limit; raise max_key_age if longer outages must be ridden out</td>
+</tr>
+</tbody>
+</table>
+<h3 id="142-open-decisions">14.2 Open decisions</h3>
+<table>
+<colgroup><col style="width: 29%" /><col style="width: 37%" /><col style="width: 35%" /></colgroup>
+<thead>
+<tr>
+<th>Decision</th>
+<th>Options</th>
+<th>Blocking question</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>How the gateway learns which agent sent a record</td>
+<td>(a) Bound token checked at the receiver only; (b) carry identity past the batch processor</td>
+<td>The batch processor drops the caller's auth info, and the exporter queue partitions only by metadata keys; resource attributes are ruled out because the sender controls them</td>
+</tr>
+<tr>
+<td>Who unwraps data keys</td>
+<td>Resolved: AWS KMS performs both halves of the hybrid decapsulation (section 5)</td>
+<td>Confirm against AWS KMS</td>
+</tr>
+<tr>
+<td>Jobs without a person behind them</td>
+<td>(a) Refuse, as today; (b) named services with narrow grants</td>
+<td>Which scheduled jobs need cleartext?</td>
+</tr>
+<tr>
+<td>Index for low-entropy classes</td>
+<td>(a) Keep with index key on agents; (b) off for SSN and phone</td>
+<td>Do analysts need search by SSN or phone?</td>
+</tr>
+<tr>
+<td>Signed class key sets</td>
+<td>(a) Rely on TLS to the service; (b) sign key sets offline</td>
+<td>Who holds the signing key?</td>
+</tr>
+<tr>
+<td>Certificate lifetime</td>
+<td>Set by CLM policy</td>
+<td>Confirm the production lifetime so the dual-token window can be sized</td>
+</tr>
+</tbody>
+</table>
+<h2 id="15-appendices">15. Appendices</h2>
+<h3 id="a-pii-rule-pack-tokenize">A. PII rule pack (tokenize)</h3>
+<p>All five rules tokenize. <code>class</code> selects the keys and is the unit of reveal permission. Copied from <code>internal/patternengine/rulepacks/pii.yaml</code>, version 0.1.0, without its two suppressions (section 3.1).</p>
+<pre class="yaml"><code>- id: payment-card
+  class: card
+  regex: &#39;\b(?:[0-9]{4}[ -]?){3}[0-9]{1,7}\b|\b[0-9]{4}[ -]?[0-9]{6}[ -]?[0-9]{4,5}\b&#39;
+  validator: card
+- id: us-ssn
+  class: ssn
+  regex: &#39;\b[0-8][0-9]{2}-[0-9]{2}-[0-9]{4}\b&#39;
+  validator: us_ssn
+- id: email
+  class: email
+  regex: &#39;\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b&#39;
+- id: iban
+  class: iban
+  regex: &#39;\b[A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b&#39;
+  validator: iban
+- id: phone-e164
+  class: phone
+  regex: &#39;\+[1-9][0-9]{7,14}\b&#39;
+  scope: [attributes, log_body]</code></pre>
+<h3 id="b-credentials-rule-pack-mask">B. Credentials rule pack (mask)</h3>
+<p>23 rules, all masked as <code>[REDACTED:&lt;rule-id&gt;]</code>, never tokenized: <code>aws-access-key-id</code>, <code>aws-secret-access-key</code>, <code>github-token</code>, <code>github-fine-grained-pat</code>, <code>gitlab-pat</code>, <code>slack-token</code>, <code>slack-webhook</code>, <code>stripe-key</code>, <code>google-api-key</code>, <code>npm-token</code>, <code>pypi-token</code>, <code>sendgrid-key</code>, <code>shopify-token</code>, <code>digitalocean-token</code>, <code>vault-token</code>, <code>anthropic-key</code>, <code>azure-storage-account-key</code>, <code>private-key-block</code>, <code>jwt</code>, <code>authorization-bearer</code>, <code>authorization-basic</code>, <code>password-assignment</code>, <code>url-credentials</code>.</p>
+<p>The 28-rule default pack used by <code>patternredact</code> is a superset; a test checks every credentials rule matches the default pack.</p>
+<h3 id="c-agent-configuration-cyber-otel">C. Agent configuration (cyber-otel)</h3>
+<pre class="yaml"><code>processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+  tokenize:
+    key_provider: athenzkeys
+    # include_credentials_pack: true (default), rotation_interval: 4h, max_key_age: 24h (defaults)
+  batch:
+exporters:
+  otlp_grpc:
+    endpoint: &lt;gateway&gt;:4317
+    tls:
+      ca_file: /etc/cyber-otel/gateway-ca.pem
+      cert_file: /run/identity/cert.pem
+      key_file: /run/identity/key.pem
+      reload_interval: 30s
+    auth:
+      authenticator: workloadauth/client
+extensions:
+  athenzkeys:
+    cert_file: /run/identity/cert.pem
+    key_file: /run/identity/key.pem
+    zts_url: &lt;zts-url&gt;
+    zts_ca_file: /etc/cyber-otel/zts-ca.pem
+    tenant: &lt;domain&gt;
+    endpoint: https://&lt;detokenization-service&gt;:8443
+    ca_file: /etc/cyber-otel/detok-ca.pem
+  workloadauth/client:
+    zts_url: &lt;zts-url&gt;
+    zts_ca: /etc/cyber-otel/zts-ca.pem
+    cert_file: /run/identity/cert.pem
+    key_file: /run/identity/key.pem
+    scope: &lt;domain&gt;:role.otel-producers
+    previous_cert_window: 15m
+service:
+  extensions: [athenzkeys, workloadauth/client]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, tokenize, batch]
+      exporters: [otlp_grpc]</code></pre>
+<h3 id="d-gateway-configuration">D. Gateway configuration</h3>
+<pre class="yaml"><code>receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        tls:
+          cert_file: /etc/gateway/gateway.pem
+          key_file: /etc/gateway/gateway.key
+          client_ca_file: /etc/gateway/tenant-bundle.pem
+        keepalive:
+          server_parameters:
+            max_connection_age: 5m
+            max_connection_age_grace: 30s
+        auth:
+          authenticator: workloadauth/server
+extensions:
+  workloadauth/server:
+    registry_file: /etc/gateway/identity-registry.json
+    jwks_ca: /etc/gateway/zts-ca.pem
+    required_role: otel-producers</code></pre>
+<p>Sizing rule from the workloadauth README: <code>previous_cert_window</code> ≥ exporter <code>reload_interval</code> + gateway <code>max_connection_age</code> + grace + margin. Here 30 s + 5 m + 30 s = 6 m, inside the 15 m default. The rotation test used 30 s + 60 s + 10 s against 2 m 30 s.</p>
+<h3 id="e-detokenization-service">E. Detokenization service</h3>
+<pre class="text"><code>detokenizer serve -mode athenz -listen :8443 \
+  -tls-cert /etc/detok/server.pem -tls-key /etc/detok/server.key \
+  -tenants-dir /var/lib/detok/tenants -identity-registry /etc/detok/identity-registry.json \
+  -zts-ca /etc/detok/zts-ca.pem -audit /var/log/detok/audit.jsonl \
+  -rate 30 -values-per-hour 10000 -tls-kex pq-required -kms-region &lt;region&gt;
+
+# a person signs in; Spark and other clients read the directory
+detokenizer user-login -user-cert alice.pem -user-key alice.key -tenant &lt;domain&gt; -role cyber-analyst \
+  -zts-url &lt;zts-url&gt; -zts-ca &lt;ca&gt; -out &lt;directory&gt;
+
+detokenizer reveal -cert &lt;analyst cert&gt; -key &lt;analyst key&gt; -zts-url &lt;zts-url&gt; -zts-ca &lt;ca&gt; \
+  -tenant &lt;domain&gt; -role cyber-analyst -endpoint https://&lt;service&gt;:8443 -ca &lt;ca&gt; \
+  -case &lt;case-id&gt; -token &#39;tok:card:v1:...~&#39;</code></pre>
+
+</body></html>

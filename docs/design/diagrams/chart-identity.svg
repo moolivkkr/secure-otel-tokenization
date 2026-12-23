@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 434" width="722" height="434" role="img" aria-label="Identity round trips run only at start, rotation or first reveal" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Identity round trips run only at start, rotation or first reveal</text>
+<text x="0" y="33" font-size="11" fill="#5B6475" text-anchor="start">Median (dot) and 95th percentile (line), log scale. Blue: steps that repeat per record or request.</text>
+<text x="620" y="48" font-size="11" fill="#5B6475" text-anchor="start">How often</text>
+<line x1="215.0" y1="54" x2="215.0" y2="410" stroke="#E2E3DC"/>
+<text x="215" y="426" font-size="11" fill="#5B6475" text-anchor="middle">0.1 µs</text>
+<line x1="270.0" y1="54" x2="270.0" y2="410" stroke="#E2E3DC"/>
+<text x="270" y="426" font-size="11" fill="#5B6475" text-anchor="middle">1 µs</text>
+<line x1="325.0" y1="54" x2="325.0" y2="410" stroke="#E2E3DC"/>
+<text x="325" y="426" font-size="11" fill="#5B6475" text-anchor="middle">10 µs</text>
+<line x1="380.0" y1="54" x2="380.0" y2="410" stroke="#E2E3DC"/>
+<text x="380" y="426" font-size="11" fill="#5B6475" text-anchor="middle">100 µs</text>
+<line x1="435.0" y1="54" x2="435.0" y2="410" stroke="#E2E3DC"/>
+<text x="435" y="426" font-size="11" fill="#5B6475" text-anchor="middle">1 ms</text>
+<line x1="490.0" y1="54" x2="490.0" y2="410" stroke="#E2E3DC"/>
+<text x="490" y="426" font-size="11" fill="#5B6475" text-anchor="middle">10 ms</text>
+<line x1="545.0" y1="54" x2="545.0" y2="410" stroke="#E2E3DC"/>
+<text x="545" y="426" font-size="11" fill="#5B6475" text-anchor="middle">100 ms</text>
+<line x1="600.0" y1="54" x2="600.0" y2="410" stroke="#E2E3DC"/>
+<text x="600" y="426" font-size="11" fill="#5B6475" text-anchor="middle">1 s</text>
+<text x="0" y="72" font-size="11" fill="#1F2430" text-anchor="start">O3 identity-agent ready</text>
+<line x1="544.4" y1="68" x2="557.6" y2="68" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="544.4" cy="68.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="534.395" y="72" font-size="11" fill="#1F2430" text-anchor="end" stroke="#fff" stroke-width="4" paint-order="stroke">97.5 ms</text>
+<text x="620" y="72" font-size="11" fill="#5B6475" text-anchor="start">once per start</text>
+<text x="0" y="97" font-size="11" fill="#1F2430" text-anchor="start">cyber-otel healthy, keys registered</text>
+<line x1="534.6" y1="93" x2="542.7" y2="93" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="534.6" cy="93.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="549.747" y="97" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">64.8 ms</text>
+<text x="620" y="97" font-size="11" fill="#5B6475" text-anchor="start">once per start</text>
+<text x="0" y="122" font-size="11" fill="#1F2430" text-anchor="start">Certificate refresh</text>
+<line x1="518.1" y1="118" x2="522.0" y2="118" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="518.1" cy="118.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="530.093" y="122" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">32.4 ms</text>
+<text x="620" y="122" font-size="11" fill="#5B6475" text-anchor="start">per rotation</text>
+<text x="0" y="147" font-size="11" fill="#1F2430" text-anchor="start">I9 reveal, first</text>
+<line x1="509.2" y1="143" x2="509.2" y2="143" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="509.2" cy="143.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="521.18" y="147" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">22.3 ms</text>
+<text x="620" y="147" font-size="11" fill="#5B6475" text-anchor="start">first reveal</text>
+<text x="0" y="172" font-size="11" fill="#1F2430" text-anchor="start">O4 / I2 token, first</text>
+<line x1="505.8" y1="168" x2="507.9" y2="168" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="505.8" cy="168.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="517.754" y="172" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">19.3 ms</text>
+<text x="620" y="172" font-size="11" fill="#5B6475" text-anchor="start">per rotation</text>
+<text x="0" y="197" font-size="11" fill="#1F2430" text-anchor="start">O1 register</text>
+<line x1="500.4" y1="193" x2="537.5" y2="193" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="500.4" cy="193.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="544.452" y="197" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">15.5 ms</text>
+<text x="620" y="197" font-size="11" fill="#5B6475" text-anchor="start">once per start</text>
+<text x="0" y="222" font-size="11" fill="#1F2430" text-anchor="start">O9 / I4 verify, first</text>
+<line x1="477.4" y1="218" x2="477.4" y2="218" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="477.4" cy="218.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="489.377" y="222" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">5.9 ms</text>
+<text x="620" y="222" font-size="11" fill="#5B6475" text-anchor="start">first request</text>
+<text x="0" y="247" font-size="11" fill="#1F2430" text-anchor="start">O7 data-key registration</text>
+<line x1="430.5" y1="243" x2="435.8" y2="243" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="430.5" cy="243.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="442.776" y="247" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">830 µs</text>
+<text x="620" y="247" font-size="11" fill="#5B6475" text-anchor="start">per key rotation</text>
+<text x="0" y="272" font-size="11" fill="#1F2430" text-anchor="start">I9 reveal, warm</text>
+<line x1="430.0" y1="268" x2="436.8" y2="268" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="430.0" cy="268.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="443.816" y="272" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">810 µs</text>
+<text x="620" y="272" font-size="11" fill="#5B6475" text-anchor="start">per reveal</text>
+<text x="0" y="297" font-size="11" fill="#1F2430" text-anchor="start">O5 class keys fetch</text>
+<line x1="429.2" y1="293" x2="431.3" y2="293" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="429.2" cy="293.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="441.187" y="297" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">784 µs</text>
+<text x="620" y="297" font-size="11" fill="#5B6475" text-anchor="start">per key rotation</text>
+<text x="0" y="322" font-size="11" fill="#1F2430" text-anchor="start">O9 / I4 verify, warm</text>
+<line x1="426.7" y1="318" x2="428.4" y2="318" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="426.7" cy="318.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="438.65" y="322" font-size="11" fill="#1F2430" text-anchor="start" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">705 µs</text>
+<text x="620" y="322" font-size="11" fill="#5B6475" text-anchor="start">per request</text>
+<text x="0" y="347" font-size="11" fill="#1F2430" text-anchor="start">O6 data-key wrap (December)</text>
+<line x1="408.5" y1="343" x2="408.5" y2="343" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="408.5" cy="343.0" r="4.6" fill="#8B8E84" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="420.518" y="347" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">330 µs</text>
+<text x="620" y="347" font-size="11" fill="#5B6475" text-anchor="start">per key rotation</text>
+<text x="0" y="372" font-size="11" fill="#1F2430" text-anchor="start">O4 token, cached</text>
+<line x1="270.0" y1="368" x2="270.0" y2="368" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="270.0" cy="368.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="282" y="372" font-size="11" fill="#1F2430" text-anchor="start" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">1 µs</text>
+<text x="620" y="372" font-size="11" fill="#5B6475" text-anchor="start">per request</text>
+<text x="0" y="397" font-size="11" fill="#1F2430" text-anchor="start">O8 tokenize one value</text>
+<line x1="261.5" y1="393" x2="261.5" y2="393" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="261.5" cy="393.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="273.48" y="397" font-size="11" fill="#1F2430" text-anchor="start" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">0.7 µs</text>
+<text x="620" y="397" font-size="11" fill="#5B6475" text-anchor="start">per value</text>
+</svg>

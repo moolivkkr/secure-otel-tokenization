@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 394" width="722" height="394" role="img" aria-label="Tokens are created on the machine; only the key services can reverse them" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Tokens are created on the machine; only the key services can reverse them</text>
+<rect x="0" y="32" width="335" height="92" rx="6" fill="#F1F1EC" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="12" y="49" font-size="11" fill="#5B6475" text-anchor="start">Identity services (exist)</text>
+<rect x="357" y="32" width="363" height="92" rx="6" fill="#F1F1EC" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="369" y="49" font-size="11" fill="#5B6475" text-anchor="start">Key services</text>
+<rect x="14" y="58" width="145" height="52" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="86.5" y="81" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">CLM</text>
+<text x="86.5" y="95.5" font-size="11" fill="#5B6475" text-anchor="middle">device certificates</text>
+<rect x="176" y="58" width="145" height="52" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="248.5" y="81" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Athenz ZTS</text>
+<text x="248.5" y="95.5" font-size="11" fill="#5B6475" text-anchor="middle">certificates, tokens</text>
+<rect x="371" y="58" width="165" height="52" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="453.5" y="81" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Detokenization</text>
+<text x="453.5" y="95.5" font-size="11" fill="#5B6475" text-anchor="middle">keys, registry, reveal, audit</text>
+<rect x="560" y="58" width="146" height="52" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="633" y="81" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">AWS KMS</text>
+<text x="633" y="95.5" font-size="11" fill="#5B6475" text-anchor="middle">reveal private keys</text>
+<polyline points="536,84 560,84" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="560.0,84.0 553.3,81.0 553.3,87.0" fill="#8B8E84"/>
+<polygon points="536.0,84.0 542.7,87.0 542.7,81.0" fill="#8B8E84"/>
+<rect x="0" y="170" width="498" height="124" rx="6" fill="#F1F1EC" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="12" y="285" font-size="11" fill="#5B6475" text-anchor="start">Each machine: two services</text>
+<rect x="14" y="184" width="217" height="80" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="122.5" y="214" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">identity-agent</text>
+<text x="122.5" y="228.5" font-size="11" fill="#5B6475" text-anchor="middle">device cert to Athenz cert</text>
+<text x="122.5" y="243" font-size="11" fill="#5B6475" text-anchor="middle">writes /run/identity</text>
+<rect x="266" y="184" width="218" height="80" rx="6" fill="#D9E6F5" stroke="#1F6FCB" stroke-width="1.8"/>
+<text x="375" y="214" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">cyber-otel agent</text>
+<text x="375" y="228.5" font-size="11" fill="#5B6475" text-anchor="middle">tokenize PII, mask secrets</text>
+<text x="375" y="243" font-size="11" fill="#5B6475" text-anchor="middle">athenzkeys + workloadauth</text>
+<rect x="541" y="184" width="179" height="62" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="630.5" y="212" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Analyst</text>
+<text x="630.5" y="226.5" font-size="11" fill="#5B6475" text-anchor="middle">own certificate; reveal by case</text>
+<polyline points="86,110 86,184" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="86.0,184.0 89.0,177.3 83.0,177.3" fill="#8B8E84"/>
+<text x="93" y="151" font-size="11" fill="#5B6475" text-anchor="start">device cert</text>
+<polyline points="212,110 212,184" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="212.0,184.0 215.0,177.3 209.0,177.3" fill="#8B8E84"/>
+<polygon points="212.0,110.0 209.0,116.7 215.0,116.7" fill="#8B8E84"/>
+<text x="219" y="151" font-size="11" fill="#5B6475" text-anchor="start">register</text>
+<polyline points="294,110 294,184" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="294.0,184.0 297.0,177.3 291.0,177.3" fill="#8B8E84"/>
+<polygon points="294.0,110.0 291.0,116.7 297.0,116.7" fill="#8B8E84"/>
+<text x="301" y="151" font-size="11" fill="#5B6475" text-anchor="start">tokens</text>
+<polyline points="413,110 413,184" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="413.0,184.0 416.0,177.3 410.0,177.3" fill="#8B8E84"/>
+<polygon points="413.0,110.0 410.0,116.7 416.0,116.7" fill="#8B8E84"/>
+<text x="420" y="151" font-size="11" fill="#5B6475" text-anchor="start">keys</text>
+<polyline points="630,184 630,151 497,151 497,110" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="497.0,110.0 494.0,116.7 500.0,116.7" fill="#8B8E84"/>
+<text x="560" y="144" font-size="11" fill="#5B6475" text-anchor="start">reveal</text>
+<polyline points="375,264 375,332" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="375.0,332.0 378.0,325.3 372.0,325.3" fill="#8B8E84"/>
+<text x="383" y="316" font-size="11" fill="#5B6475" text-anchor="start">mTLS + bound token</text>
+<rect x="266" y="332" width="218" height="56" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="375" y="357" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Gateway</text>
+<text x="375" y="371.5" font-size="11" fill="#5B6475" text-anchor="middle">verifies mTLS + token</text>
+<rect x="541" y="332" width="179" height="56" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="630.5" y="357" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Destinations</text>
+<text x="630.5" y="371.5" font-size="11" fill="#5B6475" text-anchor="middle">tokens and masks only</text>
+<polyline points="484,360 541,360" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="541.0,360.0 534.3,357.0 534.3,363.0" fill="#8B8E84"/>
+</svg>

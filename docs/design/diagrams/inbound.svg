@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 486" width="722" height="486" role="img" aria-label="Inbound: the data key is unwrapped only for a verified analyst" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Inbound: the data key is unwrapped only for a verified analyst</text>
+<line x1="150" y1="60" x2="150" y2="482" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="277.5" y1="60" x2="277.5" y2="482" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="405" y1="60" x2="405" y2="482" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="532.5" y1="60" x2="532.5" y2="482" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="660" y1="60" x2="660" y2="482" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<rect x="92.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="150" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Analyst client</text>
+<rect x="219.5" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="277.5" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Athenz ZTS</text>
+<rect x="347.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="405" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Detokenization</text>
+<rect x="474.5" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="532.5" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">AWS KMS</text>
+<rect x="602.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="660" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Audit sink</text>
+<text x="0" y="90" font-size="11" fill="#5B6475" text-anchor="start">Per analyst</text>
+<text x="0" y="104" font-size="11" fill="#5B6475" text-anchor="start">session</text>
+<polyline points="150,94 277.5,94" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="277.5,94.0 270.8,91.0 270.8,97.0" fill="#8B8E84"/>
+<text x="213.75" y="87" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">I1 register</text>
+<polyline points="277.5,126 150,126" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="150.0,126.0 156.7,129.0 156.7,123.0" fill="#8B8E84"/>
+<text x="213.75" y="119" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">analyst certificate</text>
+<polyline points="150,158 277.5,158" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="277.5,158.0 270.8,155.0 270.8,161.0" fill="#8B8E84"/>
+<text x="213.75" y="151" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">I2 token request</text>
+<polyline points="277.5,190 150,190" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="150.0,190.0 156.7,193.0 156.7,187.0" fill="#8B8E84"/>
+<text x="213.75" y="183" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">bound token</text>
+<line x1="0" y1="204" x2="720" y2="204" stroke="#DCDDD6"/>
+<text x="0" y="232" font-size="11" fill="#5B6475" text-anchor="start">Per reveal</text>
+<polyline points="150,236 405,236" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="405.0,236.0 398.3,233.0 398.3,239.0" fill="#8B8E84"/>
+<text x="277.5" y="229" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">I3 POST reveal (token, case ID)</text>
+<polyline points="405,254 423,254 423,268 406,268" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="406.0,268.0 412.7,271.0 412.7,265.0" fill="#8B8E84"/>
+<text x="395" y="265" font-size="11" fill="#1F2430" text-anchor="end" stroke="#fff" stroke-width="4" paint-order="stroke">I4 verify caller, role and class</text>
+<polyline points="405,286 423,286 423,300 406,300" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="406.0,300.0 412.7,303.0 412.7,297.0" fill="#8B8E84"/>
+<text x="395" y="297" font-size="11" fill="#1F2430" text-anchor="end" stroke="#fff" stroke-width="4" paint-order="stroke">I5 limits, parse token</text>
+<polyline points="405,332 532.5,332" fill="none" stroke="#1F6FCB" stroke-width="2.2"/>
+<polygon points="532.5,332.0 525.0,328.7 525.0,335.3" fill="#1F6FCB"/>
+<text x="468.75" y="325" font-size="11" fill="#1F2430" text-anchor="middle" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">I6 unwrap</text>
+<polyline points="532.5,364 405,364" fill="none" stroke="#1F6FCB" stroke-width="2.2" stroke-dasharray="5 4"/>
+<polygon points="405.0,364.0 412.5,367.3 412.5,360.7" fill="#1F6FCB"/>
+<text x="468.75" y="357" font-size="11" fill="#1F2430" text-anchor="middle" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">shared secrets</text>
+<polyline points="405,382 423,382 423,396 406,396" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="406.0,396.0 412.7,399.0 412.7,393.0" fill="#8B8E84"/>
+<text x="395" y="393" font-size="11" fill="#1F2430" text-anchor="end" stroke="#fff" stroke-width="4" paint-order="stroke">I7 decrypt (AES-GCM)</text>
+<polyline points="405,428 660,428" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="660.0,428.0 653.3,425.0 653.3,431.0" fill="#8B8E84"/>
+<text x="532.5" y="421" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">I8 audit record</text>
+<polyline points="405,460 150,460" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="150.0,460.0 156.7,463.0 156.7,457.0" fill="#8B8E84"/>
+<text x="277.5" y="453" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">I9 original value</text>
+</svg>

@@ -1,16 +1,18 @@
 # Two-Way Tokenization with Workload Identity: Technical Specification
 
-Oct 15, 2026 · @Family
+Kishore Mooli · 23 December 2026 (first issued 15 October 2026)
 
 ## 1. Overview and scope
 
-This specification describes how logs are tokenized on each machine, how tokens are revealed centrally, and how every party proves its identity with Athenz workload certificates. It is the build, operate and audit reference; the proposal and the white paper give the rationale and history. It assumes a single tenant.
+This specification describes how logs are tokenized on each machine, how tokens are revealed centrally, and how every party proves its identity with Athenz workload certificates. It is the build, operate and audit reference; the proposal and the white paper give the rationale and history. Sections 1 to 14 assume a single tenant unless they say otherwise.
+
+**Changed since October.** Data keys are wrapped with hybrid post-quantum HPKE, and the reveal private keys live in AWS KMS (sections 4 and 5). People reveal under their own identity, with grants per data class and a batch interface (sections 6 and 7). A Spark path reads tokenized records from S3 (section 8.6). None of this has run against AWS, Databricks or a production Athenz; section 13.3 lists what is not verified.
 
 **Goals.**
 
 - No PII leaves a machine in cleartext; secrets are masked and never revealable.
 - An authorized analyst can recover an original value for a named case, through one audited service.
-- Every connection carries a certificate-bound identity; no token or key is written to disk outside dev builds.
+- Every connection carries a certificate-bound identity; no data key, index key or reveal key is written to disk in cleartext outside dev builds.
 
 **Non-goals.** Tokenizing traces and metrics (they are masked only); isolation of several tenants inside one detokenizer process in dev mode (the lakehouse runs one process per tenant); detection that needs dictionaries or machine learning (names, street addresses); format-preserving tokens.
 
@@ -18,7 +20,7 @@ This specification describes how logs are tokenized on each machine, how tokens 
 
 | Term | Meaning |
 | --- | --- |
-| Data class | Kind of PII with its own keys and reveal grant: `card`, `ssn`, `email`, `iban`, `phone` |
+| Data class | Kind of PII with its own keys and reveal grant. Built in: `card`, `ssn`, `email`, `iban`, `phone`; more can be configured |
 | Token | `tok:<class>:v<version>:<index>.<data key id>.<ciphertext>~`, the replacement for one PII value |
 | Data key (DEK) | AES-256 key created by one agent for one class, rotated every 4 h |
 | Reveal key pair | Per-class hybrid post-quantum HPKE key pair (ML-KEM-1024 + P-384); agents hold the public key; both private halves are AWS KMS keys that only the detokenization service may use |
@@ -51,13 +53,13 @@ This specification describes how logs are tokenized on each machine, how tokens 
 
 ### 2.1 Context
 
-&#91;embedded content: context view · 8 components, 2 services per machine\]
+![Context: 8 components, 2 services per machine](diagrams/context.svg)
 
-The agent turns PII into tokens before data leaves the machine. Everything after the agent sees only tokens and masks. Only the detokenization service, holding the reveal private key, can turn a token back into a value, and only for an analyst with the role and a case ID.
+The agent turns PII into tokens before data leaves the machine. Everything after the agent sees only tokens and masks. Only the detokenization service, the one principal allowed to use the reveal private keys in AWS KMS, can turn a token back into a value, and only for a person with a grant on that data class and a case ID.
 
 ### 2.2 Deployment
 
-&#91;embedded content: deployment view · machine internals and central services\]
+![Deployment: machine internals and central services](diagrams/deployment.svg)
 
 The two services on each machine run as separate users. identity-agent owns the workload key and writes it to a memory-backed directory the `otel` group can read; cyber-otel never sees the device key. Tokenization sits after `memory_limiter` and before `batch`, so no batch ever holds cleartext PII.
 
@@ -71,7 +73,7 @@ The two services on each machine run as separate users. identity-agent owns the 
 |  `athenzkeys` extension | In cyber-otel | Access token, class key sets | This work |
 |  `workloadauth` client | In cyber-otel | Bound access tokens, current and previous | identity-platform |
 | Gateway | One per tenant | Tenant CA bundle, identity registry | `workloadauth` server from identity-platform |
-| Detokenization service | Central, 2+ replicas | Reveal private key, data-key registry, audit | This work (prototype) |
+| Detokenization service | Central, 2+ replicas intended | Access to the reveal keys, index keys and opened data keys in memory, data-key registry, audit | This work (prototype, one process: section 14.1) |
 | Key store | AWS KMS | Reveal private keys (ML_KEM_1024 and ECC_NIST_P384 keys per class), index-key KEK | Built; ML-KEM path to be confirmed in AWS (section 13.3) |
 | Athenz ZTS, CLM | Central | Issuing CAs, roles, certificate policy | Exist |
 
@@ -81,7 +83,7 @@ The two services on each machine run as separate users. identity-agent owns the 
 | --- | --- | --- |
 | Machine to gateway | Tokenized telemetry | mTLS with the workload certificate plus a certificate-bound token |
 | Machine to detokenization service | Key fetch (O5), data-key registration (O7) | Server TLS, bound token with role `otel-producers` |
-| Analyst to detokenization service | Reveal (I1–I9) | mTLS, bound token with role `cyber-analyst`, case ID, rate limit |
+| Analyst to detokenization service | Reveal (I1–I9) | mTLS, bound token of a person whose role is granted the class, case ID, rate limit and hourly volume cap |
 | Detokenization service to key store | Decapsulate, DeriveSharedSecret, Decrypt | Service IAM role is the only principal allowed these on the reveal keys; private keys never leave KMS |
 | Gateway to destinations | Tokenized telemetry | Unchanged from today; destinations never see cleartext PII |
 
@@ -89,19 +91,20 @@ The two services on each machine run as separate users. identity-agent owns the 
 
 | Class | Examples | Treatment | Reversible |
 | --- | --- | --- | --- |
-| PII | `card`, `ssn`, `email`, `iban`, `phone` | Tokenized | Yes, per class, by an analyst |
+| PII | `card`, `ssn`, `email`, `iban`, `phone`; with field rules also user names, SIDs, host names, IP addresses and others | Tokenized | Yes, per class, by an analyst |
 | Credentials | AWS keys, tokens, passwords, private keys (23 rules) | Masked `[REDACTED:<rule-id>]` | No |
 | Everything else | Messages, attributes, resource data | Unchanged | Not applicable |
 
 ## 3. Data protection specification
 
-The agent replaces each detected value in one pass over every string field, applying the rule's own action; all behaviour below is defined by rule packs, not code.
+The agent replaces each detected value in one pass over every string field, applying the rule's own action; all behaviour below is defined by rule packs and field rules, not code.
 
 ### 3.1 Detection engine
 
-- **What is scanned.** String values of resource, scope and log-record attributes, recursing into maps and lists, and log bodies (string or structured). Attribute keys and non-string values are not changed. Traces and metrics go through `patternredact`, which masks only.
+- **What is scanned.** String values of resource, scope and log-record attributes, recursing into maps and lists, and log bodies (string or structured). Whole numbers are scanned as their digits, so a card number held as an integer is found too. Attribute keys, booleans and fractional numbers are not changed. Traces and metrics go through `patternredact`, which masks only.
 - **Prefilters.** Each rule's regex is reduced to a necessary condition: required literals (one Aho-Corasick pass over the lower-cased value), a run of a character alphabet with a minimum length, a byte class, and a minimum length. A rule runs its regex only where its condition holds, and run-filtered rules run it only inside the qualifying run. Prefilters may skip work but never change output; a differential test and fuzzing enforce this.
 - **Validators.** `luhn`; `card` (Luhn, 13–19 digits, known issuer prefix); `iban` (ISO 13616 mod-97); `us_ssn` (rejects area 000, 666, 900–999, group 00, serial 0000); `entropy` (minimum bits per byte). When a validator rejects a match, the engine retries at each word-boundary start inside it.
+- **False-positive checks.** A rule may require or exclude context words nearby, whole words, prefixes or expressions, and a pack may name zones where a rule does not apply. The PII pack exempts the account field of an AWS ARN and the numbers of a Windows SID. Every dropped candidate is counted per rule. Fields: user guide, section 7.
 - **Overlaps.** Earliest start wins, then the longest match, then the rule listed first.
 - **Existing tokens** (anything matching the token pattern) are protected: no rule may change them.
 - **Limits.** At most 1,000 rules and 4,096 bytes per regex by default; regexes are RE2 (linear time, no back-references) and must not match the empty string.
@@ -119,6 +122,8 @@ The agent replaces each detected value in one pass over every string field, appl
 | `scope` | `attributes`, `log_body`, `span_name`, `span_events` | all |
 
 A pack also has `name`, `version` and an `allow` list of exact literals or full-match regexes. Unknown fields are rejected, so a typo cannot silently disable a rule.
+
+**Field rules** (`field_rules` on the processor) cover values that no pattern can recognize, such as a user name or a host name. A rule names `keys` (the whole value is replaced) or a `pattern` with one capture group, and a `class` or `action: mask`. With `replace_elsewhere` the same value is also replaced in the rest of the record. Classes listed in `no_index_classes` get tokens without an index, for values that must not be linkable, such as the last four digits of a card.
 
 ### 3.3 Rule packs
 
@@ -144,7 +149,7 @@ tok:<class>:v<version>:<index>.<dek-id>.<ciphertext>~
 | `ciphertext` | Base64url of a 12-byte nonce + AES-GCM ciphertext + 16-byte tag | 4/3 × (28 + value length) |
 | `~` | Terminator; outside the base64url alphabet | 1 |
 
-Normalization before indexing: `card`, `ssn`, `phone` keep digits only; `iban` is upper-cased with spaces removed; `email` is lower-cased; other classes are used as is. The ciphertext always holds the original spelling.
+Normalization before indexing: `card`, `ssn`, `phone` keep digits only; `iban` is upper-cased with spaces removed; `email` is lower-cased; `username` loses its domain part and is lower-cased; `sid` and `device_id` are upper-cased; `person_name` is lower-cased with single spaces; `hostname` is lower-cased without a trailing dot; `ip` takes its one canonical form; other classes are used as is. The ciphertext always holds the original spelling.
 
 | Class | Example raw length | Token length |
 | --- | --- | --- |
@@ -164,7 +169,7 @@ All primitives come from the Go standard library; nothing is custom except how t
 | --- | --- | --- |
 | Value encryption | AES-256-GCM | 12-byte random nonce per value; 16-byte tag; associated data = token header |
 | Data-key wrapping | HPKE base mode, RFC 9180 (`crypto/hpke`) | KEM 0x0051 MLKEM1024-P384 (draft-ietf-hpke-pq); KDF 0x0002 HKDF-SHA384; AEAD 0x0002 AES-256-GCM. Entries under the original KEM 0x0020 DHKEM(X25519) with HKDF-SHA256 still open: the KDF follows the recorded KEM |
-| Transport | TLS 1.3 only | Agent and analyst to detokenization service: key exchange SecP384r1MLKEM1024 only. Agent to gateway (OTLP): X25519MLKEM768, the strongest hybrid the upstream collector `configtls` accepts (v1.73.0); that link carries tokens and masks only |
+| Transport | TLS 1.3 only | Agent and analyst to detokenization service: key exchange SecP384r1MLKEM1024 only (`-tls-kex pq-required`, the default). `pq-preferred` also accepts classical P-384 from clients that offer no post-quantum group, which Python in Spark needs today. Agent to gateway (OTLP): X25519MLKEM768, the strongest hybrid the upstream collector `configtls` accepts (v1.73.0); that link carries tokens and masks only |
 | Index | HMAC-SHA256 | Truncated to 16 bytes |
 | Random values | `crypto/rand` | Data keys (32 bytes), data-key IDs (12 bytes), nonces (12 bytes) |
 
@@ -204,7 +209,7 @@ The two card spellings share an index but not a ciphertext, which is what lets a
 
 ## 5. Key management
 
-Only the reveal private key can turn tokens back into values, so its custody decides the system's security; every other key is short-lived, scoped to one machine or class, or useless without it.
+Only the reveal private keys can turn tokens back into values, so its custody decides the system's security; every other key is short-lived, scoped to one machine or class, or useless without it.
 
 | Key | Created by | Distributed by | Rotation | Retained | On compromise |
 | --- | --- | --- | --- | --- | --- |
@@ -229,7 +234,7 @@ Only the reveal private key can turn tokens back into values, so its custody dec
 
 ## 6. Identity and authentication
 
-Every agent and analyst connection uses mutual TLS with an Athenz workload certificate and a ZTS access token bound to that certificate; the server accepts the request only if both verify and the caller holds the required role.
+Every agent and analyst connection uses mutual TLS with an Athenz workload certificate and a ZTS access token bound to that certificate; the server accepts the request only if both verify and the caller holds the required role. People and services are told apart by who confirmed their certificate, not by name.
 
 ### 6.1 Workload certificate lifecycle
 
@@ -239,11 +244,13 @@ Every agent and analyst connection uses mutual TLS with an Athenz workload certi
 4. **Lifetime.** Requested with `--cert-expiry-minutes` and capped by CLM policy; the dev lab issued 30-day certificates by default and 6-minute ones for rotation tests.
 5. **Start-up.** Registration is retried for up to 5 minutes (`--bootstrap-timeout`); `cyber-otel` starts only after `ready` exists.
 
+**People.** `detokenizer user-login` exchanges a person's long-term certificate for a workload certificate and a token bound to it, through the instance provider `sys.auth.vertix-user`. Both expire together, after 60 minutes by default (1 minute to 24 hours). The result is written to an owner-only directory that the client, for example Spark, reads. This runs against `ztslocal`, a development stand-in for ZTS; the user provider does not exist in the real Athenz yet (`docs/proposals/user-workload-identity.md`).
+
 ### 6.2 Names (ADR-003)
 
 | Name | Value |
 | --- | --- |
-| Subject CN and principal | `<domain>.cyber-otel` (analyst: `<domain>.analyst`) |
+| Subject CN and principal | `<domain>.cyber-otel`; a person: `<domain>.user.<name>`; an analyst service: `<domain>.analyst` |
 | SPIFFE ID | `spiffe://<domain>.vertix.internal/ns/<namespace>/sa/<domain>.cyber-otel` |
 | Instance | `athenz://instanceid/sys.auth.vertix-device/<instance id>` |
 | Host | `athenz://hostname/<machine>.<domain>.vertix.internal` |
@@ -254,7 +261,11 @@ Every agent and analyst connection uses mutual TLS with an Athenz workload certi
 | Role | Held by | Allows |
 | --- | --- | --- |
 | `<domain>:role.otel-producers` | `cyber-otel` | Fetch class keys, register data keys, send to the gateway |
-| `<domain>:role.cyber-analyst` | Analysts | Reveal |
+| `<domain>:role.cyber-analyst` | Analysts | Reveal. Without a `policy.yaml`, every class; with one, the classes granted to the role |
+| Other roles named in `policy.yaml` | People, for example `soc-tier1` or `fraud-analyst` | `reveal` and `search`, granted separately per class |
+| `<domain>:role.reveal-delegate` | A service acting for a named user | Off unless the service runs with `-allow-delegation`; the user's own grants still apply |
+
+Only people may reveal or search, and only services may fetch or register keys. A service that must reveal has to be named in `-analyst-services`.
 
 ### 6.4 Verification order (gateway and detokenization service)
 
@@ -265,7 +276,7 @@ Every agent and analyst connection uses mutual TLS with an Athenz workload certi
 5. Presented chain verifies against the trusted CA bundle.
 6. `cnf x5t#S256` equals the SHA-256 of the presented leaf certificate (constant-time compare).
 7. The certificate's SPIFFE ID names the token's subject; roles are read from the token scope, instance and host from the certificate.
-8. Role check for the action; the detokenization service also checks that a data key's producer label equals the caller.
+8. Role and class check for the action; the detokenization service also checks that a data key's producer label equals the caller.
 
 ### 6.5 Certificate rotation contract
 
@@ -281,7 +292,7 @@ The old certificate stays valid for the last third of its lifetime, so the windo
 
 ## 7. Interfaces
 
-The detokenization service exposes three JSON endpoints over HTTPS; every request needs mTLS and `Authorization: Bearer <bound token>`, bodies are limited to 64 KiB, and responses carry `Cache-Control: no-store`.
+The detokenization service exposes four JSON endpoints and a health check over HTTPS; every request except the health check needs mTLS and `Authorization: Bearer <bound token>`, and responses carry `Cache-Control: no-store`. Bodies are limited to 64 KiB, a batch to 8 MiB and an index request to 1 MiB.
 
 ### 7.1 Detokenization service API
 
@@ -289,10 +300,12 @@ The detokenization service exposes three JSON endpoints over HTTPS; every reques
 | --- | --- | --- | --- | --- |
 | `GET /v1/keys/{class}` | `otel-producers` | — | 200 `{class, version, kem, reveal_public, index_key}` (keys base64) | 401 authentication, 403 role, 404 unknown class |
 | `POST /v1/deks` | `otel-producers` | Wrapped data key (7.2) | 201 created, 200 already registered, `{id}` | 400 invalid, 403 producer differs from caller, 409 same ID with different content, 422 does not unwrap |
-| `POST /v1/reveal` | `cyber-analyst` | `{token, case_id}` | 200 `{value, class, producer}` | 400 body, missing case ID or malformed token; 401; 403 role; 404 data key not registered; 422 does not decrypt; 429 rate limit |
+| `POST /v1/reveal` | Reveal grant on the class | `{token, case_id}` | 200 `{value, class, producer}` | 400 body, missing case ID or malformed token; 401; 403 not granted; 404 data key not registered; 422 does not decrypt; 429 rate limit or volume cap; 503 KMS or audit log unavailable |
+| `POST /v1/reveal`, batch form | Reveal grant, checked per class | `{case_id, query_id, tokens}`, up to 5,000 tokens | 200 `{results, revealed, denied}`; each token has a value or its own error: `forbidden`, `malformed`, `unknown_key`, `tampered` | As above for the whole request; 413 too many tokens |
+| `POST /v1/index` | Search grant on the class | `{class, values}`, up to 100 values | 200 `{indexes}`, to find records without a reveal | 400, 401, 403, 429, 503 |
 | `GET /healthz` | none | — | 200 | — |
 
-Authorization happens before any decryption, and every reveal attempt writes an audit record, whatever the outcome.
+Authorization happens before any decryption, and every reveal attempt writes an audit record, whatever the outcome. The record is written before the value is returned: if the audit log fails, the caller gets 503 and no value. One person can reveal 10,000 values in a rolling hour by default, across both forms. The batch form requires a case ID that looks like `SEC-1001`; nothing checks that the case exists.
 
 ### 7.2 Wrapped data key
 
@@ -313,12 +326,14 @@ A serialized entry is about 2,428 bytes with MLKEM1024-P384 (276 bytes under X25
 | Field | Meaning |
 | --- | --- |
 | `time` | UTC time of the attempt |
-| `principal`, `auth_method` | Verified caller and `bound-token` |
+| `tenant`, `principal`, `auth_method` | Verified caller and `bound-token` |
+| `tls_kex` | Key exchange of the connection, so classical clients can be found |
+| `action`, `query_id`, `count`, `delegate` | `reveal` or `search`; the query it belongs to; number of values when the record stands for several; the service that acted for the user |
 | `case_id` | Case given by the analyst |
 | `class`, `key_version`, `dek_id` | Parsed from the token |
 | `producer` | Agent instance that registered the data key |
 | `token_sha256` | SHA-256 of the token; never the token or value |
-| `outcome`, `reason` | `revealed`, `denied` or `error`, and why |
+| `outcome`, `reason` | `revealed`, `indexed`, `denied` or `error`, and why |
 
 ### 7.4 Configuration reference
 
@@ -328,6 +343,8 @@ A serialized entry is about 2,428 bytes with MLKEM1024-P384 (276 bytes under X25
 |  | `include_pii_pack` | true | Tokenize card, SSN, email, IBAN, phone |
 |  | `include_credentials_pack` | true | Mask 23 credential patterns |
 |  | `rule_packs` | none | Extra YAML packs; actions `tokenize` or `mask` |
+|  | `field_rules` | none | Tokenize or mask named fields (section 3.2) |
+|  | `no_index_classes` | none | Classes whose tokens carry no index |
 |  | `rotation_interval` | 4h (minimum 1m) | Data-key lifetime |
 |  | `max_key_age` | 24h (at least rotation\_interval) | How long a data key stays in use when its successor cannot be registered; after that, values of the class are masked |
 |  | `resource_attributes` | true | Also scan resource attributes |
@@ -341,15 +358,20 @@ A serialized entry is about 2,428 bytes with MLKEM1024-P384 (276 bytes under X25
 |  | `previous_cert_window` | 15m | Dual-token window after a rotation |
 | `workloadauth` (server) | `registry_file`, `jwks_ca`, `required_role` | required | Trusted issuer, CA bundle, required role |
 | `patternredact` | `include_default_pack`, `rule_packs`, `resource_attributes` | true, none, true | Masking for traces and metrics |
-| Detokenization service | `-mode athenz`, `-listen`, `-tenants-dir`, `-tls-cert`, `-tls-key`, `-identity-registry`, `-zts-ca`, `-audit`, `-rate` | rate 30 per minute | Server settings |
+| Detokenization service | `-mode athenz`, `-listen`, `-tenants-dir`, `-tls-cert`, `-tls-key`, `-identity-registry`, `-zts-ca`, `-audit` | none | Server settings |
+|  | `-tls-kex` | `pq-required` | Or `pq-preferred`, which also accepts classical P-384 |
+|  | `-rate`, `-batch-rate`, `-values-per-hour` | 30 and 600 per minute; 10,000 | Single reveals and batch requests per person; values per person in a rolling hour |
+|  | `-allow-delegation`, `-analyst-services` | off, none | Let services act for people, or reveal themselves |
+|  | `-kms-region`, `-kms-endpoint` | AWS settings | Where the tenant's KMS keys are |
+| Tenant directory | `kms.json`, `policy.yaml`, `registry.jsonl` | `policy.yaml` optional | KMS key names and sealed index keys; grants per role and class; registered data keys |
 
 ## 8. Sequence flows
 
-Five flows cover the system: tokenizing on the way out, revealing on the way in, certificate rotation, data-key rotation, and startup with its failure paths. Step numbers are the ones used in sections 5, 6 and 11. Timings are p50 from `make idperf` against the live dev Athenz on 15 October; the 16 October rerun after the data-key change is in section 12.1 and agrees within run noise.
+Six flows cover the system: tokenizing on the way out, revealing on the way in, certificate rotation, data-key rotation, startup with its failure paths, and revealing from Spark. Step numbers are the ones used in sections 5, 6 and 11. Timings are p50 from `make idperf` against the live dev Athenz on 15 October; the 16 October rerun after the data-key change is in section 12.1 and agrees within run noise. Both predate the move of the reveal keys to KMS; only step O6 was measured again.
 
 ### 8.1 Outbound (O1–O10)
 
-&#91;embedded content: outbound sequence · steps O1–O10\]
+![Outbound sequence, steps O1–O10](diagrams/outbound.svg)
 
 | Step | From → To | What happens | Measured (p50) |
 | --- | --- | --- | --- |
@@ -366,23 +388,23 @@ Five flows cover the system: tokenizing on the way out, revealing on the way in,
 
 ### 8.2 Inbound (I1–I9)
 
-&#91;embedded content: inbound sequence · steps I1–I9\]
+![Inbound sequence, steps I1–I9](diagrams/inbound.svg)
 
 | Step | From → To | What happens | Measured (p50) |
 | --- | --- | --- | --- |
 | I1 | Analyst client → ZTS | Analyst workload certificate, obtained as in O1–O3 | 16.4 ms |
 | I2 | Analyst client → ZTS | Token for role `cyber-analyst`, bound to the analyst certificate | 16.1 ms; then cached |
 | I3 | Analyst client → detokenization service | Reveal request: one token and a case ID, over mTLS with the bound token | — |
-| I4 | Detokenization service | Verify chain, token signature, binding and the `cyber-analyst` role | 0.7 ms |
-| I5 | Detokenization service | Per-analyst rate limit (30 a minute by default); read class, key version and data-key ID from the token | — |
+| I4 | Detokenization service | Verify chain, token signature and binding; the role must be granted the token's class | 0.7 ms |
+| I5 | Detokenization service | Per-analyst rate limit (30 a minute by default) and hourly volume cap; read class, key version and data-key ID from the token | — |
 | I6 | Detokenization service → AWS KMS | Unwrap the registered data key: KMS Decapsulate + DeriveSharedSecret; cached in memory after first use | Not yet measured against AWS |
 | I7 | Detokenization service | Decrypt with AES-GCM; a tampered token fails here | — |
-| I8 | Detokenization service → audit sink | Record time, principal, case ID, class, key version, data-key ID, producer and SHA-256 of the token; never the value | — |
-| I9 | Detokenization service → analyst | Original value, class and producing instance | 19.8 ms first; 0.83 ms warm, end to end |
+| I8 | Detokenization service → audit sink | Record time, principal, case ID, class, key version, data-key ID, producer and SHA-256 of the token; never the value. If this fails, no value is returned | — |
+| I9 | Detokenization service → analyst | Original value, class and producing instance | 19.8 ms first; 0.83 ms warm, end to end (before KMS) |
 
 ### 8.3 Certificate rotation (R1–R7)
 
-&#91;embedded content: certificate rotation · steps R1–R7, workloadauth dual-token window\]
+![Certificate rotation, steps R1–R7: the dual-token window of workloadauth](diagrams/cert-rotation.svg)
 
 TLS presents the client certificate only at the handshake, and gRPC connections live long, so after R1 some connections still carry the old certificate. For `previous_cert_window` the client sends `Authorization: Bearer <token for the new cert>` and `x-workload-token-prev: <token for the previous cert>` (R3). The gateway checks the primary against the certificate the connection presented and, only if that fails, the secondary against the same certificate (R4). Each token stays bound to the presented certificate and the gateway keeps no state. Once the gateway's `max_connection_age` closes old connections, new ones carry the new certificate (R5–R6); after the window one token remains (R7). With a single token and a fixed switch delay, two rotation runs lost 40% and 58% of records (9,000 of 15,002 and 6,300 of 15,001 delivered); the dual-token window delivered 15,001 of 15,001.
 
@@ -390,7 +412,7 @@ TLS presents the client certificate only at the handshake, and gRPC connections 
 
 ### 8.4 Data-key rotation (K1–K7)
 
-&#91;embedded content: data-key rotation · steps K1–K7, from internal/tokencrypto/sealer.go\]
+![Data-key rotation, steps K1–K7, from internal/tokencrypto/sealer.go](diagrams/key-rotation.svg)
 
 A data key is per class and per agent, and every key is registered before its first use. At start the processor creates and registers one key per class (K1); start fails if it cannot. A background loop prepares the next key ahead of expiry, by the smaller of `rotation_interval` / 10 and 5 minutes: it fetches the class keys (K2), wraps a new key (K3) and registers it (K4) with a 5 s timeout. At expiry the record path swaps in the registered successor (K5) without any network call.
 
@@ -402,7 +424,7 @@ If the detokenization service is down when a key is due:
 
 ### 8.5 Startup and failures
 
-&#91;embedded content: startup checks and the one run-time failure path\]
+![Startup checks and the run-time failure path](diagrams/startup.svg)
 
 | Failure | When | Behavior |
 | --- | --- | --- |
@@ -414,6 +436,20 @@ If the detokenization service is down when a key is due:
 | Certificate rotates | About every 2/3 of the lifetime | Dual-token window; no loss in testing |
 
 No path sends a detected value in cleartext: a tokenization error masks the value (fail closed).
+
+### 8.6 Reveal from Spark (L1–L6)
+
+![Spark path, steps L1–L6: records in S3, reveal inside the query](diagrams/spark.svg)
+
+The same collector can write to S3 instead of a gateway. An ingest job turns the files into typed Iceberg tables, in which every tokenized field has a token column and, where its class has one, an index column.
+
+- **L1–L2.** The collector writes tokenized records to S3; ingest loads them into Iceberg. Neither holds a key.
+- **L3.** The analyst signs in with `detokenizer user-login` (section 6.1).
+- **L4.** The query filters and joins on index columns, which needs no reveal.
+- **L5.** `detok(<column>_tok, '<case ID>')` sends the tokens of the result in batches to `POST /v1/reveal`, with the analyst's own certificate and token.
+- **L6.** The service decides per class, writes the audit records and returns values. A class the analyst may not see comes back as NULL.
+
+Spark never holds a key and names no user, so a query cannot reveal under somebody else's rights. Schemas, limits and results are in `lakehouse/README.md` and `lakehouse/demo/README.md`. The path is tested on open-source Spark with local stand-ins for S3, KMS and ZTS, not on Databricks or AWS.
 
 ## 9. Deployment
 
@@ -435,7 +471,7 @@ The same two binaries run on every machine, as services today and as sidecars la
 | Service | Instances | State | Notes |
 | --- | --- | --- | --- |
 | Gateway | 2 or more | None | Trusts one CA bundle; `max_connection_age` 60 s in tests |
-| Detokenization service | 2 or more | Shared registry, audit sink | Server certificate from the platform CA |
+| Detokenization service | 2 or more | Shared registry, audit sink | Server certificate from the platform CA. Today one process with file-based registry and audit log |
 | Data-key registry | Durable store | About 2.4 KB per data key (276 bytes under X25519) | Append-only; kept as long as tokens |
 | Key store | AWS KMS | Reveal private keys, index-key KEK | Section 5 |
 | Audit sink | Durable, append-only | One record per reveal attempt | Retention set by compliance |
@@ -451,6 +487,7 @@ The same two binaries run on every machine, as services today and as sidecars la
 | `cyber-otel` → detokenization service | HTTPS, mTLS + token | Start and every 4 h per class |
 | `cyber-otel` → gateway | OTLP/gRPC, mTLS + token | Continuous |
 | Gateway, detokenization service → ZTS | HTTPS | Signing keys, first request then cached |
+| Detokenization service → AWS KMS | HTTPS, AWS credentials of the service role | Start; first use and registration of each data key |
 | Analyst client → ZTS, detokenization service | HTTPS, mTLS + token | Per case |
 
 ### 9.4 Builds
@@ -459,6 +496,7 @@ The same two binaries run on every machine, as services today and as sidecars la
 | --- | --- | --- |
 | `cyber-otel-dev` | Agent components plus `devtokenkeys`, upstream `redaction` and `debug` | Tests only |
 | `otel-gateway` (dev) | Gateway components plus `debug` | Tests only |
+| `lakehouse-dev` | File receiver, `tokenize`, S3 exporter, `athenzkeys`, plus `devtokenkeys` and `debug` | Tests and demo only |
 | Production agent and gateway | Same without `devtokenkeys`, upstream `redaction` and `debug` | **Not created yet**; a build check should reject the dev-only components |
 
 ## 10. Operations
@@ -471,6 +509,7 @@ The signals that matter are tokenization failures, export rejections, certificat
 | --- | --- | --- |
 | `otelcol_processor_tokenize_tokens` | `class` | Tokens issued |
 | `otelcol_processor_tokenize_masked` | `rule_id` | Secrets masked |
+| `otelcol_processor_tokenize_suppressed` | `rule_id` | Candidates dropped by false-positive checks |
 | `otelcol_processor_tokenize_failures` | — | Values masked because tokenization failed (fail closed) |
 | `otelcol_processor_tokenize_bytes_scanned`, `_duration` | — | Work and batch processing time (ms) |
 | `otelcol_processor_patternredact_matches` | `rule_id` | Masks in traces and metrics |
@@ -486,19 +525,20 @@ No metric reports a matched value. Not yet exported: data-key registrations wait
 | Tokenization failing | `tokenize_failures` increasing | Class keys unavailable at data-key rotation; PII is being masked and cannot be revealed |
 | Export rejected | `send_failed` or gateway `refused` increasing | Certificate, token or rotation-window problem; CA bundle mismatch |
 | Certificate not refreshing | Certificate past 80% of its lifetime | Identity agent cannot reach ZTS |
-| Reveal anomaly | Reveals per analyst well above normal, or many denied attempts | Misuse or a stolen analyst identity |
+| Reveal anomaly | Reveals per analyst well above normal, many denied attempts, or refusals by the volume cap (audit log) | Misuse or a stolen analyst identity |
 
 ### 10.3 Runbooks
 
 1. **Certificate not refreshing.** Check the identity agent log and its reach to ZTS. The current certificate stays valid for the last third of its lifetime; if it expires, the agent can no longer fetch tokens or export.
 2. **Detokenization service unavailable.** At start-up, `athenzkeys` fails and the agent does not become healthy. While running, nothing changes for the data: when a key is due, the agent keeps using its current, registered key, logs "next data key not registered" with the class, and retries with backoff. Values are masked (fail closed; the failure metric rises) only once the key is older than max\_key\_age (24 h). Every token stays revealable.
 3. **Suspected key exposure.** Rotate in this order: the exposed key's version; the index keys of affected classes; agent certificates through CLM. Search the audit log for reveals of affected tokens. Old tokens stay revealable through retained versions.
-4. **Registry restore.** Restore from backup. Tokens whose data keys are missing cannot be revealed; the agents' producer labels show which machines and windows are affected.
-5. **Gateway rejects after rotation.** Check `previous_cert_window` against reload interval plus connection age plus grace, and clock skew between agents and the gateway (60 s tolerance).
+4. **KMS or audit log unavailable.** Reveals answer 503 and return nothing. Data keys already opened stay usable in memory while KMS is down, but agents cannot register new ones; they keep their current keys, as in runbook 2.
+5. **Registry restore.** Restore from backup. Tokens whose data keys are missing cannot be revealed; the agents' producer labels show which machines and windows are affected.
+6. **Gateway rejects after rotation.** Check `previous_cert_window` against reload interval plus connection age plus grace, and clock skew between agents and the gateway (60 s tolerance).
 
 ## 11. Security
 
-Each threat is closed by a control at a named point with a test that would fail if the control broke; three key-related mitigations are proposed but not yet built.
+Each threat is closed by a control at a named point with a test that would fail if the control broke; the last column of 11.2 lists what is proposed but not built.
 
 ### 11.1 Threats and controls
 
@@ -511,43 +551,50 @@ Each threat is closed by a control at a named point with a test that would fail 
 | Unknown or foreign client | Chain must verify against the trusted CA bundle | Gateway, service | Foreign-CA rejection |
 | Agent registers keys as another machine | Producer label must equal the caller | Service, O7 | Producer spoofing rejected |
 | Tampered token | Header is the GCM associated data | I7 | Tamper tests on every field |
-| Reveal abuse | Role, case ID, rate limit, audit with no values | Service, I3–I8 | Audit contains no value or token |
+| Reveal abuse | Grant per class, case ID, rate limit, hourly volume cap, audit with no values | Service, I3–I8 | Audit contains no value or token |
 | Data loss on certificate rotation | Dual-token window | Agent and gateway | 15,001 of 15,001 delivered |
 
 ### 11.2 Key exposure
 
 | Key exposed | Attacker can | Step | Built | Proposed |
 | --- | --- | --- | --- | --- |
-| Reveal private key | With the registry and stored tokens, reveal every token of that class and version | I6 | KMS keys usable only by the service role; never leave KMS | Hybrid ML-KEM-1024 + P-384, so a future quantum computer cannot open a stolen registry; scheduled versions |
-| Index key | Guess values behind indexes: all SSNs in about 20 s, all 10-digit phones in about 3.5 min at 49 million guesses/s measured on one 30-core machine | O8 | Fetched into memory only; optional per class | No index for SSN and phone by default; search by value only through the service |
+| Reveal private key | With the registry and stored tokens, reveal every token of that class and version | I6 | KMS keys meant to be usable only by the service role; never leave KMS. Hybrid ML-KEM-1024 + P-384, so a future quantum computer cannot open a stolen registry | Scheduled versions; alert on key-policy changes |
+| Index key | Guess values behind indexes: all SSNs in about 20 s, all 10-digit phones in about 3.5 min at 49 million guesses/s measured on one 30-core machine | O8 | Fetched into memory only; can be switched off per class (`no_index_classes`) | No index for SSN and phone by default; search by value only through the service |
 | Data key | Decrypt one machine's tokens of one class for one 4-hour window; forge tokens for that machine | O6–O8 | Memory only; 4 h rotation | Disable core dumps and swap; lock key memory |
 | Agent workload key | Act as that agent until expiry: fetch the index key, register keys, send data | O1–O5, O9 | Short lifetime; bound tokens; group-only file access | TPM-held keys; alert on one instance from two places |
 | Detokenization TLS key | Serve agents a fake reveal public key so future tokens are encrypted to the attacker | O5 | Agents verify the server certificate | Signed class key sets |
-| Analyst identity | Reveal one token per request, within the rate limit | I1–I3 | Role, case ID, rate limit, audit | Short-lived analyst certificates with MFA; reveal-volume alerts |
+| Analyst identity | Reveal the classes granted to that person, up to 10,000 values an hour | I1–I3 | Grant per class, case ID, rate limit, volume cap, audit; 60-minute credential | Sign-in with MFA; revocation of long-term certificates; reveal-volume alerts |
 | Access token | Nothing without the certificate key | O4, I2 | Certificate binding | — |
 
 ### 11.3 Residual risks
 
 - Index keys on every agent make low-entropy values guessable if a key leaks; disabling the index for those classes is the only full fix.
 - Until signed key sets exist, an attacker who can impersonate the detokenization service to agents can capture future tokens.
+- A person who may reveal a value can also save it, for example with `CREATE TABLE AS SELECT` in Spark. Case IDs are recorded, not checked against a ticket system.
 - Dev builds hold static keys on disk; they must never reach production, and no build check enforces that yet.
 - Gateway rejection paths are tested in unit tests only; the live runs covered the accepted path.
 
 ## 12. Performance and capacity
 
-Across 45 one-minute runs at 2,000 records/s on 16 October, after the data-key change, no record was lost and no redacting run leaked a value. Tokenization with full authentication used 1.8 to 9.3 times less agent CPU than upstream masking in every case but one, and identity costs fall almost entirely outside the record path.
+Across 45 one-minute runs at 2,000 records/s on 16 October, after the data-key change, no record was lost and no redacting run leaked a value. Tokenization with full authentication used 1.8 to 9.3 times less agent CPU than upstream masking in every case but one, and identity costs fall almost entirely outside the record path. A second matrix in December, after the post-quantum change, found no measurable change per record.
 
 ### 12.1 Agent CPU and identity timings
 
-&#91;embedded content: make load-e2e (45 runs, 15 and 16 Oct 2026) and make idperf (16 Oct) · agent CPU from process rusage ÷ records received · raw results in docs/results/2026-10-16\]
+![Agent CPU per record, make load-e2e, 16 October 2026](diagrams/chart-cpu.svg)
 
-The exception is short messages dense with PII (256 B with 10 values), where the per-value cryptography outweighs the scanning saved and tokenization costs 0.85 times upstream. Latency was the same in every configuration (p50 208 to 306 ms, p99 335 to 414 ms), set by batching at two hops.
+The exception is short messages dense with PII (256 B with 10 values), where the per-value cryptography outweighs the scanning saved and upstream masking costs only 0.85 times as much as tokenization. Latency was the same in every configuration (p50 208 to 306 ms, p99 335 to 414 ms), set by batching at two hops.
 
-**Before and after the data-key change.** The same 45 cases ran on 15 October, before data keys were registered at start (second chart above).
+**Before and after the data-key change.** The same 45 cases ran on 15 October, before data keys were registered at start (chart below).
+
+![Agent CPU before and after the data-key change, 15 and 16 October 2026](diagrams/chart-before-after.svg)
 
 Tokenization with full authentication changed by −1% to −23% per case, and forwarding alone, whose code the change does not touch, by −2% to −20%. The difference is run-to-run noise on this host: the change neither costs nor saves measurable CPU, as expected, since the record path now only reads the current key.
 
-**Identity and key timings** (third chart above). Round trips to ZTS, the CLM and the detokenization service happen only at start, at rotation or on a first reveal; per-record and per-request steps cost microseconds. Registering one data key per class at start costs about 4 ms (5 × 0.83 ms), less than run-to-run variation: agent startup measured 64.8 ms p50, against 68.5 ms on 15 October.
+**After the post-quantum change.** On 22 December, 99 runs in containers with fixed CPU limits compared no tokenization, the basic rules and the rules with false-positive checks. No record was lost and no value leaked. CPU per record moved by a median of 2.1% for both rule sets and 4.7% for forwarding, whose code did not change, so the difference is noise. Preparing five data keys at start takes 3.2 ms instead of 0.45 ms. Container figures are higher than the process figures above and should not be mixed with them. Report: `docs/results/2026-12-22`.
+
+**Identity and key timings** (chart below). Round trips to ZTS, the CLM and the detokenization service happen only at start, at rotation or on a first reveal; per-record and per-request steps cost microseconds. Registering one data key per class at start costs about 4 ms (5 × 0.83 ms), less than run-to-run variation: agent startup measured 64.8 ms p50, against 68.5 ms on 15 October. These figures predate the reveal keys in KMS, except the data-key wrap, which was measured again.
+
+![Identity and key timings, make idperf, 16 October 2026](diagrams/chart-identity.svg)
 
 ### 12.2 Requirements status
 
@@ -557,7 +604,7 @@ Tokenization with full authentication changed by −1% to −23% per case, and f
 | Exact reveal | Original returned | 3,000 of 3,000; 20.7 million fuzz inputs | Met |
 | Redaction latency (NFR-PERF-03) | p99 at or under 10 µs per 1 KiB, 200 rules | 7.4 µs clean, 8.5 µs with 5% PII | Met |
 | No loss across certificate rotation | 0 lost | 15,001 of 15,001; 15,002 of 15,002 after the change | Met |
-| Agent CPU (NFR-PERF-01) | At most 2% of a core at 1,000 logs/s | 3.4% at 1 KiB with 2 PII values (34.2 µs per record) | Not yet; re-measure on reference hardware |
+| Agent CPU (NFR-PERF-01) | At most 2% of a core at 1,000 logs/s | 3.4% at 1 KiB with 2 PII values (34.2 µs per record, October, process). In a 2-CPU container in December: 5.5% of the limit, of which forwarding alone 3.4% | Not yet; re-measure on reference hardware |
 | Gateway throughput (NFR-PERF-02) | 50,000 records/s per replica | About 88,000/s per core, extrapolated | Not yet load-tested |
 | No key material on disk (NFR-SEC-01) | None | Service: private keys in KMS, index keys as KMS ciphertext. Agents: memory only. Dev builds still use static key files | Met in KMS mode; ML-KEM path to confirm in AWS |
 
@@ -570,13 +617,13 @@ Tokenization with full authentication changed by −1% to −23% per case, and f
 | Token size | 104 bytes (SSN) to 128 bytes (email) in the load samples; typical PII grows by 93 to 100 bytes | Header, index, data-key ID, then base64 of nonce, ciphertext and GCM tag, so longer values grow by a third more |
 | Gateway CPU | 11.3 µs per record, about 88,000 records/s per core | 1 KiB, 2 PII, full auth |
 | ZTS load per agent | Per certificate rotation: one refresh, plus one token per role (otel-producers) | O1–O4 |
-| Reveal capacity | 0.81 ms warm per reveal; 30 a minute per analyst by default | I1–I9, rate limit |
+| Reveal capacity | 0.81 ms warm per reveal (before KMS); 30 a minute and 10,000 values an hour per analyst by default. From Spark, 100,000 values in 0.80 s in one task, with the cap raised | I1–I9, rate limit; `lakehouse/demo/README.md` |
 
-Load and identity figures were measured on 16 October 2026, after the data-key change; the 15 October baselines and every raw result are in `docs/results/2026-10-16` in the repository. One Apple M5 Ultra host ran every component as a local process, against the dev Athenz ZTS and CLM in the lab cluster. Each load case ran once, so expect about ±10% noise. Absolute CPU figures will be higher on typical agent hardware; the ratios between options are the reliable result.
+Load and identity figures, unless dated otherwise, were measured on 16 October 2026, after the data-key change; the 15 October baselines and every raw result are in `docs/results/2026-10-16` in the repository. One Apple M5 Ultra host ran every component as a local process, against the dev Athenz ZTS and CLM in the lab cluster. Each load case ran once, so expect about ±10% noise. Absolute CPU figures will be higher on typical agent hardware; the ratios between options are the reliable result.
 
 ## 13. Verification
 
-Every claim in this document traces to a test that runs from the repository; the live tests run real binaries against the dev Athenz on one machine, not in a cluster.
+Every claim in this document traces to a test that runs from the repository; the live tests run real binaries on one machine, against the dev Athenz or a local stand-in, not in a cluster.
 
 ### 13.1 Test suites
 
@@ -588,6 +635,9 @@ Every claim in this document traces to a test that runs from the repository; the
 | In-process comparison | Same messages and patterns through each processor; equal coverage proven in the test | `make compare` |
 | Binary comparison | The same comparison through built collector binaries, incl. upstream `redactionprocessor` | `make compare-binary` |
 | One-pass check | Mask and tokenize in one scan give the same output as two passes | `make compare-onepass` |
+| Reveal keys in KMS | Set-up, tokenize and reveal through the AWS SDK against a local KMS | `make kms-e2e` |
+| Load in containers | CPU, memory, loss and leaks under CPU limits; 99 runs on 22 December | `make perf-matrix` |
+| Lakehouse | Collector, S3, Iceberg and Spark for two datasets; who may reveal what. 133 checks passed on 23 December | `make lakehouse-e2e` |
 
 ### 13.2 Live tests
 
@@ -606,6 +656,9 @@ The rotation test failed twice before the dual-token window existed: 9,000 of 15
 - Gateway rejection paths (foreign CA, wrong role, replayed token) run in unit tests only, not live.
 - No run in the target test namespace (identity-agent plus cyber-otel in one EC2-like container) or as a Fargate sidecar under LocalStack.
 - The unwrap against real AWS KMS. It is tested end to end through the unmodified AWS SDK client against `kmslocal` (`make kms-e2e`), a local KMS that speaks the AWS KMS protocol and performs the real ML-KEM-1024, raw P-384 ECDH and AES-256-GCM operations, with a per-identity policy for the admin/service split. That confirms our side of the wire and the cryptography, not AWS's implementation, IAM evaluation or latency. LocalStack cannot stand in: current images need an account token, and the free 2025 image has no ML-KEM and runs HKDF over the `DeriveSharedSecret` result, where AWS returns it raw.
+- The identity and rotation tests of section 13.2 ran in October, before the reveal keys moved to KMS, and have not been repeated since.
+- Sign-in of people against the real Athenz. The user provider exists only in `ztslocal`.
+- The Spark path on Databricks or AWS. TLS from Spark is classical P-384 for now, because its image has OpenSSL 3.0; the keys that protect the data are post-quantum in any case.
 - No soak test longer than 5 minutes, and none across a data-key rotation at the default 4 hours.
 
 ## 14. Limitations and open decisions
@@ -616,10 +669,11 @@ The rotation test failed twice before the dual-token window existed: 9,000 of 15
 | --- | --- | --- |
 | Agent CPU over target | With full auth at 1 KiB and 2 PII values: 34.2 µs per record (16 Oct; 35.9 µs on 15 Oct), about 3.4% of a core at 1,000 logs/s against a 2% target; about 17.5 µs of that is forwarding alone | Measure on a reference agent host reading files, not OTLP; then profile or revise the target |
 | `tokenize` handles logs only | Traces and metrics get masking (`patternredact`), not reversible tokens | Extend through the shared walker if a use case needs it |
+| Detokenization service runs as one process | Registry and audit log are local files, and rate limits and volume caps are in memory: a restart clears the caps, and a second process would count separately and not see new data keys | Shared registry and shared counters before running two replicas |
 | Detokenization service exposes no metrics | Reveal rates and failures visible only in the audit log | Add Prometheus counters per outcome and class |
 | No production manifests | Deployment exists only as test scripts | Write manifests for the test namespace, then the Fargate sidecar |
 | Dev key provider has no build guard | A dev build could ship static keys | Fail the production build if `devtokenkeys` is linked |
-| Single tenant assumed | Per-tenant keys and gateways are designed but not exercised in this document | Revisit when a second tenant onboards |
+| Single tenant assumed | The lakehouse demo runs two tenants, each with its own process, keys, policy and audit log; gateways with several tenants are not exercised | Revisit when a second tenant onboards |
 | Key-service outage longer than max\_key\_age | After 24 h without a registered successor, values of that class are masked until the service returns | Alert on the rotation warning long before the limit; raise max\_key\_age if longer outages must be ridden out |
 
 ### 14.2 Open decisions
@@ -628,6 +682,7 @@ The rotation test failed twice before the dual-token window existed: 9,000 of 15
 | --- | --- | --- |
 | How the gateway learns which agent sent a record | (a) Bound token checked at the receiver only; (b) carry identity past the batch processor | The batch processor drops the caller's auth info, and the exporter queue partitions only by metadata keys; resource attributes are ruled out because the sender controls them |
 | Who unwraps data keys | Resolved: AWS KMS performs both halves of the hybrid decapsulation (section 5) | Confirm against AWS KMS |
+| Jobs without a person behind them | (a) Refuse, as today; (b) named services with narrow grants | Which scheduled jobs need cleartext? |
 | Index for low-entropy classes | (a) Keep with index key on agents; (b) off for SSN and phone | Do analysts need search by SSN or phone? |
 | Signed class key sets | (a) Rely on TLS to the service; (b) sign key sets offline | Who holds the signing key? |
 | Certificate lifetime | Set by CLM policy | Confirm the production lifetime so the dual-token window can be sized |
@@ -636,7 +691,7 @@ The rotation test failed twice before the dual-token window existed: 9,000 of 15
 
 ### A. PII rule pack (tokenize)
 
-All five rules tokenize. `class` selects the keys and is the unit of reveal permission. Copied from `internal/patternengine/rulepacks/pii.yaml`, version 0.1.0.
+All five rules tokenize. `class` selects the keys and is the unit of reveal permission. Copied from `internal/patternengine/rulepacks/pii.yaml`, version 0.1.0, without its two suppressions (section 3.1).
 
 ```yaml
 - id: payment-card
@@ -745,7 +800,12 @@ Sizing rule from the workloadauth README: `previous_cert_window` ≥ exporter `r
 detokenizer serve -mode athenz -listen :8443 \
   -tls-cert /etc/detok/server.pem -tls-key /etc/detok/server.key \
   -tenants-dir /var/lib/detok/tenants -identity-registry /etc/detok/identity-registry.json \
-  -zts-ca /etc/detok/zts-ca.pem -audit /var/log/detok/audit.jsonl -rate 30
+  -zts-ca /etc/detok/zts-ca.pem -audit /var/log/detok/audit.jsonl \
+  -rate 30 -values-per-hour 10000 -tls-kex pq-required -kms-region <region>
+
+# a person signs in; Spark and other clients read the directory
+detokenizer user-login -user-cert alice.pem -user-key alice.key -tenant <domain> -role cyber-analyst \
+  -zts-url <zts-url> -zts-ca <ca> -out <directory>
 
 detokenizer reveal -cert <analyst cert> -key <analyst key> -zts-url <zts-url> -zts-ca <ca> \
   -tenant <domain> -role cyber-analyst -endpoint https://<service>:8443 -ca <ca> \

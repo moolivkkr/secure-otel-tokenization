@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 468" width="722" height="468" role="img" aria-label="Every data key is registered before use; rotation never waits on the network" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Every data key is registered before use; rotation never waits on the network</text>
+<line x1="150" y1="60" x2="150" y2="464" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="405" y1="60" x2="405" y2="464" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<line x1="660" y1="60" x2="660" y2="464" stroke="#D5D6CF" stroke-dasharray="3 4"/>
+<rect x="92.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="150" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">tokenize</text>
+<rect x="347.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="405" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">rotation loop</text>
+<rect x="602.0" y="32" width="116" height="28" rx="6" fill="#fff" stroke="#B9BBB2" stroke-width="1.2"/>
+<text x="660" y="50" font-size="12" fill="#1F2430" text-anchor="middle" font-weight="600">Detokenization</text>
+<text x="0" y="90" font-size="11" fill="#5B6475" text-anchor="start">At start</text>
+<polyline points="150,94 660,94" fill="none" stroke="#1F6FCB" stroke-width="2.2"/>
+<polygon points="660.0,94.0 652.5,90.7 652.5,97.3" fill="#1F6FCB"/>
+<text x="405" y="87" font-size="11" fill="#1F2430" text-anchor="middle" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">K1 GET keys, POST data key</text>
+<polyline points="660,126 150,126" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="150.0,126.0 156.7,129.0 156.7,123.0" fill="#8B8E84"/>
+<text x="405" y="119" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">registered, per class</text>
+<line x1="0" y1="140" x2="720" y2="140" stroke="#DCDDD6"/>
+<text x="0" y="168" font-size="11" fill="#5B6475" text-anchor="start">Before</text>
+<text x="0" y="182" font-size="11" fill="#5B6475" text-anchor="start">expiry</text>
+<polyline points="405,172 660,172" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="660.0,172.0 653.3,169.0 653.3,175.0" fill="#8B8E84"/>
+<text x="532.5" y="165" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">K2 GET class keys</text>
+<polyline points="660,204 405,204" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="405.0,204.0 411.7,207.0 411.7,201.0" fill="#8B8E84"/>
+<text x="532.5" y="197" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">public + index key</text>
+<polyline points="405,222 423,222 423,236 406,236" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="406.0,236.0 412.7,239.0 412.7,233.0" fill="#8B8E84"/>
+<text x="431" y="233" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">K3 new key, hybrid HPKE wrap</text>
+<polyline points="405,268 660,268" fill="none" stroke="#1F6FCB" stroke-width="2.2"/>
+<polygon points="660.0,268.0 652.5,264.7 652.5,271.3" fill="#1F6FCB"/>
+<text x="532.5" y="261" font-size="11" fill="#1F2430" text-anchor="middle" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">K4 POST wrapped key</text>
+<polyline points="660,300 405,300" fill="none" stroke="#8B8E84" stroke-width="1.3" stroke-dasharray="5 4"/>
+<polygon points="405.0,300.0 411.7,303.0 411.7,297.0" fill="#8B8E84"/>
+<text x="532.5" y="293" font-size="11" fill="#5B6475" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">registered</text>
+<polyline points="405,332 150,332" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="150.0,332.0 156.7,335.0 156.7,329.0" fill="#8B8E84"/>
+<text x="277.5" y="325" font-size="11" fill="#1F2430" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">next key ready</text>
+<polyline points="150,350 168,350 168,364 151,364" fill="none" stroke="#1F6FCB" stroke-width="2.2"/>
+<polygon points="151.0,364.0 158.5,367.3 158.5,360.7" fill="#1F6FCB"/>
+<text x="176" y="361" font-size="11" fill="#1F2430" text-anchor="start" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">K5 swap in, no network</text>
+<line x1="0" y1="378" x2="720" y2="378" stroke="#DCDDD6"/>
+<text x="0" y="406" font-size="11" fill="#5B6475" text-anchor="start">Service</text>
+<text x="0" y="420" font-size="11" fill="#5B6475" text-anchor="start">down</text>
+<polyline points="405,396 423,396 423,410 406,410" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="406.0,410.0 412.7,413.0 412.7,407.0" fill="#8B8E84"/>
+<text x="431" y="407" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">K6 retry 1 s to 1 min, warn</text>
+<polyline points="150,428 168,428 168,442 151,442" fill="none" stroke="#8B8E84" stroke-width="1.3"/>
+<polygon points="151.0,442.0 157.7,445.0 157.7,439.0" fill="#8B8E84"/>
+<text x="176" y="439" font-size="11" fill="#1F2430" text-anchor="start" stroke="#fff" stroke-width="4" paint-order="stroke">K7 keep key to max_key_age</text>
+</svg>

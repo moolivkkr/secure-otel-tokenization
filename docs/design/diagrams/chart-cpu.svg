@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 722 376" width="722" height="376" role="img" aria-label="Upstream masking costs up to 9.3 times more agent CPU than tokenization with authentication" font-family="'IBM Plex Sans', 'Helvetica Neue', Arial, sans-serif">
+<text x="0" y="16" font-size="14" fill="#1F2430" text-anchor="start" font-weight="600">Upstream masking costs up to 9.3 times more agent CPU than tokenization with authentication</text>
+<text x="0" y="33" font-size="11" fill="#5B6475" text-anchor="start">Agent CPU per record, 2,000 records/s, one minute per case, log scale. Exception: 256 B with 10 values.</text>
+<rect x="0.5" y="47.5" width="9" height="9" fill="#D2652A"/>
+<text x="16" y="56" font-size="11" fill="#1F2430" text-anchor="start">Upstream masking</text>
+<circle cx="134.6" cy="52.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="145.6" y="56" font-size="11" fill="#1F2430" text-anchor="start">Tokenize + full authentication</text>
+<circle cx="349.6" cy="52.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<text x="360.6" y="56" font-size="11" fill="#1F2430" text-anchor="start">Forwarding only</text>
+<text x="720" y="74" font-size="11" fill="#5B6475" text-anchor="end">Upstream ÷ tokenize</text>
+<line x1="120.0" y1="80" x2="120.0" y2="352" stroke="#E2E3DC"/>
+<text x="120" y="368" font-size="11" fill="#5B6475" text-anchor="middle">10 µs</text>
+<line x1="190.7" y1="80" x2="190.7" y2="352" stroke="#E2E3DC"/>
+<text x="190.742" y="368" font-size="11" fill="#5B6475" text-anchor="middle">20 µs</text>
+<line x1="284.3" y1="80" x2="284.3" y2="352" stroke="#E2E3DC"/>
+<text x="284.258" y="368" font-size="11" fill="#5B6475" text-anchor="middle">50 µs</text>
+<line x1="355.0" y1="80" x2="355.0" y2="352" stroke="#E2E3DC"/>
+<text x="355" y="368" font-size="11" fill="#5B6475" text-anchor="middle">100 µs</text>
+<line x1="425.7" y1="80" x2="425.7" y2="352" stroke="#E2E3DC"/>
+<text x="425.742" y="368" font-size="11" fill="#5B6475" text-anchor="middle">200 µs</text>
+<line x1="519.3" y1="80" x2="519.3" y2="352" stroke="#E2E3DC"/>
+<text x="519.258" y="368" font-size="11" fill="#5B6475" text-anchor="middle">500 µs</text>
+<line x1="590.0" y1="80" x2="590.0" y2="352" stroke="#E2E3DC"/>
+<text x="590" y="368" font-size="11" fill="#5B6475" text-anchor="middle">1000 µs</text>
+<text x="0" y="99" font-size="11" fill="#1F2430" text-anchor="start">256 B, 0 PII</text>
+<line x1="173.7" y1="95" x2="256.7" y2="95" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="146.1" cy="95.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="252.2" y="90.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="173.7" cy="95.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="99" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">2.3×</text>
+<text x="0" y="129" font-size="11" fill="#1F2430" text-anchor="start">256 B, 2 PII</text>
+<line x1="223.3" y1="125" x2="285.3" y2="125" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="150.0" cy="125.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="280.8" y="120.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="223.3" cy="125.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="129" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">1.8×</text>
+<text x="0" y="159" font-size="11" fill="#1F2430" text-anchor="start">256 B, 10 PII</text>
+<line x1="296.9" y1="155" x2="279.8" y2="155" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="163.1" cy="155.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="275.3" y="150.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="296.9" cy="155.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="159" font-size="11" fill="#1F2430" text-anchor="end">0.8×</text>
+<text x="0" y="189" font-size="11" fill="#1F2430" text-anchor="start">1 KiB, 0 PII</text>
+<line x1="189.0" y1="185" x2="353.0" y2="185" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="166.4" cy="185.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="348.5" y="180.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="189.0" cy="185.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="189" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">5.0×</text>
+<text x="0" y="219" font-size="11" fill="#1F2430" text-anchor="start">1 KiB, 2 PII</text>
+<line x1="245.4" y1="215" x2="371.8" y2="215" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="177.1" cy="215.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="367.3" y="210.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="245.4" cy="215.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="219" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">3.4×</text>
+<text x="0" y="249" font-size="11" fill="#1F2430" text-anchor="start">1 KiB, 10 PII</text>
+<line x1="299.1" y1="245" x2="389.0" y2="245" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="179.1" cy="245.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="384.5" y="240.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="299.1" cy="245.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="249" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">2.4×</text>
+<text x="0" y="279" font-size="11" fill="#1F2430" text-anchor="start">8 KiB, 0 PII</text>
+<line x1="297.5" y1="275" x2="525.4" y2="275" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="243.4" cy="275.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="520.9" y="270.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="297.5" cy="275.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="279" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">9.3×</text>
+<text x="0" y="309" font-size="11" fill="#1F2430" text-anchor="start">8 KiB, 2 PII</text>
+<line x1="333.4" y1="305" x2="549.5" y2="305" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="237.4" cy="305.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="545.0" y="300.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="333.4" cy="305.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="309" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">8.3×</text>
+<text x="0" y="339" font-size="11" fill="#1F2430" text-anchor="start">8 KiB, 10 PII</text>
+<line x1="363.9" y1="335" x2="563.6" y2="335" stroke="#CFD0C8" stroke-width="2"/>
+<circle cx="234.1" cy="335.0" r="4.6" fill="#fff" stroke="#8B8E84" stroke-width="1.6"/>
+<rect x="559.1" y="330.5" width="9" height="9" fill="#D2652A"/>
+<circle cx="363.9" cy="335.0" r="4.6" fill="#1F6FCB" stroke="#1F6FCB" stroke-width="1.6"/>
+<text x="720" y="339" font-size="11" fill="#1F2430" text-anchor="end" font-weight="600">7.1×</text>
+</svg>
